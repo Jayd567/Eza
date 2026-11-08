@@ -1,7 +1,11 @@
 mod ast;
+// Bevy 0.20 still has the old `Interaction`, marked for removal. The move to its new
+// picking-based widgets is its own piece of work; until then it stays.
 #[cfg(feature = "engine")]
+#[allow(deprecated)]
 mod editor;
 #[cfg(feature = "engine")]
+#[allow(deprecated)]
 mod engine;
 mod check;
 mod diagnose;

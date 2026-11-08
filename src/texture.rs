@@ -59,9 +59,13 @@ pub fn folder(level: &Path) -> PathBuf {
     level_dir(level).join(FOLDER)
 }
 
-/// Where a texture named in a level really is.
+/// Where a texture named in a level really is. A name that would reach outside the level's
+/// folder (which a level that opened can't have) leads nowhere instead.
 pub fn full_path(level: &Path, file: &str) -> PathBuf {
-    level_dir(level).join(file)
+    match crate::level::stays_inside(file) {
+        true => level_dir(level).join(file),
+        false => level_dir(level).join(FOLDER).join("(not allowed)"),
+    }
 }
 
 fn is_picture(path: &Path) -> bool {

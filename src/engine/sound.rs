@@ -34,7 +34,7 @@ pub(super) fn play_sounds(
     mut commands: Commands,
     mut rt: NonSendMut<Runtime>,
     mut audio: ResMut<Assets<AudioSource>>,
-    mut q: Query<(Entity, &mut EzaSound, Option<&AudioSink>)>,
+    mut q: Query<(Entity, &mut EzaSound, Option<&mut AudioSink>)>,
 ) {
     let rt = &mut *rt;
     let master = match rt.it.global("sound") {
@@ -49,8 +49,8 @@ pub(super) fn play_sounds(
                     if let Some((_, mut s, sink)) = q.iter_mut().find(|(_, s, _)| s.looping && s.path == path) {
                         s.volume = volume;
                         s.orphan = false;
-                        if let Some(sink) = sink {
-                            sink.set_volume(volume * master);
+                        if let Some(mut sink) = sink {
+                            sink.set_volume(Volume::Linear(volume * master));
                             sink.set_speed(speed);
                         }
                         continue;
@@ -60,7 +60,7 @@ pub(super) fn play_sounds(
                 let mode = if looping { PlaybackMode::Loop } else { PlaybackMode::Despawn };
                 commands.spawn((
                     AudioPlayer::new(h),
-                    PlaybackSettings { mode, volume: Volume::new(volume * master), speed, ..default() },
+                    PlaybackSettings { mode, volume: Volume::Linear(volume * master), speed, ..default() },
                     EzaSound { path, looping, volume, orphan: false },
                 ));
             }
@@ -75,9 +75,9 @@ pub(super) fn play_sounds(
     }
     if (master - rt.master).abs() > 1e-4 {
         rt.master = master;
-        for (_, s, sink) in &q {
-            if let Some(sink) = sink {
-                sink.set_volume(s.volume * master);
+        for (_, s, sink) in &mut q {
+            if let Some(mut sink) = sink {
+                sink.set_volume(Volume::Linear(s.volume * master));
             }
         }
     }

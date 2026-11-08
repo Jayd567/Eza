@@ -200,7 +200,8 @@ mod tests {
         let mut l = room();
         let id = *l.walls.keys().next().unwrap();
         l.walls.get_mut(&id).unwrap().surface = Some(Surface { file: "../../textures/wood.png".into(), tile: 1.0, fit: false });
-        l.save(&game.join("maps/room.level")).unwrap();
+        // write, not save: save refuses a level like this, but one could still come from elsewhere
+        l.write(&game.join("maps/room.level")).unwrap();
         room().save(&d.join("far.level")).unwrap();
         let src = "scene\n    level \"maps/room.level\"\n    level \"../far.level\"\n";
         let r = check_game(&game.join("main.eza"), src, true);

@@ -4,9 +4,9 @@
 use crate::interp::Interp;
 use crate::value::{equals, Obj, Value};
 use bevy::prelude::*;
-use bevy::render::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::render::render_asset::RenderAssetUsages;
-use bevy::render::camera::ClearColorConfig;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::ClearColorConfig;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::image::ImageSampler;
 use bevy::sprite::Anchor;
@@ -245,12 +245,15 @@ pub fn play(path: &str) -> i32 {
             primary_window: Some(Window { title, ..default() }),
             ..default()
         }))
-        .insert_non_send_resource(Runtime::new(it))
+        .insert_non_send(Runtime::new(it))
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
         .add_systems(Startup, (setup, setup_debug, setup_errors))
         .add_systems(
             Update,
-            (hot_reload, scripted_inputs, scene_switch, gui_click, gui_inputs, debug_input, step, error_ui, dyn_sync, sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles)
+            (
+                (hot_reload, scripted_inputs, scene_switch, gui_click, gui_inputs, debug_input, step, error_ui).chain(),
+                (dyn_sync, sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles).chain(),
+            )
                 .chain(),
         )
         .add_systems(Update, auto_screenshot)
@@ -526,7 +529,7 @@ pub fn surface_image(d: &crate::texture::Decoded, fit: bool) -> Image {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     );
-    im.data = d.data.clone();
+    im.data = Some(d.data.clone());
     im.texture_descriptor.mip_level_count = d.levels;
     let edge = if fit { ImageAddressMode::ClampToEdge } else { ImageAddressMode::Repeat };
     im.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -679,7 +682,7 @@ fn dyn_sync(
             }
             (false, true) => {
                 if let Some(e) = reg.remove(&id) {
-                    commands.entity(e).despawn_recursive();
+                    commands.entity(e).despawn();
                 }
             }
             _ => {}
@@ -734,7 +737,7 @@ fn spawn_node(
         *have_light = true;
         let p = vec3(o.get("position"), Vec3::new(5.0, 12.0, 8.0));
         commands.spawn((
-            DirectionalLight { illuminance: num(o, "brightness", 10_000.0), shadows_enabled: true, ..default() },
+            DirectionalLight { illuminance: num(o, "brightness", 10_000.0), shadow_maps_enabled: true, ..default() },
             Transform::from_translation(p).looking_at(Vec3::ZERO, Vec3::Y),
         ));
     } else {
@@ -775,14 +778,14 @@ fn scene_switch(
     mut images: ResMut<Assets<Image>>,
     mut atlases: ResMut<Assets<TextureAtlasLayout>>,
     mut rt: NonSendMut<Runtime>,
-    things: Query<Entity, (Or<(With<Transform>, With<Node>)>, Without<Parent>, Without<DebugPanel>, Without<EzaSound>)>,
+    things: Query<Entity, (Or<(With<Transform>, With<Node>)>, Without<ChildOf>, Without<DebugPanel>, Without<EzaSound>)>,
     mut sounds: Query<&mut EzaSound>,
     mut windows: Query<&mut Window>,
-    mut exit: EventWriter<AppExit>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     // `quit` closes the window
     if rt.it.quitting {
-        exit.send(AppExit::Success);
+        exit.write(AppExit::Success);
         return;
     }
     if let Some(it) = rt.reload.take() {
@@ -799,13 +802,13 @@ fn scene_switch(
             Err(e) => {
                 eprintln!("{}", e);
                 rt.failed = true;
-                exit.send(AppExit::error());
+                exit.write(AppExit::error());
                 return;
             }
         }
     }
     for e in &things {
-        commands.entity(e).despawn_recursive();
+        commands.entity(e).despawn();
     }
     rt.gui.clear();
     rt.generation += 1;
@@ -814,7 +817,7 @@ fn scene_switch(
         s.orphan = s.looping;
     }
     rt.orphan_check = true;
-    if let Ok(mut w) = windows.get_single_mut() {
+    if let Ok(mut w) = windows.single_mut() {
         w.title = format!("Eza - {}", rt.it.file.display());
     }
     build_world(&mut commands, &mut meshes, &mut mats, &mut images, &mut atlases, &mut rt);
@@ -895,11 +898,11 @@ fn build_world(
         commands.spawn((Camera3d::default(), view, ScriptCamera { name: cam.name }));
         if !have_light {
             commands.spawn((
-                DirectionalLight { illuminance: 10_000.0, shadows_enabled: true, ..default() },
+                DirectionalLight { illuminance: 10_000.0, shadow_maps_enabled: true, ..default() },
                 Transform::from_xyz(5.0, 12.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
             ));
         }
-        commands.insert_resource(AmbientLight { color: Color::WHITE, brightness: 400.0 });
+        commands.insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 400.0, ..default() });
     }
     if let Some(Value::Obj(st)) = stage {
         // the 2D camera draws on top of a 3D scene when there is one
@@ -949,7 +952,7 @@ fn step(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
-    mut exit: EventWriter<AppExit>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     if rt.failed || rt.debug || rt.it.go_to.is_some() {
         return;
@@ -980,7 +983,7 @@ fn step(
     for b in mouse.get_just_released() {
         rt.it.keys_released.insert(format!("mouse:{}", mname(b)));
     }
-    if let Ok(w) = windows.get_single() {
+    if let Ok(w) = windows.single() {
         if let Some(p) = w.cursor_position() {
             rt.it.set_gui_field("mouse", &[], "position", Value::list(vec![Value::Num(p.x as f64), Value::Num(p.y as f64)]));
         }
@@ -1086,6 +1089,20 @@ impl Look {
     }
 }
 
+/// What makes a UI node a button: it takes the pointer and says whether it's under it or
+/// pressed. (Bevy 0.20's old `Button` did just this and can no longer be made outside Bevy.)
+pub fn clickable() -> (Interaction, bevy::ui::FocusPolicy) {
+    (Interaction::default(), bevy::ui::FocusPolicy::Block)
+}
+
+/// A text's size in pixels. Eza only ever gives sizes in pixels.
+fn text_px(f: &TextFont) -> f32 {
+    match f.font_size {
+        FontSize::Px(x) => x,
+        _ => 16.0,
+    }
+}
+
 fn color_of(v: Option<&Value>) -> Option<Color> {
     match v {
         Some(Value::Color(c)) => Some(to_color(**c)),
@@ -1101,7 +1118,7 @@ fn parts(v: &Value) -> Vec<Value> {
 }
 
 fn no_shadow() -> BoxShadow {
-    BoxShadow { color: Color::NONE, x_offset: Val::Px(0.0), y_offset: Val::Px(0.0), spread_radius: Val::Px(0.0), blur_radius: Val::Px(0.0) }
+    BoxShadow::new(Color::NONE, Val::Px(0.0), Val::Px(0.0), Val::Px(0.0), Val::Px(0.0))
 }
 
 /// glow = size, color, strength   or   shadow = x, y, blur, color
@@ -1126,26 +1143,20 @@ fn shadow_of(o: &Obj) -> Option<BoxShadow> {
         let blur = n.first().copied().unwrap_or(10.0);
         let c = color.unwrap_or(Color::WHITE).to_srgba();
         let strength = n.get(1).copied().unwrap_or(0.5);
-        return Some(BoxShadow {
-            color: Color::srgba(c.red, c.green, c.blue, c.alpha * strength),
-            x_offset: Val::Px(0.0),
-            y_offset: Val::Px(0.0),
-            spread_radius: Val::Px(blur * 0.2),
-            blur_radius: Val::Px(blur),
-        });
+        return Some(BoxShadow::new(Color::srgba(c.red, c.green, c.blue, c.alpha * strength), Val::Px(0.0), Val::Px(0.0), Val::Px(blur * 0.2), Val::Px(blur)));
     }
     if let Some(sh) = o.get("shadow") {
         let (n, color, none) = split(sh);
         if none {
             return Some(no_shadow());
         }
-        return Some(BoxShadow {
-            color: color.unwrap_or(Color::srgba(0.0, 0.0, 0.0, 0.5)),
-            x_offset: Val::Px(n.first().copied().unwrap_or(0.0)),
-            y_offset: Val::Px(n.get(1).copied().unwrap_or(4.0)),
-            spread_radius: Val::Px(0.0),
-            blur_radius: Val::Px(n.get(2).copied().unwrap_or(8.0)),
-        });
+        return Some(BoxShadow::new(
+            color.unwrap_or(Color::srgba(0.0, 0.0, 0.0, 0.5)),
+            Val::Px(n.first().copied().unwrap_or(0.0)),
+            Val::Px(n.get(1).copied().unwrap_or(4.0)),
+            Val::Px(0.0),
+            Val::Px(n.get(2).copied().unwrap_or(8.0)),
+        ));
     }
     None
 }
@@ -1209,7 +1220,7 @@ fn font_handle(ctx: &mut UiCtx, name: &str) -> Handle<Font> {
     if let Some(h) = ctx.cache.get(name) {
         return h.clone();
     }
-    let h = match std::fs::read((ctx.resolve)(name)).ok().and_then(|b| Font::try_from_bytes(b).ok()) {
+    let h = match std::fs::read((ctx.resolve)(name)).ok().map(Font::from_bytes) {
         Some(f) => ctx.fonts.add(f),
         None => {
             eprintln!("[Notice] couldn't load the font \"{}\" - using the built-in font", name);
@@ -1295,29 +1306,30 @@ fn spawn_el(commands: &mut Commands, ctx: &mut UiCtx, v: &Value, px: f32, py: f3
     };
     let font_name = o.get("font").map(|f| f.display()).unwrap_or_default();
     let font = TextFont {
-        font: font_handle(ctx, &font_name),
+        font: font_handle(ctx, &font_name).into(),
         // font_size is in points: 12pt = 16 pixels
-        font_size: o.get("font_size").and_then(|v| v.as_num(0).ok()).map_or(16.0, |pt| pt as f32 * 4.0 / 3.0),
+        font_size: FontSize::Px(o.get("font_size").and_then(|v| v.as_num(0).ok()).map_or(16.0, |pt| pt as f32 * 4.0 / 3.0)),
         ..default()
     };
 
-    let mut ec = commands.spawn((node, BackgroundColor(bg0)));
-    if kind == "button" {
-        ec.insert(Button);
-    }
+    let mut node = node;
     let rounded = o.get("rounded").and_then(|v| v.as_num(0).ok()).map(|r| r as f32);
     if let Some(r) = rounded.or(if kind == "textbox" || kind == "dropdown" { Some(4.0) } else { None }) {
-        ec.insert(BorderRadius::all(Val::Px(r)));
+        node.border_radius = BorderRadius::all(Val::Px(r));
+    }
+    let mut ec = commands.spawn((node, BackgroundColor(bg0)));
+    if kind == "button" {
+        ec.insert(clickable());
     }
     if any_border {
-        ec.insert(BorderColor(border0));
+        ec.insert(BorderColor::all(border0));
     }
     if let Some(g) = &looks[0].glow {
         ec.insert(g.clone());
     }
     let e = ec.id();
     let label_entity = if kind == "text" || kind == "button" {
-        let t = commands.spawn((Text::new(label), TextColor(text0), font.clone(), TextLayout::new_with_no_wrap())).id();
+        let t = commands.spawn((Text::new(label), TextColor(text0), font.clone(), TextLayout::no_wrap())).id();
         commands.entity(e).add_child(t);
         Some(t)
     } else {
@@ -1379,7 +1391,7 @@ fn gui_sync(
     mut fonts: ResMut<Assets<Font>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    let Ok(win) = windows.get_single() else { return };
+    let Ok(win) = windows.single() else { return };
     let size = (win.width(), win.height());
     let rt = &mut *rt;
     for name in rt.it.gui_roots.clone() {
@@ -1403,7 +1415,7 @@ fn gui_sync(
         let cur = match rt.gui.get(&name) {
             Some(s) => {
                 if let Some(e) = s.ent {
-                    commands.entity(e).despawn_recursive();
+                    commands.entity(e).despawn();
                 }
                 s.cur
             }
@@ -1487,7 +1499,7 @@ fn gui_click(
                 *s = g.clone();
             }
             if let (Some(mut bc), Some(c)) = (border, l.border) {
-                bc.0 = c;
+                *bc = BorderColor::all(c);
             }
             tf.scale = Vec3::splat(l.scale.unwrap_or(1.0));
             if let (Some(lbl), Some(c)) = (b.label, l.text) {
@@ -1553,7 +1565,8 @@ fn transform2d(o: &Obj, z: f32) -> Transform {
 }
 
 /// Builds or refreshes a Bevy sprite from an Eza sprite object (texture, frame, flip, origin, size, tint).
-fn apply_sprite(s: &mut Sprite, rt: &mut Runtime, images: &mut Assets<Image>, atlases: &mut Assets<TextureAtlasLayout>, o: &Obj) {
+/// Sets a sprite up from its Eza object, and gives the point it's placed by.
+fn apply_sprite(s: &mut Sprite, rt: &mut Runtime, images: &mut Assets<Image>, atlases: &mut Assets<TextureAtlasLayout>, o: &Obj) -> Anchor {
     let size = Vec2::new(num(o, "width", 32.0), num(o, "height", 32.0));
     let tint = match o.get("color") {
         Some(Value::Color(c)) => Some(to_color(**c)),
@@ -1585,7 +1598,7 @@ fn apply_sprite(s: &mut Sprite, rt: &mut Runtime, images: &mut Assets<Image>, at
     s.flip_x = matches!(o.get("flip_x"), Some(Value::Bool(true)));
     s.flip_y = matches!(o.get("flip_y"), Some(Value::Bool(true)));
     let f = crate::two_d::origin_frac(o);
-    s.anchor = Anchor::Custom(Vec2::new(f[0] as f32, f[1] as f32));
+    Anchor(Vec2::new(f[0] as f32, f[1] as f32))
 }
 
 fn spawn_sprite(
@@ -1598,9 +1611,9 @@ fn spawn_sprite(
     z: f32,
 ) -> Entity {
     let mut s = Sprite::default();
-    apply_sprite(&mut s, rt, images, atlases, o);
+    let anchor = apply_sprite(&mut s, rt, images, atlases, o);
     let vis = if matches!(o.get("visible"), Some(Value::Bool(false))) { Visibility::Hidden } else { Visibility::Inherited };
-    commands.spawn((s, transform2d(o, z), vis, EzaSprite { source, z })).id()
+    commands.spawn((s, anchor, transform2d(o, z), vis, EzaSprite { source, z })).id()
 }
 
 /// One sprite per tile; Bevy batches sprites that share a texture into few draw calls.
@@ -1638,12 +1651,12 @@ fn sync2d(
     mut rt: NonSendMut<Runtime>,
     mut images: ResMut<Assets<Image>>,
     mut atlases: ResMut<Assets<TextureAtlasLayout>>,
-    mut q: Query<(&EzaSprite, &mut Transform, &mut Visibility, &mut Sprite)>,
-    mut cams: Query<(&mut Transform, &mut OrthographicProjection), (With<Camera2d>, Without<EzaSprite>)>,
+    mut q: Query<(&EzaSprite, &mut Transform, &mut Visibility, &mut Sprite, &mut Anchor)>,
+    mut cams: Query<(&mut Transform, &mut Projection), (With<Camera2d>, Without<EzaSprite>)>,
 ) {
     let rt = &mut *rt;
     let stage = rt.it.global("stage");
-    for (node, mut tf, mut vis, mut sprite) in &mut q {
+    for (node, mut tf, mut vis, mut sprite, mut anchor) in &mut q {
         let v = match &node.source {
             Source::Global(n) => rt.it.global(n),
             Source::Stage(p) => stage.as_ref().and_then(|s| child_at(s, p)),
@@ -1659,7 +1672,10 @@ fn sync2d(
         if *vis != want {
             *vis = want;
         }
-        apply_sprite(&mut sprite, rt, &mut images, &mut atlases, &o);
+        let placed = apply_sprite(&mut sprite, rt, &mut images, &mut atlases, &o);
+        if *anchor != placed {
+            *anchor = placed;
+        }
     }
     if let Some(Value::Obj(st)) = &stage {
         if let Some(Value::Obj(cam)) = st.get("camera") {
@@ -1669,8 +1685,10 @@ fn sync2d(
                 tf.translation.x = p[0] as f32;
                 tf.translation.y = p[1] as f32;
                 tf.rotation = Quat::from_rotation_z(num(cam, "rotation", 0.0).to_radians());
-                if (proj.scale - 1.0 / zoom).abs() > 1e-6 {
-                    proj.scale = 1.0 / zoom;
+                if let Projection::Orthographic(o) = &mut *proj {
+                    if (o.scale - 1.0 / zoom).abs() > 1e-6 {
+                        o.scale = 1.0 / zoom;
+                    }
                 }
             }
         }
@@ -1679,7 +1697,7 @@ fn sync2d(
 
 /// Developer helper: `EZA_SCREENSHOT=shot.png eza game.eza` saves what the window shows
 /// after a moment, then closes. Handy for checking visuals and for bug reports.
-fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: EventWriter<AppExit>, mut rt: NonSendMut<Runtime>) {
+fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: MessageWriter<AppExit>, mut rt: NonSendMut<Runtime>) {
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     let Ok(path) = std::env::var("EZA_SCREENSHOT") else { return };
     *frames += 1;
@@ -1694,7 +1712,7 @@ fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: Eve
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }
     if *frames == at + 60 {
-        exit.send(AppExit::Success);
+        exit.write(AppExit::Success);
     }
 }
 
@@ -1709,15 +1727,14 @@ struct DebugPanel;
 fn setup_debug(mut commands: Commands) {
     commands
         .spawn((
-            Node { position_type: PositionType::Absolute, left: Val::Px(10.0), bottom: Val::Px(10.0), padding: UiRect::all(Val::Px(12.0)), ..default() },
+            Node { position_type: PositionType::Absolute, left: Val::Px(10.0), bottom: Val::Px(10.0), padding: UiRect::all(Val::Px(12.0)), border_radius: BorderRadius::all(Val::Px(6.0)), ..default() },
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.8)),
-            BorderRadius::all(Val::Px(6.0)),
             GlobalZIndex(1000),
             Visibility::Hidden,
             DebugPanel,
         ))
         .with_children(|p| {
-            p.spawn((Text::new(""), TextFont { font_size: 14.0, ..default() }, TextColor(Color::srgb(0.75, 1.0, 0.8)), DebugText));
+            p.spawn((Text::new(""), TextFont { font_size: FontSize::Px(14.0), ..default() }, TextColor(Color::srgb(0.75, 1.0, 0.8)), DebugText));
         });
 }
 
@@ -1755,7 +1772,7 @@ fn debug_input(
             rt.it.scrub(delta);
         }
     }
-    let (Ok(mut text), Ok(mut vis)) = (texts.get_single_mut(), panels.get_single_mut()) else { return };
+    let (Ok(mut text), Ok(mut vis)) = (texts.single_mut(), panels.single_mut()) else { return };
     let want = if rt.debug { Visibility::Inherited } else { Visibility::Hidden };
     if *vis != want {
         *vis = want;
@@ -1793,29 +1810,27 @@ fn setup_errors(mut commands: Commands) {
                 top: Val::Px(10.0),
                 max_width: Val::Percent(96.0),
                 padding: UiRect::all(Val::Px(12.0)),
-                ..default()
+                border_radius: BorderRadius::all(Val::Px(6.0)), ..default()
             },
             BackgroundColor(Color::srgba(0.22, 0.03, 0.05, 0.93)),
-            BorderRadius::all(Val::Px(6.0)),
             GlobalZIndex(1001),
             Visibility::Hidden,
             ErrorPanel,
         ))
         .with_children(|p| {
             // the built-in font is monospaced, so the ^^^ marks line up under the code
-            p.spawn((Text::new(""), TextFont { font_size: 13.0, ..default() }, TextColor(Color::srgb(1.0, 0.9, 0.88)), ErrorText));
+            p.spawn((Text::new(""), TextFont { font_size: FontSize::Px(13.0), ..default() }, TextColor(Color::srgb(1.0, 0.9, 0.88)), ErrorText));
         });
     commands
         .spawn((
-            Node { position_type: PositionType::Absolute, right: Val::Px(10.0), top: Val::Px(10.0), padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), ..default() },
+            Node { position_type: PositionType::Absolute, right: Val::Px(10.0), top: Val::Px(10.0), padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(6.0)), ..default() },
             BackgroundColor(Color::srgba(0.55, 0.05, 0.08, 0.9)),
-            BorderRadius::all(Val::Px(6.0)),
             GlobalZIndex(1001),
             Visibility::Hidden,
             ErrorBadge,
         ))
         .with_children(|p| {
-            p.spawn((Text::new(""), TextFont { font_size: 13.0, ..default() }, TextColor(Color::WHITE), ErrorText));
+            p.spawn((Text::new(""), TextFont { font_size: FontSize::Px(13.0), ..default() }, TextColor(Color::WHITE), ErrorText));
         });
 }
 
@@ -1839,7 +1854,7 @@ fn error_ui(
         rt.error_view = false;
     }
     let show = rt.error_view;
-    if let Ok((mut vis, kids)) = panel.get_single_mut() {
+    if let Ok((mut vis, kids)) = panel.single_mut() {
         let want = if show { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -1871,7 +1886,7 @@ fn error_ui(
             }
         }
     }
-    if let Ok((mut vis, kids)) = badge.get_single_mut() {
+    if let Ok((mut vis, kids)) = badge.single_mut() {
         let want = if show { Visibility::Hidden } else { Visibility::Inherited };
         if *vis != want {
             *vis = want;

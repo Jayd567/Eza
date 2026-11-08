@@ -3100,6 +3100,8 @@ impl Interp {
             _ => [0.0; 3],
         };
         let list = |a: [f64; 3]| Value::list(a.iter().map(|x| Value::Num(*x)).collect());
+        // a level's colors are 0 to 1, a script's are 0 to 255
+        let color = |c: [f64; 3]| Value::Color(Rc::new([c[0] * 255.0, c[1] * 255.0, c[2] * 255.0, 1.0]));
         let mut walls = vec![];
         let boxes = doc.boxes();
         for (id, wall) in &doc.walls {
@@ -3121,6 +3123,27 @@ impl Interp {
                 o.set("tile", Value::Num(s.tile));
                 o.set("fit", Value::Bool(s.fit));
             }
+            let f = &wall.finish;
+            if let Some(c) = f.color {
+                o.set("color", color(c));
+            }
+            o.set("roughness", Value::Num(f.roughness));
+            o.set("metallic", Value::Num(f.metallic));
+            if let Some(m) = &f.normal_map {
+                o.set("normal_map", Value::Str(crate::texture::full_path(&level_file, m).to_string_lossy().to_string()));
+            }
+            o.set("children", Value::list(vec![]));
+            walls.push(Value::obj(o));
+        }
+        // the level's lamps light the scene like any other light
+        for lamp in doc.lamps.values() {
+            let mut o = Obj::new("lamp");
+            o.set("kind", Value::Str("lamp".to_string()));
+            o.set("position", list([lamp.at[0] + offset[0], lamp.at[1] + offset[1], lamp.at[2] + offset[2]]));
+            o.set("color", color(lamp.color));
+            o.set("brightness", Value::Num(lamp.brightness));
+            o.set("range", Value::Num(lamp.range));
+            o.set("visible", Value::Bool(true));
             o.set("children", Value::list(vec![]));
             walls.push(Value::obj(o));
         }

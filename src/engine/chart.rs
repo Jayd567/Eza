@@ -77,7 +77,7 @@ pub(super) fn spawn_chart(commands: &mut Commands, images: &mut Assets<Image>, e
         title: o.get("label").map(|l| l.display()).unwrap_or_default(),
         size: (w, h),
         text,
-        font: TextFont { font_size: 12.0, ..font },
+        font: TextFont { font_size: FontSize::Px(12.0), ..font },
         image,
         last: String::new(),
         texts: vec![],
@@ -218,7 +218,7 @@ fn short(n: f64) -> String {
 }
 
 /// A label to place: text, x, y, width, alignment.
-type Label = (String, f32, f32, f32, JustifyText, Option<[f32; 4]>);
+type Label = (String, f32, f32, f32, Justify, Option<[f32; 4]>);
 
 fn draw(c: &ChartView, labels: &[String], values: &[f64]) -> (Vec<u8>, Vec<Label>) {
     let (w, h) = c.size;
@@ -226,11 +226,11 @@ fn draw(c: &ChartView, labels: &[String], values: &[f64]) -> (Vec<u8>, Vec<Label
     let mut out: Vec<Label> = vec![];
     let top = if c.title.is_empty() { 10.0 } else { 30.0 };
     if !c.title.is_empty() {
-        out.push((c.title.clone(), 0.0, 6.0, w, JustifyText::Center, None));
+        out.push((c.title.clone(), 0.0, 6.0, w, Justify::Center, None));
     }
     let faint = { let t = rgba(c.text); [t[0], t[1], t[2], 0.12] };
     if values.is_empty() {
-        out.push(("no data".into(), 0.0, h / 2.0 - 8.0, w, JustifyText::Center, None));
+        out.push(("no data".into(), 0.0, h / 2.0 - 8.0, w, Justify::Center, None));
         return (cv.bytes(), out);
     }
     let color = |i: usize| c.colors[i % c.colors.len()];
@@ -252,7 +252,7 @@ fn draw(c: &ChartView, labels: &[String], values: &[f64]) -> (Vec<u8>, Vec<Label
             let y = start + i as f32 * row;
             cv.rect(lx, y + 3.0, lx + 10.0, y + 13.0, color(i));
             let pct = v.max(0.0) / total * 100.0;
-            out.push((format!("{}  {} ({}%)", labels.get(i).cloned().unwrap_or_default(), short(*v), pct.round()), lx + 16.0, y, w - lx - 16.0, JustifyText::Left, None));
+            out.push((format!("{}  {} ({}%)", labels.get(i).cloned().unwrap_or_default(), short(*v), pct.round()), lx + 16.0, y, w - lx - 16.0, Justify::Left, None));
         }
         return (cv.bytes(), out);
     }
@@ -266,7 +266,7 @@ fn draw(c: &ChartView, labels: &[String], values: &[f64]) -> (Vec<u8>, Vec<Label
         let v = lo + (hi - lo) * k as f64 / steps as f64;
         let y = to_y(v);
         cv.rect(left, y, right, y + 1.0, faint);
-        out.push((short(v), 0.0, y - 8.0, left - 6.0, JustifyText::Right, None));
+        out.push((short(v), 0.0, y - 8.0, left - 6.0, Justify::Right, None));
     }
     let n = values.len();
     let slot = (right - left) / n as f32;
@@ -293,7 +293,7 @@ fn draw(c: &ChartView, labels: &[String], values: &[f64]) -> (Vec<u8>, Vec<Label
     }
     for (i, l) in labels.iter().enumerate().take(n) {
         if i % every == 0 {
-            out.push((l.clone(), left + i as f32 * slot - slot * (every as f32 - 1.0) / 2.0, bottom + 4.0, slot * every as f32, JustifyText::Center, None));
+            out.push((l.clone(), left + i as f32 * slot - slot * (every as f32 - 1.0) / 2.0, bottom + 4.0, slot * every as f32, Justify::Center, None));
         }
     }
     (cv.bytes(), out)
@@ -308,16 +308,16 @@ pub(super) fn chart_sync(mut commands: Commands, rt: NonSend<Runtime>, mut image
         }
         c.last = sig;
         let (bytes, texts) = draw(&c, &labels, &values);
-        if let Some(img) = images.get_mut(&c.image) {
-            img.data = bytes;
+        if let Some(mut img) = images.get_mut(&c.image) {
+            img.data = Some(bytes);
         }
         for t in std::mem::take(&mut c.texts) {
-            commands.entity(t).despawn_recursive();
+            commands.entity(t).despawn();
         }
         for (text, x, y, width, justify, _) in texts {
             let side = match justify {
-                JustifyText::Center => JustifyContent::Center,
-                JustifyText::Right => JustifyContent::FlexEnd,
+                Justify::Center => JustifyContent::Center,
+                Justify::Right => JustifyContent::FlexEnd,
                 _ => JustifyContent::FlexStart,
             };
             let t = commands
@@ -331,7 +331,7 @@ pub(super) fn chart_sync(mut commands: Commands, rt: NonSend<Runtime>, mut image
                     ..default()
                 })
                 .with_children(|p| {
-                    p.spawn((Text::new(text), TextColor(c.text.with_alpha(0.85)), c.font.clone(), TextLayout::new_with_no_wrap()));
+                    p.spawn((Text::new(text), TextColor(c.text.with_alpha(0.85)), c.font.clone(), TextLayout::no_wrap()));
                 })
                 .id();
             commands.entity(e).add_child(t);

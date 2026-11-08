@@ -3,17 +3,18 @@
 //! Nothing is rebuilt. Walls are unit cubes, so moving a wall only changes its transform; plain
 //! walls share one, and a wall with a texture has its own copy that differs only in how the
 //! texture lies on it.
-use crate::engine::{missing_image, set_box_uvs, surface_image};
+use crate::engine::{clickable, missing_image, set_box_uvs, surface_image};
 use crate::history::{self, Found, Rescue};
 use crate::level::*;
 use crate::texture::{self, Decoded};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
-use bevy::render::camera::{ScalingMode, Viewport};
-use bevy::render::view::RenderLayers;
+use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
+use bevy::render::render_resource::TextureFormat;
+use bevy::camera::visibility::RenderLayers;
 use bevy::window::{FileDragAndDrop, PrimaryWindow, SystemCursorIcon, WindowCloseRequested};
-use bevy::winit::cursor::CursorIcon;
+use bevy::window::CursorIcon;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -733,13 +734,13 @@ struct Fonts {
 
 impl Fonts {
     fn inter(&self) -> TextFont {
-        TextFont { font: self.inter.clone(), font_size: INTER_SIZE, ..default() }
+        TextFont { font: self.inter.clone().into(), font_size: FontSize::Px(INTER_SIZE), ..default() }
     }
     fn mono(&self) -> TextFont {
-        TextFont { font: self.mono.clone(), font_size: MONO_SIZE, ..default() }
+        TextFont { font: self.mono.clone().into(), font_size: FontSize::Px(MONO_SIZE), ..default() }
     }
     fn icon(&self, filled: bool) -> TextFont {
-        TextFont { font: if filled { self.icons_filled.clone() } else { self.icons.clone() }, font_size: ICON_SIZE, ..default() }
+        TextFont { font: if filled { self.icons_filled.clone() } else { self.icons.clone() }.into(), font_size: FontSize::Px(ICON_SIZE), ..default() }
     }
 }
 
@@ -883,9 +884,9 @@ pub fn run(file: &str) -> i32 {
         .init_gizmo_group::<Thin>()
         .insert_resource(ed)
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
-        .insert_resource(AmbientLight { color: Color::WHITE, brightness: 350.0 })
+        .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, (drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse, check_level, sync_walls, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
         .run();
     0
 }
@@ -899,7 +900,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut ed: ResMut<Ed>,
 ) {
-    let mut font = |bytes: &[u8]| font_assets.add(Font::try_from_bytes(bytes.to_vec()).expect("the built-in fonts are valid"));
+    let mut font = |bytes: &[u8]| font_assets.add(Font::from_bytes(bytes.to_vec()));
     let fonts = Fonts {
         inter: font(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
         mono: font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
@@ -907,10 +908,10 @@ fn setup(
         icons_filled: font(include_bytes!("../assets/icons/FluentSystemIcons-Filled.ttf")),
     };
     gizmos.config_mut::<Overlay>().0.depth_bias = -1.0;
-    gizmos.config_mut::<Overlay>().0.line_width = 2.5;
+    gizmos.config_mut::<Overlay>().0.line.width = 2.5;
     gizmos.config_mut::<Thin>().0.depth_bias = -1.0;
-    gizmos.config_mut::<Thin>().0.line_width = 1.0;
-    gizmos.config_mut::<DefaultGizmoConfigGroup>().0.line_width = 1.0;
+    gizmos.config_mut::<Thin>().0.line.width = 1.0;
+    gizmos.config_mut::<DefaultGizmoConfigGroup>().0.line.width = 1.0;
     let wall = mats.add(StandardMaterial { base_color: Color::srgb(0.78, 0.76, 0.72), perceptual_roughness: 0.9, ..default() });
     let picked = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.62, 0.25), perceptual_roughness: 0.9, ..default() });
     let lit = mats.add(StandardMaterial { base_color: Color::srgb(0.90, 0.84, 0.70), perceptual_roughness: 0.9, ..default() });
@@ -941,10 +942,24 @@ fn setup(
         Transform::from_xyz(0.0, -0.02, 0.0),
     ));
     commands.spawn((
-        DirectionalLight { illuminance: 8000.0, shadows_enabled: true, ..default() },
+        DirectionalLight { illuminance: 8000.0, shadow_maps_enabled: true, ..default() },
         Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn(Camera3d::default());
+    // the level is drawn into a picture that a node in the layout shows, the size of the gap the
+    // panels leave. (A camera viewport would do the same, but Bevy 0.20 lights a viewport wrongly.)
+    let picture = images.add(Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None));
+    let level_camera = commands.spawn((Camera3d::default(), RenderTarget::Image(ImageRenderTarget { handle: picture, scale_factor: 1.0 }))).id();
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(TOOLBAR_HEIGHT),
+            right: Val::Px(PANEL_WIDTH),
+            bottom: Val::Px(STATUS_HEIGHT + BROWSER_HEIGHT),
+            ..default()
+        },
+        ViewportNode::new(level_camera),
+    ));
     // the level's camera only covers the viewport, so the panels need a camera of their own.
     // It's on another layer so it doesn't draw the viewport's lines over them.
     commands.spawn((Camera2d, Camera { order: 1, clear_color: ClearColorConfig::None, ..default() }, IsDefaultUiCamera, RenderLayers::layer(1)));
@@ -969,7 +984,7 @@ fn setup(
                 ..default()
             },
             BackgroundColor(BAR),
-            BorderColor(EDGE),
+            BorderColor::all(EDGE),
         ))
         .with_children(|p| {
             button(p, &fonts, Btn::Draw, "Draw Wall", None);
@@ -1001,7 +1016,7 @@ fn setup(
                 ..default()
             },
             BackgroundColor(PANEL),
-            BorderColor(EDGE),
+            BorderColor::all(EDGE),
         ))
         .with_children(|p| {
             p.spawn((
@@ -1025,7 +1040,7 @@ fn setup(
             .with_children(|t| {
                 for i in 0..TREE_ROWS {
                     t.spawn((
-                        Button,
+                        clickable(),
                         Node { height: Val::Px(ROW), flex_shrink: 0.0, align_items: AlignItems::Center, padding: UiRect::horizontal(Val::Px(PAD_X)), display: Display::None, ..default() },
                         BackgroundColor(Color::NONE),
                         TreeRow(i),
@@ -1038,16 +1053,16 @@ fn setup(
                             c.spawn((Text::new(""), fonts.icon(false), TextColor(TEXT), TreeText::Icon(i)));
                         });
                         r.spawn(Node { flex_grow: 1.0, margin: UiRect::left(Val::Px(4.0)), overflow: Overflow::clip(), ..default() }).with_children(|c| {
-                            c.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), TextLayout::new_with_no_wrap(), TreeText::Label(i)));
+                            c.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), TextLayout::no_wrap(), TreeText::Label(i)));
                         });
-                        r.spawn((Text::new(""), fonts.mono(), TextColor(TEXT_DIM), TextLayout::new_with_no_wrap(), TreeText::Detail(i)));
+                        r.spawn((Text::new(""), fonts.mono(), TextColor(TEXT_DIM), TextLayout::no_wrap(), TreeText::Detail(i)));
                     });
                 }
             });
             p.spawn((
                 Node { height: Val::Px(ROW), flex_shrink: 0.0, padding: UiRect::horizontal(Val::Px(PAD_X)), border: UiRect::top(Val::Px(1.0)), align_items: AlignItems::Center, ..default() },
                 BackgroundColor(BAR),
-                BorderColor(EDGE),
+                BorderColor::all(EDGE),
             ))
             .with_children(|h| {
                 h.spawn((Text::new("Properties"), fonts.inter(), TextColor(TEXT)));
@@ -1180,7 +1195,7 @@ fn setup(
 }
 
 /// The heading of a group of rows in the panel.
-fn section(p: &mut ChildBuilder, fonts: &Fonts, name: &str) {
+fn section(p: &mut ChildSpawnerCommands, fonts: &Fonts, name: &str) {
     p.spawn((
         Node { height: Val::Px(ROW), margin: UiRect::top(Val::Px(PAD_Y)), padding: UiRect::horizontal(Val::Px(PAD_X)), align_items: AlignItems::Center, ..default() },
         BackgroundColor(SECTION),
@@ -1191,7 +1206,7 @@ fn section(p: &mut ChildBuilder, fonts: &Fonts, name: &str) {
 }
 
 /// The thin line between groups of toolbar buttons.
-fn divider(p: &mut ChildBuilder) {
+fn divider(p: &mut ChildSpawnerCommands) {
     p.spawn((
         Node { width: Val::Px(1.0), height: Val::Px(16.0), margin: UiRect::horizontal(Val::Px(5.0)), ..default() },
         BackgroundColor(DIVIDER),
@@ -1199,11 +1214,10 @@ fn divider(p: &mut ChildBuilder) {
 }
 
 /// A flat button: no outline, and no background until it's on or under the pointer.
-fn button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, label: &str, field: Option<Field>) {
+fn button(p: &mut ChildSpawnerCommands, fonts: &Fonts, btn: Btn, label: &str, field: Option<Field>) {
     p.spawn((
-        Button,
-        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), align_items: AlignItems::Center, ..default() },
-        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        clickable(),
+        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(BUTTON_RADIUS)), ..default() },
         BackgroundColor(Color::NONE),
         btn,
     ))
@@ -1216,11 +1230,10 @@ fn button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, label: &str, field: Opt
 }
 
 /// A button with an icon before its words.
-fn icon_button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, glyph: char, label: &str) {
+fn icon_button(p: &mut ChildSpawnerCommands, fonts: &Fonts, btn: Btn, glyph: char, label: &str) {
     p.spawn((
-        Button,
-        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), column_gap: Val::Px(5.0), align_items: AlignItems::Center, ..default() },
-        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        clickable(),
+        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), column_gap: Val::Px(5.0), align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(BUTTON_RADIUS)), ..default() },
         BackgroundColor(Color::NONE),
         btn,
     ))
@@ -1231,7 +1244,7 @@ fn icon_button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, glyph: char, label
 }
 
 /// One row of the property grid: a name, a value, and optionally - and + buttons.
-fn property(p: &mut ChildBuilder, fonts: &Fonts, name: &str, field: Field, steps: Option<(Btn, Btn)>) {
+fn property(p: &mut ChildSpawnerCommands, fonts: &Fonts, name: &str, field: Field, steps: Option<(Btn, Btn)>) {
     p.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), ..default() })
         .with_children(|r| {
             r.spawn(Node { width: Val::Px(LABEL_WIDTH), ..default() }).with_children(|l| {
@@ -1247,11 +1260,10 @@ fn property(p: &mut ChildBuilder, fonts: &Fonts, name: &str, field: Field, steps
         });
 }
 
-fn stepper(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, label: &str) {
+fn stepper(p: &mut ChildSpawnerCommands, fonts: &Fonts, btn: Btn, label: &str) {
     p.spawn((
-        Button,
-        Node { width: Val::Px(18.0), height: Val::Px(18.0), margin: UiRect::left(Val::Px(2.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
-        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        clickable(),
+        Node { width: Val::Px(18.0), height: Val::Px(18.0), margin: UiRect::left(Val::Px(2.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(BUTTON_RADIUS)), ..default() },
         BackgroundColor(CONTROL),
         btn,
     ))
@@ -1379,8 +1391,8 @@ fn navigate(
     mut ed: ResMut<Ed>,
     input: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
-    mut motion: EventReader<MouseMotion>,
-    mut wheel: EventReader<MouseWheel>,
+    mut motion: MessageReader<MouseMotion>,
+    mut wheel: MessageReader<MouseWheel>,
     time: Res<Time>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut thumbnails: Query<&mut ScrollPosition, With<BrowserList>>,
@@ -1388,12 +1400,12 @@ fn navigate(
     let ed = &mut *ed;
     let moved: Vec2 = motion.read().map(|m| m.delta).sum();
     let mut scroll: f32 = wheel.read().map(|w| w.y.signum()).sum();
-    let Ok(window) = windows.get_single() else { return };
+    let Ok(window) = windows.single() else { return };
     // over the texture browser, the wheel goes through the thumbnails
     let top_of_browser = window.height() - STATUS_HEIGHT - BROWSER_HEIGHT;
     if window.cursor_position().is_some_and(|c| c.y >= top_of_browser && c.x < window.width() - PANEL_WIDTH) {
         for mut list in &mut thumbnails {
-            list.offset_x -= scroll * THUMB_WIDTH;
+            list.0.x -= scroll * THUMB_WIDTH;
         }
         scroll = 0.0;
     }
@@ -1541,7 +1553,7 @@ fn mouse(
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
 ) {
     let ed = &mut *ed;
-    let (Ok(window), Ok((cam, cam_at))) = (windows.get_single(), cams.get_single()) else { return };
+    let (Ok(window), Ok((cam, cam_at))) = (windows.single(), cams.single()) else { return };
     let view = view_rect(window);
     let free = input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let rules = ed.rules(free);
@@ -1829,7 +1841,7 @@ fn load_textures(
     mut ed: ResMut<Ed>,
     mut library: ResMut<Library>,
     mut images: ResMut<Assets<Image>>,
-    mut dropped: EventReader<FileDragAndDrop>,
+    mut dropped: MessageReader<FileDragAndDrop>,
     time: Res<Time>,
     mut waited: Local<f32>,
     mut seen: Local<u64>,
@@ -1936,7 +1948,7 @@ fn hierarchy(
     mut ed: ResMut<Ed>,
     fonts: Res<Fonts>,
     time: Res<Time>,
-    area: Query<(&ComputedNode, &GlobalTransform), With<TreeArea>>,
+    area: Query<(&ComputedNode, &UiGlobalTransform), With<TreeArea>>,
     mut rows: Query<(&TreeRow, &Interaction, &mut Node, &mut BackgroundColor)>,
     pressed: Query<(&TreeRow, &Interaction), Changed<Interaction>>,
     mut texts: Query<(&TreeText, &mut Text, &mut TextFont, &mut TextColor)>,
@@ -1947,9 +1959,9 @@ fn hierarchy(
     mut last_click: Local<(f32, Option<Item>)>,
 ) {
     let ed = &mut *ed;
-    let Ok((node, at)) = area.get_single() else { return };
+    let Ok((node, at)) = area.single() else { return };
     let scale = node.inverse_scale_factor();
-    ed.tree_area = Rect::from_center_size(at.translation().truncate() * scale, node.size() * scale);
+    ed.tree_area = Rect::from_center_size(at.translation * scale, node.size() * scale);
     let fits = (((ed.tree_area.height() - PAD_Y * 2.0) / ROW).floor().max(1.0) as usize).min(TREE_ROWS);
     let rebuild = |ed: &mut Ed, built: &mut Option<(u64, u64)>, opened: u64| {
         // not while a drag reshapes the level every frame: the tree follows when it's let go
@@ -2112,8 +2124,8 @@ fn hierarchy(
 /// A wall's own cube with its texture laid out on it.
 fn laid_out(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, b: &WallBox, tile: f64, fit: bool) -> Handle<Mesh> {
     let handle = own.get_or_insert_with(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
-    if let Some(mesh) = meshes.get_mut(&*handle) {
-        set_box_uvs(mesh, b, tile, fit);
+    if let Some(mut mesh) = meshes.get_mut(&*handle) {
+        set_box_uvs(&mut mesh, b, tile, fit);
     }
     handle.clone()
 }
@@ -2256,18 +2268,19 @@ fn sync_walls(
 /// Points the one camera. This is the whole flip between 2D and 3D.
 fn apply_view(
     ed: Res<Ed>,
-    mut cams: Query<(&mut Camera, &mut Transform, &mut Projection), With<Camera3d>>,
+    mut cams: Query<(&mut RenderTarget, &mut Transform, &mut Projection), With<Camera3d>>,
     mut suns: Query<&mut DirectionalLight>,
     mut shown: Local<Option<(View, f32)>>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let Ok((mut cam, mut tf, mut projection)) = cams.get_single_mut() else { return };
-    if let Ok(window) = windows.get_single() {
-        let view = view_rect(window);
+    let Ok((mut cam, mut tf, mut projection)) = cams.single_mut() else { return };
+    if let Ok(window) = windows.single() {
         let scale = window.scale_factor();
-        let (at, size) = ((view.min * scale).as_uvec2(), (view.size() * scale).as_uvec2().max(UVec2::ONE));
-        if cam.viewport.as_ref().is_none_or(|v| v.physical_position != at || v.physical_size != size) {
-            cam.viewport = Some(Viewport { physical_position: at, physical_size: size, ..default() });
+        // so the camera measures in the same pixels as the window
+        if let RenderTarget::Image(picture) = &mut *cam {
+            if picture.scale_factor != scale {
+                picture.scale_factor = scale;
+            }
         }
     }
     *tf = match ed.view {
@@ -2286,7 +2299,7 @@ fn apply_view(
         View::Walk => Projection::Perspective(PerspectiveProjection::default()),
     };
     for mut sun in &mut suns {
-        sun.shadows_enabled = ed.view == View::Walk;
+        sun.shadow_maps_enabled = ed.view == View::Walk;
     }
 }
 
@@ -2364,7 +2377,7 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
     let at = |p: P| Vec3::new(p[0] as f32, 0.01, p[1] as f32);
     let size = if ed.view == View::Top { ed.top_zoom * 0.006 } else { 0.08 };
     if ed.view == View::Top {
-        let Ok(window) = windows.get_single() else { return };
+        let Ok(window) = windows.single() else { return };
         let view = view_rect(window);
         let center = ed.top_center;
         let reach = ed.top_zoom * view.width() / view.height() / 2.0 + 2.0;
@@ -2643,7 +2656,7 @@ fn show_text(
         }
     }
 
-    if let Ok((entity, mut window)) = windows.get_single_mut() {
+    if let Ok((entity, mut window)) = windows.single_mut() {
         if *icon != Some(ed.icon) {
             *icon = Some(ed.icon);
             commands.entity(entity).insert(CursorIcon::System(ed.icon));
@@ -2677,20 +2690,19 @@ fn browser(
     if *shown != ed.library {
         *shown = ed.library.clone();
         *seen = 0;
-        let Ok(row) = list.get_single() else { return };
-        commands.entity(row).despawn_descendants().with_children(|p| {
+        let Ok(row) = list.single() else { return };
+        commands.entity(row).despawn_related::<Children>().with_children(|p| {
             for (i, file) in shown.iter().enumerate() {
                 p.spawn((
-                    Button,
-                    Node { width: Val::Px(THUMB_WIDTH), flex_shrink: 0.0, flex_direction: FlexDirection::Column, align_items: AlignItems::Center, padding: UiRect::top(Val::Px(PAD_Y)), ..default() },
-                    BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+                    clickable(),
+                    Node { width: Val::Px(THUMB_WIDTH), flex_shrink: 0.0, flex_direction: FlexDirection::Column, align_items: AlignItems::Center, padding: UiRect::top(Val::Px(PAD_Y)), border_radius: BorderRadius::all(Val::Px(BUTTON_RADIUS)), ..default() },
                     BackgroundColor(Color::NONE),
                     Btn::Texture(i),
                 ))
                 .with_children(|t| {
                     t.spawn((ImageNode { color: CONTROL, ..default() }, Node { width: Val::Px(THUMB), height: Val::Px(THUMB), ..default() }, Thumb(i)));
                     let name: String = texture::short_name(file).chars().take(11).collect();
-                    t.spawn((Text::new(name), fonts.inter(), TextColor(TEXT), TextLayout::new_with_no_wrap()));
+                    t.spawn((Text::new(name), fonts.inter(), TextColor(TEXT), TextLayout::no_wrap()));
                 });
             }
         });
@@ -2705,12 +2717,12 @@ fn browser(
             }
         }
     }
-    let Ok((mut node, mut image)) = ghost.get_single_mut() else { return };
+    let Ok((mut node, mut image)) = ghost.single_mut() else { return };
     let held = match ed.drag {
         Drag::Texture { index } => picture_of(ed.library.get(index)),
         _ => None,
     };
-    let Ok(window) = windows.get_single() else { return };
+    let Ok(window) = windows.single() else { return };
     let pointer = ed.fake_pointer.map(|c| c + view_rect(window).min).or(window.cursor_position());
     match held.zip(pointer) {
         Some((picture, at)) => {
@@ -2749,7 +2761,7 @@ fn autosave(mut ed: ResMut<Ed>, time: Res<Time>, mut waited: Local<f32>, mut kep
 }
 
 /// Closing the window never loses work: anything unsaved goes in a file next to the level.
-fn keep_unsaved_work(ed: Res<Ed>, mut closing: EventReader<WindowCloseRequested>) {
+fn keep_unsaved_work(ed: Res<Ed>, mut closing: MessageReader<WindowCloseRequested>) {
     if closing.read().next().is_none() {
         return;
     }
@@ -2773,7 +2785,7 @@ fn shots(
     mut frames: Local<u32>,
     mut times: Local<(Vec<f32>, Vec<f32>)>,
     time: Res<Time>,
-    mut exit: EventWriter<AppExit>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     let Ok(dir) = std::env::var("EZA_EDIT_SHOTS") else { return };
@@ -2809,7 +2821,7 @@ fn shots(
             let worst = times.1.iter().copied().fold(0.0, f32::max);
             let (normal, flip) = (middle(&mut times.0), middle(&mut times.1));
             println!("frames in ms: ordinary {:.2}, after a flip {:.2}, worst after a flip {:.2} ({} flip frames)", normal, flip, worst, times.1.len());
-            exit.send(AppExit::Success);
+            exit.write(AppExit::Success);
         }
         _ if n >= FIRST_FLIP && (n - FIRST_FLIP) % 20 == 0 => ed.flip(),
         _ => {}
@@ -2828,7 +2840,7 @@ fn bench(
     if std::env::var("EZA_EDIT_BENCH").is_err() {
         return;
     }
-    let Ok(window) = windows.get_single() else { return };
+    let Ok(window) = windows.single() else { return };
     const PHASES: [&str; 8] = ["2D idle", "2D hover", "2D draw tool", "2D drag corner", "3D idle", "3D hover", "3D drag wall", "flip"];
     const WARM: u32 = 120;
     const LENGTH: u32 = 150;
@@ -2984,11 +2996,12 @@ fn drive(
     mut keyboard: ResMut<ButtonInput<KeyCode>>,
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
-    nodes: Query<(&Btn, &GlobalTransform, &Interaction)>,
-    tree_rows: Query<(&TreeRow, &GlobalTransform)>,
-    mut touches: EventWriter<TouchInput>,
-    mut files: EventWriter<FileDragAndDrop>,
-    mut closing: EventWriter<WindowCloseRequested>,
+    nodes: Query<(&Btn, &UiGlobalTransform)>,
+    mut press: Query<(&Btn, &mut Interaction)>,
+    tree_rows: Query<(&TreeRow, &UiGlobalTransform)>,
+    mut touches: MessageWriter<TouchInput>,
+    mut files: MessageWriter<FileDragAndDrop>,
+    mut closing: MessageWriter<WindowCloseRequested>,
     time: Res<Time>,
     mut frame: Local<u32>,
     mut was: Local<String>,
@@ -2996,8 +3009,8 @@ fn drive(
 ) {
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     let Ok(mode) = std::env::var("EZA_EDIT_DRIVE") else { return };
-    let Ok((cam, cam_at)) = cams.get_single() else { return };
-    let Ok((window_entity, mut window)) = windows.get_single_mut() else { return };
+    let Ok((cam, cam_at)) = cams.single() else { return };
+    let Ok((window_entity, mut window)) = windows.single_mut() else { return };
     // `watch`: says whenever the status line, the walls or a picture changes, for checking hot reload
     if mode == "watch" {
         let height = ed.doc.walls.values().next().map_or(0.0, |w| w.height);
@@ -3016,10 +3029,10 @@ fn drive(
         window.set_physical_cursor_position(None);
         *frame += 1;
         let ed = &mut *ed;
-        let row = |n: usize| tree_rows.iter().find(|r| r.0 .0 == n).map(|r| r.1.translation().truncate() / window.scale_factor());
+        let row = |n: usize| tree_rows.iter().find(|r| r.0 .0 == n).map(|r| r.1.translation / window.scale_factor());
         let mut tap = |n: usize, phase: TouchPhase| {
             if let Some(position) = row(n) {
-                touches.send(TouchInput { phase, position, window: window_entity, force: None, id: 1 });
+                touches.write(TouchInput { phase, position, window: window_entity, force: None, id: 1 });
             }
         };
         let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
@@ -3056,7 +3069,7 @@ fn drive(
                 shot(&mut commands, "tree_framed.png");
             }
             80 => {
-                closing.send(WindowCloseRequested { window: window_entity });
+                closing.write(WindowCloseRequested { window: window_entity });
             }
             _ => {}
         }
@@ -3072,7 +3085,7 @@ fn drive(
             ed.undo();
             println!("after one undo: walls {} back at the save {}", ed.doc.walls.len(), ed.doc == ed.saved);
             ed.redo();
-            closing.send(WindowCloseRequested { window: window_entity });
+            closing.write(WindowCloseRequested { window: window_entity });
         }
         return;
     }
@@ -3106,7 +3119,7 @@ fn drive(
     let left = MouseButton::Left;
     // takes hold of a thumbnail the way a press on it would
     let scale = window.scale_factor();
-    let thumb = |n: usize| nodes.iter().find(|x| *x.0 == Btn::Texture(n)).map_or(Vec2::ZERO, |x| x.1.translation().truncate() / scale);
+    let thumb = |n: usize| nodes.iter().find(|x| *x.0 == Btn::Texture(n)).map_or(Vec2::ZERO, |x| x.1.translation / scale);
     let tap = |phase: TouchPhase, position: Vec2| TouchInput { phase, position, window: window_entity, force: None, id: 1 };
     let off_view = Some(Vec2::new(-50.0, -50.0));
     let on_walls = |ed: &Ed| {
@@ -3123,21 +3136,20 @@ fn drive(
         let since = *frame - FIRST_CLICK - *extra;
         let (i, phase) = ((since / FRAMES_PER_CLICK) as usize, since % FRAMES_PER_CLICK);
         if let Some((btn, name)) = CLICKS.get(i) {
-            let touch = |phase: TouchPhase, position: Vec2| TouchInput { phase, position, window: window_entity, force: None, id: 1 };
-            let spot = nodes.iter().find(|n| n.0 == btn).map(|n| n.1.translation().truncate() / window.scale_factor());
-            match (phase, spot) {
-                (0, Some(p)) => {
+            // pressed the way the UI marks a press, so a real mouse over the window can't take
+            // the click; the thumbnails and the hierarchy still go through real pointer input
+            match phase {
+                0 => {
                     *was = state(ed);
-                    touches.send(touch(TouchPhase::Started, p));
+                    if let Some((_, mut interaction)) = press.iter_mut().find(|(b, _)| *b == btn) {
+                        *interaction = Interaction::Pressed;
+                    }
                 }
-                (3, Some(p)) => {
-                    touches.send(touch(TouchPhase::Ended, p));
-                }
-                (6, _) if *was == state(ed) && *tries < 2 => {
+                6 if *was == state(ed) && *tries < 2 => {
                     *tries += 1;
                     *extra += phase + 1;
                 }
-                (6, _) => {
+                6 => {
                     println!("{}: {}", name, if *was == state(ed) { "NOTHING HAPPENED" } else { "ok" });
                     *tries = 0;
                 }
@@ -3146,7 +3158,7 @@ fn drive(
         } else if i == CLICKS.len() && phase == 0 {
             println!("after clicking: walls {} problems {} undo steps {}", ed.doc.walls.len(), ed.issues.len(), ed.undo.len());
             println!("closing with {} walls unsaved", ed.doc.walls.len());
-            closing.send(WindowCloseRequested { window: window_entity });
+            closing.write(WindowCloseRequested { window: window_entity });
         }
         return;
     }
@@ -3330,10 +3342,10 @@ fn drive(
             println!("textures in the browser: {:?}", ed.library);
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.send(tap(TouchPhase::Started, thumb(0)));
+            touches.write(tap(TouchPhase::Started, thumb(0)));
         }
         175 => {
-            touches.send(tap(TouchPhase::Ended, thumb(0)));
+            touches.write(tap(TouchPhase::Ended, thumb(0)));
         }
         176 => to(ed, Vec3::new(1.0, 0.0, 0.0)),
         180 => {
@@ -3346,10 +3358,10 @@ fn drive(
         186 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.send(tap(TouchPhase::Started, thumb(3)));
+            touches.write(tap(TouchPhase::Started, thumb(3)));
         }
         189 => {
-            touches.send(tap(TouchPhase::Ended, thumb(3)));
+            touches.write(tap(TouchPhase::Ended, thumb(3)));
         }
         190 => to(ed, Vec3::new(2.0, 0.0, 1.5)),
         194 => {
@@ -3368,10 +3380,10 @@ fn drive(
         200 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.send(tap(TouchPhase::Started, thumb(1)));
+            touches.write(tap(TouchPhase::Started, thumb(1)));
         }
         203 => {
-            touches.send(tap(TouchPhase::Ended, thumb(1)));
+            touches.write(tap(TouchPhase::Ended, thumb(1)));
         }
         204 => to(ed, Vec3::new(-6.0, 0.0, -6.0)),
         208 => println!("over nothing: {} / cursor {:?}", status(ed), ed.icon),
@@ -3383,11 +3395,11 @@ fn drive(
             let (good, bad) = (folder.join("eza_drive_import.png"), folder.join("eza_drive_notes.txt"));
             let _ = std::fs::write(&bad, "hello");
             let _ = std::fs::write(&good, texture::plain_png([200, 200, 210]));
-            files.send(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: bad });
+            files.write(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: bad });
         }
         215 => println!("after a bad import: {}", status(ed)),
         216 => {
-            files.send(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: std::env::temp_dir().join("eza_drive_import.png") });
+            files.write(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: std::env::temp_dir().join("eza_drive_import.png") });
         }
         218 => println!("after importing: {} / {:?}", status(ed), ed.library),
         // a texture whose file has gone is shown as missing and listed as a problem
@@ -3413,10 +3425,10 @@ fn drive(
         248 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.send(tap(TouchPhase::Started, thumb(1)));
+            touches.write(tap(TouchPhase::Started, thumb(1)));
         }
         251 => {
-            touches.send(tap(TouchPhase::Ended, thumb(1)));
+            touches.write(tap(TouchPhase::Ended, thumb(1)));
         }
         252 => to(ed, Vec3::new(1.0, 1.5, 0.1)),
         256 => println!("holding it in 3D: {} / preview {:?}", status(ed), ed.preview),

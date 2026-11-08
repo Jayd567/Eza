@@ -139,8 +139,8 @@ fn spawn_particle(
             MeshMaterial3d(mat.clone()),
             Transform::from_translation(origin).with_scale(Vec3::splat(size0)),
             Particle { mat: Some(mat), ..p },
-            bevy::pbr::NotShadowCaster,
-            bevy::pbr::NotShadowReceiver,
+            bevy::light::NotShadowCaster,
+            bevy::light::NotShadowReceiver,
         ));
     }
 }
@@ -183,7 +183,7 @@ pub(super) fn particles(
             }
             None => {
                 tf.scale = Vec3::splat(size);
-                if let Some(m) = p.mat.as_ref().and_then(|h| mats.get_mut(h)) {
+                if let Some(mut m) = p.mat.as_ref().and_then(|h| mats.get_mut(h)) {
                     m.base_color = c.into();
                 }
             }

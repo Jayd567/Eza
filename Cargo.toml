@@ -11,10 +11,14 @@ engine = ["dep:bevy", "dep:blake3"]
 [dependencies]
 # pure-Rust image decoding for `load "picture.png"` (the same crate Bevy uses)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
-bevy = { version = "0.15", optional = true, default-features = false, features = [
-    "bevy_winit", "bevy_window", "bevy_render", "bevy_core_pipeline", "bevy_pbr",
-    "multi_threaded", "tonemapping_luts", "ktx2", "zstd",
-    "bevy_ui", "bevy_text", "default_font", "bevy_sprite", "bevy_gizmos",
+bevy = { version = "0.20.1", optional = true, default-features = false, features = [
+    "std", "async_executor", "multi_threaded", "bevy_log", "bevy_asset",
+    "bevy_winit", "bevy_window", "default_font",
+    "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_mesh",
+    "bevy_image", "bevy_shader", "bevy_color", "tonemapping_luts", "ktx2", "zstd_rust", "hdr",
+    "bevy_post_process", "bevy_anti_alias",
+    "bevy_ui", "bevy_ui_render", "bevy_text", "bevy_sprite", "bevy_sprite_render",
+    "bevy_gizmos", "bevy_gizmos_render",
     "bevy_audio", "wav", "vorbis", "mp3",
 ] }
 # `fetch(url)`: HTTP with the operating system's own TLS (no C compiler needed)

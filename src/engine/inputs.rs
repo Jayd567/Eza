@@ -118,7 +118,7 @@ pub(super) fn spawn_input(
         options,
         placeholder: o.get("placeholder").map(|p| p.display()).unwrap_or(label.clone()),
         color: text,
-        char_w: 0.6 * font.font_size,
+        char_w: 0.6 * text_px(&font),
         width: w,
         max_len: n("max_length", 200.0) as usize,
         font: font.clone(),
@@ -126,7 +126,7 @@ pub(super) fn spawn_input(
     let abs = |left: Val, top: Val, width: Val, height: Val| Node { position_type: PositionType::Absolute, left, top, width, height, ..default() };
     match kind {
         InputKind::Text => {
-            let t = commands.spawn((Text::new(""), TextColor(text), font, TextLayout::new_with_no_wrap())).id();
+            let t = commands.spawn((Text::new(""), TextColor(text), font, TextLayout::no_wrap())).id();
             commands.entity(e).add_child(t);
             inp.text = Some(t);
         }
@@ -134,17 +134,15 @@ pub(super) fn spawn_input(
             // the track is inset by the knob's radius so the knob never sticks out
             let inner = commands.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(8.0), right: Val::Px(8.0), top: Val::Px(0.0), bottom: Val::Px(0.0), ..default() }).id();
             let bar = |c: Color, width: Val| (
-                Node { margin: UiRect::top(Val::Px(-3.0)), ..abs(Val::Px(0.0), Val::Percent(50.0), width, Val::Px(6.0)) },
+                Node { margin: UiRect::top(Val::Px(-3.0)), border_radius: BorderRadius::all(Val::Px(3.0)), ..abs(Val::Px(0.0), Val::Percent(50.0), width, Val::Px(6.0)) },
                 BackgroundColor(c),
-                BorderRadius::all(Val::Px(3.0)),
             );
             let track = commands.spawn(bar(Color::srgb(0.3, 0.3, 0.34), Val::Percent(100.0))).id();
             let fill = commands.spawn(bar(accent, Val::Percent(0.0))).id();
             let knob = commands
                 .spawn((
-                    Node { margin: UiRect { left: Val::Px(-8.0), top: Val::Px(-8.0), ..default() }, ..abs(Val::Percent(0.0), Val::Percent(50.0), Val::Px(16.0), Val::Px(16.0)) },
+                    Node { margin: UiRect { left: Val::Px(-8.0), top: Val::Px(-8.0), ..default() }, border_radius: BorderRadius::all(Val::Px(8.0)), ..abs(Val::Percent(0.0), Val::Percent(50.0), Val::Px(16.0), Val::Px(16.0)) },
                     BackgroundColor(Color::WHITE),
-                    BorderRadius::all(Val::Px(8.0)),
                 ))
                 .id();
             commands.entity(inner).add_children(&[track, fill, knob]);
@@ -160,24 +158,23 @@ pub(super) fn spawn_input(
                         border: UiRect::all(Val::Px(2.0)),
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
-                        ..abs(Val::Px(0.0), Val::Percent(50.0), Val::Px(size), Val::Px(size))
+                        border_radius: BorderRadius::all(Val::Px(4.0)), ..abs(Val::Px(0.0), Val::Percent(50.0), Val::Px(size), Val::Px(size))
                     },
-                    BorderColor(Color::srgb(0.6, 0.6, 0.65)),
+                    BorderColor::all(Color::srgb(0.6, 0.6, 0.65)),
                     BackgroundColor(Color::srgb(0.1, 0.1, 0.12)),
-                    BorderRadius::all(Val::Px(4.0)),
                 ))
                 .id();
-            let mark = commands.spawn((Node { width: Val::Px(size / 2.0), height: Val::Px(size / 2.0), ..default() }, BackgroundColor(accent), BorderRadius::all(Val::Px(2.0)), Visibility::Hidden)).id();
+            let mark = commands.spawn((Node { width: Val::Px(size / 2.0), height: Val::Px(size / 2.0), border_radius: BorderRadius::all(Val::Px(2.0)), ..default() }, BackgroundColor(accent), Visibility::Hidden)).id();
             commands.entity(bx).add_child(mark);
             let holder = commands.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(size + 8.0), top: Val::Px(0.0), bottom: Val::Px(0.0), align_items: AlignItems::Center, ..default() }).id();
-            let t = commands.spawn((Text::new(label), TextColor(text), font, TextLayout::new_with_no_wrap())).id();
+            let t = commands.spawn((Text::new(label), TextColor(text), font, TextLayout::no_wrap())).id();
             commands.entity(holder).add_child(t);
             commands.entity(e).add_children(&[bx, holder]);
             inp.mark = Some(mark);
         }
         InputKind::Drop => {
-            let t = commands.spawn((Text::new(""), TextColor(text), font.clone(), TextLayout::new_with_no_wrap())).id();
-            let arrow = commands.spawn((Text::new("v"), TextColor(text.with_alpha(0.6)), TextFont { font_size: font.font_size * 0.8, ..font })).id();
+            let t = commands.spawn((Text::new(""), TextColor(text), font.clone(), TextLayout::no_wrap())).id();
+            let arrow = commands.spawn((Text::new("v"), TextColor(text.with_alpha(0.6)), TextFont { font_size: FontSize::Px(text_px(&font) * 0.8), ..font })).id();
             commands.entity(e).add_children(&[t, arrow]);
             inp.text = Some(t);
         }
@@ -219,10 +216,10 @@ fn run_handler(rt: &mut Runtime, key: &Key2) {
     }
 }
 
-fn open_list(commands: &mut Commands, inp: &GuiInput, gt: &GlobalTransform, cn: &ComputedNode, scale: f32) -> Entity {
+fn open_list(commands: &mut Commands, inp: &GuiInput, gt: &UiGlobalTransform, cn: &ComputedNode, scale: f32) -> Entity {
     let size = cn.size() / scale;
-    let center = gt.translation().truncate() / scale;
-    let row = inp.font.font_size * 1.25 + 10.0;
+    let center = gt.translation / scale;
+    let row = text_px(&inp.font) * 1.25 + 10.0;
     let list = commands
         .spawn((
             Node {
@@ -232,23 +229,22 @@ fn open_list(commands: &mut Commands, inp: &GuiInput, gt: &GlobalTransform, cn: 
                 width: Val::Px(size.x),
                 flex_direction: FlexDirection::Column,
                 overflow: Overflow::clip(),
-                ..default()
+                border_radius: BorderRadius::all(Val::Px(4.0)), ..default()
             },
             BackgroundColor(Color::srgb(0.16, 0.16, 0.19)),
-            BorderRadius::all(Val::Px(4.0)),
             GlobalZIndex(900),
         ))
         .id();
     for opt in &inp.options {
         let item = commands
             .spawn((
-                Button,
+                clickable(),
                 Node { height: Val::Px(row), padding: UiRect::horizontal(Val::Px(10.0)), align_items: AlignItems::Center, ..default() },
                 BackgroundColor(Color::srgb(0.16, 0.16, 0.19)),
                 DropOption { key: inp.key.clone(), value: opt.clone() },
             ))
             .with_children(|p| {
-                p.spawn((Text::new(opt.clone()), TextColor(inp.color), inp.font.clone(), TextLayout::new_with_no_wrap()));
+                p.spawn((Text::new(opt.clone()), TextColor(inp.color), inp.font.clone(), TextLayout::no_wrap()));
             })
             .id();
         commands.entity(list).add_child(item);
@@ -260,10 +256,10 @@ fn open_list(commands: &mut Commands, inp: &GuiInput, gt: &GlobalTransform, cn: 
 pub(super) fn gui_inputs(
     mut commands: Commands,
     mut rt: NonSendMut<Runtime>,
-    mut inputs: Query<(&Interaction, &mut GuiInput, &GlobalTransform, &ComputedNode)>,
+    mut inputs: Query<(&Interaction, &mut GuiInput, &UiGlobalTransform, &ComputedNode)>,
     mut opts: Query<(&Interaction, &DropOption, &mut BackgroundColor)>,
     mouse: Res<ButtonInput<MouseButton>>,
-    mut typed: EventReader<KeyboardInput>,
+    mut typed: MessageReader<KeyboardInput>,
     windows: Query<&Window>,
 ) {
     let events: Vec<KeyboardInput> = typed.read().cloned().collect();
@@ -272,7 +268,7 @@ pub(super) fn gui_inputs(
         return;
     }
     let clicked = mouse.just_pressed(MouseButton::Left);
-    let window = windows.get_single().ok();
+    let window = windows.single().ok();
     let cursor = window.and_then(|w| w.physical_cursor_position());
     let scale = window.map_or(1.0, |w| w.scale_factor());
 
@@ -289,7 +285,7 @@ pub(super) fn gui_inputs(
     }
     let close_list = |commands: &mut Commands, rt: &mut Runtime| {
         if let Some(l) = rt.dropdown.take() {
-            commands.entity(l).despawn_recursive();
+            commands.entity(l).despawn();
         }
     };
     let mut handlers: Vec<Key2> = vec![];
@@ -327,7 +323,7 @@ pub(super) fn gui_inputs(
                 rt.drag = None;
             } else if let Some(c) = cursor {
                 let size = cn.size();
-                let (left, width) = (gt.translation().x - size.x / 2.0 + 8.0 * scale, (size.x - 16.0 * scale).max(1.0));
+                let (left, width) = (gt.translation.x - size.x / 2.0 + 8.0 * scale, (size.x - 16.0 * scale).max(1.0));
                 let t = ((c.x - left) / width).clamp(0.0, 1.0) as f64;
                 let mut v = inp.min + t * (inp.max - inp.min);
                 if inp.step > 0.0 {
@@ -455,20 +451,20 @@ pub(super) fn input_sync(
 /// slider, checkbox and dropdown by itself, so input handling can be checked with EZA_SCREENSHOT.
 pub(super) fn scripted_inputs(
     mut frame: Local<u32>,
-    inputs: Query<(&GuiInput, &GlobalTransform, &ComputedNode)>,
-    opts: Query<&GlobalTransform, With<DropOption>>,
+    inputs: Query<(&GuiInput, &UiGlobalTransform, &ComputedNode)>,
+    opts: Query<&UiGlobalTransform, With<DropOption>>,
     mut windows: Query<(Entity, &mut Window)>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
-    mut keys: EventWriter<KeyboardInput>,
+    mut keys: MessageWriter<KeyboardInput>,
 ) {
     if std::env::var("EZA_TEST_INPUTS").is_err() {
         return;
     }
     *frame += 1;
     let f = *frame;
-    let Ok((win, mut w)) = windows.get_single_mut() else { return };
+    let Ok((win, mut w)) = windows.single_mut() else { return };
     // (center, size) of the first input of a kind, in physical pixels
-    let find = |k: InputKind| inputs.iter().find(|(i, _, _)| i.kind == k).map(|(_, gt, cn)| (gt.translation().truncate(), cn.size()));
+    let find = |k: InputKind| inputs.iter().find(|(i, _, _)| i.kind == k).map(|(_, gt, cn)| (gt.translation, cn.size()));
     let at = |k: InputKind, frac: f32| find(k).map(|(c, s)| Vec2::new(c.x - s.x / 2.0 + frac * s.x, c.y));
     let target = match f {
         30 => at(InputKind::Text, 0.5),
@@ -476,7 +472,7 @@ pub(super) fn scripted_inputs(
         42 => at(InputKind::Slider, 0.7),
         50 => at(InputKind::Check, 0.05),
         60 => at(InputKind::Drop, 0.5),
-        66 => opts.iter().last().map(|gt| gt.translation().truncate()),
+        66 => opts.iter().last().map(|gt| gt.translation),
         _ => None,
     };
     if let Some(p) = target {
@@ -487,7 +483,7 @@ pub(super) fn scripted_inputs(
         32 | 44 | 52 | 62 | 68 => mouse.release(MouseButton::Left),
         33..=35 => {
             let ch = ["A", "d", "a"][(f - 33) as usize];
-            keys.send(KeyboardInput { key_code: KeyCode::KeyA, logical_key: Key::Character(ch.into()), state: bevy::input::ButtonState::Pressed, repeat: false, window: win });
+            keys.write(KeyboardInput { key_code: KeyCode::KeyA, logical_key: Key::Character(ch.into()), state: bevy::input::ButtonState::Pressed, text: Some(ch.into()), repeat: false, window: win });
         }
         _ => {}
     }

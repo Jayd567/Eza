@@ -4,10 +4,10 @@
 //! Plain data with no engine in it, so the rules here are tested without opening a window.
 use crate::value::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Bumped when the file format changes.
-pub const FORMAT: f64 = 2.0;
+pub const FORMAT: f64 = 3.0;
 pub const DEFAULT_HEIGHT: f64 = 3.0;
 pub const DEFAULT_THICKNESS: f64 = 0.2;
 /// How many meters one repeat of a texture covers, to match the one meter grid.
@@ -38,6 +38,27 @@ pub struct Surface {
     pub fit: bool,
 }
 
+/// How a wall's surface takes the light: what any renderer needs besides its shape and texture.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Finish {
+    /// a tint for the texture, or the wall's own color without one, 0 to 1. `None` is the usual.
+    pub color: Option<[f64; 3]>,
+    /// 0 is a mirror, 1 is chalk
+    pub roughness: f64,
+    /// 0 is paint, stone or wood, 1 is bare metal
+    pub metallic: f64,
+    /// a normal map from the level's folder, for bumps the light can catch
+    pub normal_map: Option<String>,
+}
+
+pub const DEFAULT_ROUGHNESS: f64 = 0.85;
+
+impl Default for Finish {
+    fn default() -> Self {
+        Finish { color: None, roughness: DEFAULT_ROUGHNESS, metallic: 0.0, normal_map: None }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Wall {
     pub a: u64,
@@ -45,6 +66,30 @@ pub struct Wall {
     pub height: f64,
     pub thickness: f64,
     pub surface: Option<Surface>,
+    pub finish: Finish,
+}
+
+/// A lamp in the level: light shining every way from one point.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Lamp {
+    /// x, height, z
+    pub at: [f64; 3],
+    /// 0 to 1
+    pub color: [f64; 3],
+    /// how bright, in lumens (the camera is set for daylight, so indoor lamps need big numbers)
+    pub brightness: f64,
+    /// how far it reaches, in meters
+    pub range: f64,
+}
+
+pub const DEFAULT_BRIGHTNESS: f64 = 100_000.0;
+pub const DEFAULT_RANGE: f64 = 12.0;
+pub const LAMP_HEIGHT: f64 = 2.5;
+
+/// Whether a file named in a level stays inside the level's folder: no drive or server, nothing
+/// starting from the top, and no `..`. A level from someone else must not reach anywhere else.
+pub fn stays_inside(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['/', '\\']) && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Where a point landed after snapping.
@@ -171,6 +216,7 @@ impl Settings {
 pub struct Level {
     pub verts: BTreeMap<u64, P>,
     pub walls: BTreeMap<u64, Wall>,
+    pub lamps: BTreeMap<u64, Lamp>,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -225,7 +271,7 @@ fn box_around(a: P, b: P, spare: f64) -> (P, P) {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.next_id == other.next_id
     }
 }
 
@@ -424,6 +470,13 @@ impl Level {
         Some(Aligned { point, guides })
     }
 
+    /// Puts a lamp in the level and gives its id.
+    pub fn add_lamp(&mut self, at: [f64; 3]) -> u64 {
+        let id = self.new_id();
+        self.lamps.insert(id, Lamp { at, color: [1.0, 1.0, 1.0], brightness: DEFAULT_BRIGHTNESS, range: DEFAULT_RANGE });
+        id
+    }
+
     /// Cuts a wall in two at `p`. The first half keeps the wall's id, the second is a new wall
     /// with the same properties. Gives the vertex at the cut.
     pub fn split_wall(&mut self, wall: u64, p: P) -> Option<u64> {
@@ -465,7 +518,7 @@ impl Level {
                 return None;
             }
             let id = self.new_id();
-            self.walls.insert(id, Wall { a: va, b: vb, height, thickness, surface: None });
+            self.walls.insert(id, Wall { a: va, b: vb, height, thickness, surface: None, finish: Finish::default() });
             Some(id)
         })();
         if added.is_none() {
@@ -916,6 +969,21 @@ impl Level {
             if !pairs.insert((w.a.min(w.b), w.a.max(w.b))) {
                 out.push(format!("wall {} is a copy of another wall", id));
             }
+            let f = &w.finish;
+            if !((0.0..=1.0).contains(&f.roughness) && (0.0..=1.0).contains(&f.metallic) && f.color.is_none_or(|c| c.iter().all(|x| (0.0..=1.0).contains(x)))) {
+                out.push(format!("wall {} has a color, roughness or metal outside 0 to 1", id));
+            }
+            for file in w.surface.iter().map(|s| &s.file).chain(&f.normal_map) {
+                if !stays_inside(file) {
+                    out.push(format!("wall {} uses a picture outside the level's folder ({})", id, file));
+                }
+            }
+        }
+        for (id, l) in &self.lamps {
+            let numbers = l.at.iter().chain(&l.color).chain([&l.brightness, &l.range]);
+            if numbers.clone().any(|x| !x.is_finite()) || l.brightness < 0.0 || l.range <= 0.0 || l.color.iter().any(|x| !(0.0..=1.0).contains(x)) {
+                out.push(format!("lamp {} has a brightness, range or color that can't be", id));
+            }
         }
         out
     }
@@ -945,6 +1013,30 @@ impl Level {
                 o.set("tile", n(s.tile));
                 o.set("fit", Value::Bool(s.fit));
             }
+            // only what differs from the usual, so plain walls stay short
+            let f = &w.finish;
+            if let Some(c) = f.color {
+                o.set("color", Value::list(c.iter().map(|x| n(*x)).collect()));
+            }
+            if f.roughness != DEFAULT_ROUGHNESS {
+                o.set("roughness", n(f.roughness));
+            }
+            if f.metallic != 0.0 {
+                o.set("metallic", n(f.metallic));
+            }
+            if let Some(m) = &f.normal_map {
+                o.set("normal_map", Value::Str(m.clone()));
+            }
+            Value::obj(o)
+        });
+        let lamps = self.lamps.iter().map(|(id, l)| {
+            let three = |v: [f64; 3]| Value::list(v.iter().map(|x| n(*x)).collect());
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("position", three(l.at));
+            o.set("color", three(l.color));
+            o.set("brightness", n(l.brightness));
+            o.set("range", n(l.range));
             Value::obj(o)
         });
         let mut doc = Obj::new("dict");
@@ -953,6 +1045,9 @@ impl Level {
         doc.set("next_id", n(self.next_id as f64));
         doc.set("vertices", Value::list(verts.collect()));
         doc.set("walls", Value::list(walls.collect()));
+        if !self.lamps.is_empty() {
+            doc.set("lamps", Value::list(lamps.collect()));
+        }
         Value::obj(doc)
     }
 
@@ -969,6 +1064,21 @@ impl Level {
         let num = |o: &Obj, k: &str| match o.get(k) {
             Some(Value::Num(x)) => Ok(*x),
             _ => Err(format!("a part of the level is missing its '{}'", k)),
+        };
+        // three numbers, like a position or a color
+        let three = |o: &Obj, k: &str| -> Result<Option<[f64; 3]>, String> {
+            match o.get(k) {
+                None => Ok(None),
+                Some(Value::List(l)) if l.len() == 3 => {
+                    let mut out = [0.0; 3];
+                    for (i, x) in l.iter().enumerate() {
+                        let Value::Num(x) = x else { return Err(format!("a part of the level has a damaged '{}'", k)) };
+                        out[i] = *x;
+                    }
+                    Ok(Some(out))
+                }
+                Some(_) => Err(format!("a part of the level has a damaged '{}'", k)),
+            }
         };
         let items = |k: &str| match doc.get(k) {
             Some(Value::List(l)) => Ok(l.clone()),
@@ -992,10 +1102,29 @@ impl Level {
                 }),
                 _ => None,
             };
-            let wall = Wall { a: num(o, "a")? as u64, b: num(o, "b")? as u64, height: num(o, "height")?, thickness: num(o, "thickness")?, surface };
+            // levels from before finishes have the usual one
+            let finish = Finish {
+                color: three(o, "color")?,
+                roughness: num(o, "roughness").unwrap_or(DEFAULT_ROUGHNESS),
+                metallic: num(o, "metallic").unwrap_or(0.0),
+                normal_map: match o.get("normal_map") {
+                    Some(Value::Str(m)) => Some(m.clone()),
+                    _ => None,
+                },
+            };
+            let wall = Wall { a: num(o, "a")? as u64, b: num(o, "b")? as u64, height: num(o, "height")?, thickness: num(o, "thickness")?, surface, finish };
             level.walls.insert(num(o, "id")? as u64, wall);
         }
-        let highest = level.verts.keys().chain(level.walls.keys()).max().copied().unwrap_or(0);
+        // levels from before lamps have none
+        if let Some(Value::List(lamps)) = doc.get("lamps") {
+            for v in lamps.iter() {
+                let Value::Obj(o) = v else { return Err("a lamp in the level is damaged".into()) };
+                let needed = |k: &str| three(o, k)?.ok_or_else(|| format!("a lamp in the level is missing its '{}'", k));
+                let lamp = Lamp { at: needed("position")?, color: needed("color")?, brightness: num(o, "brightness")?, range: num(o, "range")? };
+                level.lamps.insert(num(o, "id")? as u64, lamp);
+            }
+        }
+        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);
         match level.problems().first() {
             Some(p) => Err(format!("the level is damaged: {}", p)),
@@ -1303,7 +1432,7 @@ mod tests {
         l.add_wall(Snap::Free([0.0, 0.0]), Snap::Free([4.0, 0.0]), 3.0, 0.2);
         let (a, b) = (l.add_vertex([2.0, 0.0]), l.add_vertex([6.0, 0.0]));
         let id = l.new_id();
-        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None });
+        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None, finish: Finish::default() });
         assert_eq!(l.check(CONNECT_RANGE)[0].what, "Walls overlap");
         let l = fixed(l);
         assert_eq!((l.walls.len(), l.verts.len()), (3, 4));
@@ -1316,7 +1445,7 @@ mod tests {
         free_wall(&mut l, [0.0, 2.0], [4.0, 2.0]);
         let (a, b) = (l.add_vertex([4.0, 0.0]), l.add_vertex([9.0, 0.0]));
         let id = l.new_id();
-        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None });
+        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None, finish: Finish::default() });
         assert_eq!(l.check(CONNECT_RANGE)[0].what, "Corner not joined");
         let l = fixed(l);
         assert_eq!(l.parts(), 2);
@@ -1493,6 +1622,62 @@ mod tests {
         assert_eq!(back.boxes(), l.boxes());
         assert_eq!(back.check(0.5), l.check(0.5));
         assert_eq!(back.textures(), l.textures());
+    }
+
+    #[test]
+    fn finishes_and_lamps_are_saved_and_read_back() {
+        let mut l = room();
+        let id = *l.walls.keys().next().unwrap();
+        l.walls.get_mut(&id).unwrap().finish = Finish { color: Some([0.5, 0.25, 1.0]), roughness: 0.2, metallic: 1.0, normal_map: Some("textures/bumps.png".into()) };
+        let lamp = l.add_lamp([2.0, LAMP_HEIGHT, 2.0]);
+        l.lamps.get_mut(&lamp).unwrap().brightness = 1500.0;
+        let text = l.to_text().unwrap();
+        let back = Level::from_text(&text).unwrap();
+        assert_eq!(back, l);
+        assert_eq!(back.lamps[&lamp].brightness, 1500.0);
+        // plain walls write nothing extra, and a level with no lamps has no lamp list
+        let plain = room().to_text().unwrap();
+        assert!(!plain.contains("roughness") && !plain.contains("lamps"));
+        // ids stay unique after reading
+        let mut back = back;
+        let next = back.add_lamp([0.0; 3]);
+        assert!(!back.walls.contains_key(&next) && !back.verts.contains_key(&next) && next != lamp);
+    }
+
+    #[test]
+    fn levels_from_before_finishes_and_lamps_still_open() {
+        let old = r#"{"eza_level": 2, "next_id": 3, "vertices": [{"id": 1, "x": 0, "z": 0}, {"id": 2, "x": 4, "z": 0}],
+            "walls": [{"id": 3, "a": 1, "b": 2, "height": 3, "thickness": 0.2, "texture": "textures/a.png", "tile": 1, "fit": false}]}"#;
+        let l = Level::from_text(old).unwrap();
+        assert_eq!(l.walls[&3].finish, Finish::default());
+        assert!(l.lamps.is_empty());
+    }
+
+    #[test]
+    fn pictures_must_stay_in_the_levels_folder() {
+        for good in ["textures/brick.png", "brick.png", "textures/sub/brick.png"] {
+            assert!(stays_inside(good), "{}", good);
+        }
+        for bad in ["", "../brick.png", "textures/../../x.png", "/etc/x.png", "\\\\server\\share\\x.png", "\\x.png", "C:\\x.png", "C:x.png", "//server/share/x.png"] {
+            assert!(!stays_inside(bad), "{}", bad);
+        }
+        // a level naming one is refused as damaged, for the texture and the normal map alike
+        for key in ["texture", "normal_map"] {
+            let text = format!(r#"{{"eza_level": 3, "next_id": 3, "vertices": [{{"id": 1, "x": 0, "z": 0}}, {{"id": 2, "x": 4, "z": 0}}],
+                "walls": [{{"id": 3, "a": 1, "b": 2, "height": 3, "thickness": 0.2, "{}": "\\\\\\\\evil\\\\share\\\\x.png"}}]}}"#, key);
+            let why = Level::from_text(&text).unwrap_err();
+            assert!(why.contains("outside the level's folder"), "{}", why);
+        }
+    }
+
+    #[test]
+    fn lamps_with_impossible_numbers_are_damage() {
+        let mut l = room();
+        let lamp = l.add_lamp([1.0, 2.0, 1.0]);
+        assert!(l.problems().is_empty());
+        l.lamps.get_mut(&lamp).unwrap().range = 0.0;
+        assert_eq!(l.problems().len(), 1);
+        assert!(l.save(&std::env::temp_dir().join("eza_bad_lamp.level")).is_err());
     }
 
     #[test]
