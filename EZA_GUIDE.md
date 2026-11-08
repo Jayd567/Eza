@@ -2563,6 +2563,12 @@ scene
     cube position=4,1,0 width=2 height=2 depth=2 texture="crate.png" tile=2
 ```
 
+### Lamps and finishes
+
+Press **Lamp** in the toolbar and click anywhere on the floor to put a lamp there, 2.5 meters up. It lights everything around it in every direction and casts shadows. Click a lamp to select it, drag it to move it, and press **Delete** (or **Delete Lamp** in the panel) to take it away. In the panel, **Height** raises or lowers it, **Brightness** makes it stronger or weaker, and **Range** sets how far its light reaches. Lamps show in the **Hierarchy** under **Lamps**, and **F** brings the selected one into view.
+
+A wall's finish is how its surface catches the light. Pick a wall and use **Roughness** in the panel: low is smooth and shiny, high is matte (0.85 to start with). **Metal** makes it metallic, which looks best in 3D with a lamp nearby. Both are part of undo, and games show them the same way.
+
 ### Saving, undo and crashes
 
 Saving also keeps your undo history, in a file next to the level ending in `.history`, so Ctrl+Z still works the next time you open it. If that file gets lost or doesn't match the level any more, the level opens as normal and the status bar tells you the old history isn't available. The level file is always what counts: you can delete a `.history` file at any time.
@@ -2578,13 +2584,22 @@ scene
     player position=0,1,0 physics=true
 ```
 
-The walls are ordinary solid cubes, so physics works on them straight away. `color=#886644` colors them all and `position=10,0,0` moves the whole level. The file's path is relative to your script. See [`examples/walk_level.eza`](examples/walk_level.eza) to walk around inside a level.
+The walls are ordinary solid cubes, so physics works on them straight away, and the level's lamps light the scene. `color=#886644` colors them all and `position=10,0,0` moves the whole level. Walls alike are drawn together in a few large pieces, so a level with tens of thousands of walls still runs smoothly. Give the level a name, as in `level "maps/castle.level" name="castle"`, and `change castle.visible to false` hides its walls, but changing one wall from the script doesn't change what's drawn. The file's path is relative to your script. See [`examples/walk_level.eza`](examples/walk_level.eza) to walk around inside a level.
 
 ### Changes show up while the game runs
 
 Keep the game open while you work. When you save the script, a level it uses, or a texture, the game starts again with the new version by itself, and the terminal says `[Reloaded]` and what changed. If the new version has a mistake, the terminal shows it and the old version keeps running, so fix it and save again.
 
 The editor does the same: a texture you save over in a paint program changes on the walls within two seconds, and a level saved by something else opens in its place (Ctrl+Z goes back). If you have unsaved work, the editor keeps it and tells you instead.
+
+### How good it looks
+
+Eza looks at your graphics card when the window opens and picks a quality to match: sharper shadows, smoother edges and more lamps casting shadows on a strong card, less of each on a laptop's built-in graphics. To choose for yourself, set `EZA_QUALITY` to `low`, `medium` or `high` before starting the game or the editor:
+
+```
+set EZA_QUALITY=low
+eza game.eza
+```
 
 ### Checking a level before you share it
 

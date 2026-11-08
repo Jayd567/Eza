@@ -13,3 +13,6 @@ tempCodeRunnerFile.eza
 
 # the level editor's crash rescue files (a level's unsaved work)
 *.unsaved.level
+
+# pictures from testsender_check.ps1, which differ between computers
+tests/render/local/

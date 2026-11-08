@@ -1,0 +1,8 @@
+# A room for checking how the 3D picture looks: walls with their own colors and finishes, a
+# low wall the sun casts a shadow over, and two lamps. tests\render_check.ps1 takes its picture.
+
+scene
+    camera position=0,6,9 look_at=0,0.5,-0.5
+    light position=6,12,9 brightness=4000
+    plane width=30 height=30
+    level "room.level"

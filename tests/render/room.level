@@ -1,0 +1,25 @@
+{
+  "eza_level": 3,
+  "next_id": 15,
+  "vertices": [
+    {"id": 1, "x": -4, "z": -3},
+    {"id": 2, "x": 4, "z": -3},
+    {"id": 3, "x": 4, "z": 3},
+    {"id": 4, "x": -4, "z": 3},
+    {"id": 5, "x": -4, "z": 0},
+    {"id": 6, "x": 0, "z": -3},
+    {"id": 7, "x": 0, "z": -0.5}
+  ],
+  "walls": [
+    {"id": 8, "a": 1, "b": 6, "height": 3, "thickness": 0.2, "color": [0.9, 0.45, 0.35]},
+    {"id": 9, "a": 6, "b": 2, "height": 3, "thickness": 0.2, "roughness": 0.2, "metallic": 1},
+    {"id": 10, "a": 2, "b": 3, "height": 3, "thickness": 0.2},
+    {"id": 11, "a": 3, "b": 4, "height": 1, "thickness": 0.2},
+    {"id": 12, "a": 4, "b": 5, "height": 3, "thickness": 0.2, "roughness": 0.4},
+    {"id": 13, "a": 6, "b": 7, "height": 2, "thickness": 0.3}
+  ],
+  "lamps": [
+    {"id": 14, "position": [-2, 2.5, -1.5], "color": [1, 0.85, 0.7], "brightness": 300000, "range": 12},
+    {"id": 15, "position": [2.5, 2.2, 0], "color": [0.6, 0.75, 1], "brightness": 200000, "range": 10}
+  ]
+}

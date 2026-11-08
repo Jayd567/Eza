@@ -28,6 +28,7 @@ mod texture;
 mod server;
 mod tui;
 mod physics;
+mod render;
 mod value;
 
 #[global_allocator]

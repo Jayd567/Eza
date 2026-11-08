@@ -180,6 +180,7 @@ struct GuiButton {
     click: bool,
 }
 
+#[derive(Clone)]
 enum Source {
     /// entities like `player` live in their own global variable
     Global(String),
@@ -240,11 +241,14 @@ pub fn play(path: &str) -> i32 {
         }
     };
     let title = format!("Eza - {}", it.file.display());
-    App::new()
+    // a benchmark draws as fast as it can rather than waiting for the screen
+    let present_mode = if std::env::var_os("EZA_BENCH").is_some() { bevy::window::PresentMode::AutoNoVsync } else { default() };
+    let exit = App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title, ..default() }),
+            primary_window: Some(Window { title, present_mode, ..default() }),
             ..default()
         }))
+        .add_plugins(crate::render::QualityPlugin)
         .insert_non_send(Runtime::new(it))
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
         .add_systems(Startup, (setup, setup_debug, setup_errors))
@@ -252,13 +256,119 @@ pub fn play(path: &str) -> i32 {
             Update,
             (
                 (hot_reload, scripted_inputs, scene_switch, gui_click, gui_inputs, debug_input, step, error_ui).chain(),
-                (dyn_sync, sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles).chain(),
+                (dyn_sync, sync, level_sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles).chain(),
             )
                 .chain(),
         )
-        .add_systems(Update, auto_screenshot)
+        .add_systems(Update, (auto_screenshot, benchmark))
+        .add_systems(First, work_starts)
+        .add_systems(Last, work_ends)
         .run();
-    0
+    match exit {
+        AppExit::Success => 0,
+        AppExit::Error(code) => code.get() as i32,
+    }
+}
+
+/// When this frame's work began, and how long each frame's work took, in milliseconds.
+/// Unlike the time between frames, this doesn't count waiting for the screen, which Windows
+/// sometimes holds to its refresh rate whatever the game asks for.
+#[derive(Resource, Default)]
+struct Work {
+    began: Option<std::time::Instant>,
+    took: Vec<f32>,
+}
+
+fn work_starts(mut commands: Commands, work: Option<ResMut<Work>>) {
+    if std::env::var_os("EZA_BENCH").is_none() {
+        return;
+    }
+    match work {
+        Some(mut w) => w.began = Some(std::time::Instant::now()),
+        None => commands.insert_resource(Work::default()),
+    }
+}
+
+fn work_ends(work: Option<ResMut<Work>>) {
+    if let Some(mut w) = work {
+        if let Some(b) = w.began.take() {
+            w.took.push(b.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+}
+
+/// Developer helper: `EZA_BENCH=10 eza game.eza` plays the game for 10 seconds (or as many as
+/// asked) as fast as it'll go, then says how long its frames took and closes.
+fn benchmark(
+    time: Res<Time>,
+    quality: Option<Res<crate::render::Quality>>,
+    mut frames: Local<Vec<f32>>,
+    mut started: Local<Option<f32>>,
+    meshes: Query<(), With<Mesh3d>>,
+    lamps: Query<&PointLight>,
+    mut work: Option<ResMut<Work>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok(v) = std::env::var("EZA_BENCH") else { return };
+    let seconds: f32 = v.parse().ok().filter(|s: &f32| *s > 0.0).unwrap_or(10.0);
+    // the first second is loading and shaders being made, which isn't what's being measured
+    const WARM: f32 = 1.0;
+    let now = time.elapsed_secs();
+    if now < WARM {
+        if let Some(w) = work.as_mut() {
+            w.took.clear();
+        }
+        return;
+    }
+    let from = *started.get_or_insert(now);
+    frames.push(time.delta_secs() * 1000.0);
+    if now - from >= seconds {
+        if let Some(q) = &quality {
+            let card = q.gpu.as_ref().map_or("unknown card".to_string(), |g| format!("{} ({:?}, {}, ray queries {})", g.name, g.device, g.backend, if g.ray_query { "yes" } else { "no" }));
+            println!("card: {}", card);
+            println!("quality: {}", q.settings.tier.name());
+        }
+        println!("scene: {} meshes, {} lamps, {} casting shadows", meshes.iter().count(), lamps.iter().count(), lamps.iter().filter(|l| l.shadow_maps_enabled).count());
+        println!("{}", crate::render::frames(&frames));
+        if let Some(w) = &work {
+            let f = crate::render::frames(&w.took);
+            println!("game work: mean {:.2} ms, median {:.2}, 95% {:.2}, worst {:.2}", f.mean, f.median, f.p95, f.worst);
+        }
+        exit.write(AppExit::Success);
+    }
+}
+
+/// Compares a screenshot with the picture it should look like, saying how far apart they are.
+/// Ends the game with a failure when they aren't close enough.
+fn compare_with(expected: std::path::PathBuf) -> impl FnMut(On<bevy::render::view::screenshot::ScreenshotCaptured>, MessageWriter<AppExit>) {
+    move |shot, mut exit| {
+        let got = match shot.image.clone().try_into_dynamic() {
+            Ok(d) => d.to_rgba8(),
+            Err(e) => {
+                eprintln!("can't read the screenshot: {}", e);
+                exit.write(AppExit::error());
+                return;
+            }
+        };
+        let want = match crate::texture::read(&expected) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("nothing to compare with: {} {}", expected.display(), e);
+                return;
+            }
+        };
+        match crate::render::compare(got.as_raw(), got.dimensions(), &want.data, (want.width, want.height)) {
+            Some(d) if d.same() => println!("looks the same: {:.2}% of pixels changed, by {:.2} on average", d.changed * 100.0, d.mean),
+            Some(d) => {
+                println!("looks different: {:.2}% of pixels changed, by {:.2} on average", d.changed * 100.0, d.mean);
+                exit.write(AppExit::error());
+            }
+            None => {
+                println!("looks different: it's {}x{}, the picture to match is {}x{}", got.width(), got.height(), want.width, want.height);
+                exit.write(AppExit::error());
+            }
+        }
+    }
 }
 
 // ---------- value helpers ----------
@@ -614,6 +724,15 @@ fn spawn_visual(
     noise: &Option<NoiseCfg>,
     source: Source,
 ) -> Entity {
+    let (mesh, material) = visual_parts(pictures, o, noise);
+    let material = mats.add(material);
+    commands
+        .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }))
+        .id()
+}
+
+/// An Eza object's shape, around its own middle, and what it's made of.
+fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (Mesh, StandardMaterial) {
     let kind = o.type_name.as_str();
         let (w, h) = (num(o, "width", 1.0), num(o, "height", 1.0));
         let seg = num(o, "seg", 32.0) as u32;
@@ -667,17 +786,78 @@ fn spawn_visual(
         };
         let base_color_texture = picture.map(|file| pictures.get(&file, fit));
         let normal_map_texture = normal_map.map(|file| pictures.normals(&file, fit));
-        let material = mats.add(StandardMaterial {
+        let material = StandardMaterial {
             base_color,
             base_color_texture,
             normal_map_texture,
             perceptual_roughness: num(o, "roughness", 0.85).clamp(0.0, 1.0),
             metallic: num(o, "metallic", 0.0).clamp(0.0, 1.0),
             ..default()
-        });
-        commands
-        .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }))
-        .id()
+        };
+        (mesh, material)
+}
+
+/// How far across one batch of a level's walls is. Walls are drawn a batch at a time, so a
+/// batch that's off screen, or out of a lamp's reach, costs nothing; much smaller and there are
+/// too many batches again.
+const BATCH_SIZE: f32 = 32.0;
+
+/// A batch of a level's walls drawn as one: walls made of the same thing, near each other.
+#[derive(Component)]
+struct LevelBatch {
+    /// the level, to follow it being shown or hidden
+    source: Source,
+}
+
+/// Draws a level's walls in a few large pieces rather than one by one: tens of thousands of
+/// walls as separate objects take longer to go through each frame than to draw. Walls alike
+/// share a material, and are joined into one mesh per patch of ground.
+fn spawn_level_walls(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, pictures: &mut Pictures, walls: &[&Obj], level: Source) -> usize {
+    let mut materials: Vec<StandardMaterial> = vec![];
+    let mut batches: HashMap<(usize, i32, i32), Mesh> = HashMap::new();
+    for o in walls {
+        let (mesh, material) = visual_parts(pictures, o, &None);
+        let same = |m: &StandardMaterial| {
+            m.base_color == material.base_color
+                && m.base_color_texture == material.base_color_texture
+                && m.normal_map_texture == material.normal_map_texture
+                && m.perceptual_roughness == material.perceptual_roughness
+                && m.metallic == material.metallic
+        };
+        let look = match materials.iter().position(same) {
+            Some(i) => i,
+            None => {
+                materials.push(material);
+                materials.len() - 1
+            }
+        };
+        let t = transform_of(o);
+        let key = (look, (t.translation.x / BATCH_SIZE).floor() as i32, (t.translation.z / BATCH_SIZE).floor() as i32);
+        let mesh = mesh.transformed_by(t);
+        match batches.get_mut(&key) {
+            Some(b) => {
+                if let Err(e) = b.merge(&mesh) {
+                    eprintln!("[Warning] a wall couldn't be joined to the walls near it: {}", e);
+                }
+            }
+            None => {
+                batches.insert(key, mesh);
+            }
+        }
+    }
+    let handles: Vec<_> = materials.into_iter().map(|m| mats.add(m)).collect();
+    let count = batches.len();
+    for ((look, _, _), mut mesh) in batches {
+        if handles_normal_map(&handles[look], mats) {
+            let _ = mesh.generate_tangents();
+        }
+        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(handles[look].clone()), Transform::IDENTITY, LevelBatch { source: level.clone() }));
+    }
+    count
+}
+
+fn handles_normal_map(h: &Handle<StandardMaterial>, mats: &Assets<StandardMaterial>) -> bool {
+    mats.get(h).is_some_and(|m| m.normal_map_texture.is_some())
 }
 
 /// Keeps the 3D view in step with objects made (or destroyed) by `spawn` / `destroy` while the game runs.
@@ -751,7 +931,26 @@ fn spawn_node(
             octaves: num(o, "octaves", 1.0).clamp(1.0, 8.0) as u32,
         });
     } else if kind == crate::interp::LEVEL_NODE {
-        // nothing to draw: its walls are its children
+        // its walls are drawn together; its lamps light the scene one by one
+        let Some(Value::List(ch)) = o.get("children") else { return };
+        let walls: Vec<&Obj> = ch.iter().filter_map(|c| match c {
+            Value::Obj(w) if w.type_name == "cube" => Some(&**w),
+            _ => None,
+        }).collect();
+        // a named level is changed through its name, like any named object
+        let level = match o.get("name") {
+            Some(Value::Str(n)) => Source::Global(n.clone()),
+            _ => Source::Scene(path.clone()),
+        };
+        spawn_level_walls(commands, meshes, mats, pictures, &walls, level);
+        for (i, c) in ch.iter().enumerate() {
+            if matches!(c, Value::Obj(w) if w.type_name != "cube") {
+                let mut p = path.clone();
+                p.push(i);
+                spawn_node(commands, meshes, mats, pictures, c, p, noise.clone(), cam, have_light);
+            }
+        }
+        return;
     } else if kind == "camera" {
         let name = match o.get("name") {
             Some(Value::Str(n)) => Some(n.clone()),
@@ -1093,6 +1292,23 @@ fn sync(
             if mats.get(&node.material).is_some_and(|m| m.base_color != col) {
                 mats.get_mut(&node.material).unwrap().base_color = col;
             }
+        }
+    }
+}
+
+/// A level's walls are drawn in batches, which show or hide with the level.
+fn level_sync(rt: NonSend<Runtime>, mut q: Query<(&LevelBatch, &mut Visibility)>) {
+    let scene = rt.it.global("scene");
+    for (batch, mut vis) in &mut q {
+        let v = match &batch.source {
+            Source::Global(n) => rt.it.global(n),
+            Source::Scene(p) => scene.as_ref().and_then(|s| child_at(s, p)),
+            _ => None,
+        };
+        let Some(Value::Obj(o)) = v else { continue };
+        let want = if matches!(o.get("visible"), Some(Value::Bool(false))) { Visibility::Hidden } else { Visibility::Inherited };
+        if *vis != want {
+            *vis = want;
         }
     }
 }
@@ -1750,7 +1966,12 @@ fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: Mes
     // EZA_SCREENSHOT_FRAME=60 takes it earlier or later
     let at = std::env::var("EZA_SCREENSHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(90u32);
     if *frames == at {
-        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+        let mut shot = commands.spawn(Screenshot::primary_window());
+        shot.observe(save_to_disk(path));
+        // EZA_SCREENSHOT_EXPECT=picture.png also says whether it looks like that picture
+        if let Some(expected) = std::env::var_os("EZA_SCREENSHOT_EXPECT") {
+            shot.observe(compare_with(expected.into()));
+        }
     }
     if *frames == at + 60 {
         exit.write(AppExit::Success);

@@ -942,6 +942,7 @@ pub fn run(file: &str) -> i32 {
             primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
             ..default()
         }))
+        .add_plugins(crate::render::QualityPlugin)
         .init_gizmo_group::<Overlay>()
         .init_gizmo_group::<Thin>()
         .insert_resource(ed)
