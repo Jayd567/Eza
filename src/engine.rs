@@ -520,13 +520,19 @@ pub fn set_box_uvs(mesh: &mut Mesh, b: &crate::level::WallBox, tile: f64, fit: b
 
 /// A picture for a 3D surface, smooth from any distance. `fit` pictures don't wrap round at their edges.
 pub fn surface_image(d: &crate::texture::Decoded, fit: bool) -> Image {
+    surface_data(d, fit, false)
+}
+
+/// The same for a picture that holds numbers rather than colors, like a normal map: it's read as
+/// it is, without the brightening colors get.
+pub fn surface_data(d: &crate::texture::Decoded, fit: bool, numbers: bool) -> Image {
     use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSamplerDescriptor};
     let first = (d.width * d.height * 4) as usize;
     let mut im = Image::new(
         Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 },
         TextureDimension::D2,
         d.data[..first].to_vec(),
-        TextureFormat::Rgba8UnormSrgb,
+        if numbers { TextureFormat::Rgba8Unorm } else { TextureFormat::Rgba8UnormSrgb },
         RenderAssetUsages::default(),
     );
     im.data = Some(d.data.clone());
@@ -572,12 +578,21 @@ struct Pictures<'a> {
 
 impl Pictures<'_> {
     fn get(&mut self, file: &str, fit: bool) -> Handle<Image> {
-        let key = format!("3d {} {}", fit, file);
+        self.read(file, fit, false)
+    }
+
+    /// A normal map: bumps for the light to catch, laid out like the texture.
+    fn normals(&mut self, file: &str, fit: bool) -> Handle<Image> {
+        self.read(file, fit, true)
+    }
+
+    fn read(&mut self, file: &str, fit: bool, numbers: bool) -> Handle<Image> {
+        let key = format!("{} {} {}", if numbers { "3dn" } else { "3d" }, fit, file);
         if let Some(h) = self.cache.get(&key) {
             return h.clone();
         }
         let im = match crate::texture::read(&self.dir.join(file)) {
-            Ok(d) => surface_image(&d, fit),
+            Ok(d) => surface_data(&d, fit, numbers),
             Err(why) => {
                 eprintln!("[Warning] can't show the texture \"{}\": {}", file, why);
                 missing_image()
@@ -609,11 +624,15 @@ fn spawn_visual(
             _ => None,
         };
         let fit = matches!(o.get("fit"), Some(Value::Bool(true)));
+        let normal_map = match o.get("normal_map") {
+            Some(Value::Str(file)) => Some(file.clone()),
+            _ => None,
+        };
         let mesh: Mesh = match kind {
             "plane" => plane_mesh(w, h, seg, noise),
             "sphere" => sphere_mesh(w / 2.0, seg, noise),
             // a cube with a texture tiles by the meter, the same as walls in the level editor
-            "cube" if picture.is_some() => {
+            "cube" if picture.is_some() || normal_map.is_some() => {
                 let depth = num(o, "depth", w);
                 let at = transform_of(o).translation;
                 let b = crate::level::WallBox {
@@ -623,6 +642,10 @@ fn spawn_visual(
                 };
                 let mut cube: Mesh = Cuboid::new(1.0, 1.0, 1.0).into();
                 set_box_uvs(&mut cube, &b, num(o, "tile", 1.0).max(0.01) as f64, fit);
+                // a normal map needs to know which way along the surface its bumps lean
+                if normal_map.is_some() {
+                    let _ = cube.generate_tangents();
+                }
                 cube.scaled_by(Vec3::new(w, h, depth))
             }
             "cube" => Cuboid::new(w, h, num(o, "depth", w)).into(),
@@ -643,7 +666,15 @@ fn spawn_visual(
             _ => fallback,
         };
         let base_color_texture = picture.map(|file| pictures.get(&file, fit));
-        let material = mats.add(StandardMaterial { base_color, base_color_texture, perceptual_roughness: 0.85, ..default() });
+        let normal_map_texture = normal_map.map(|file| pictures.normals(&file, fit));
+        let material = mats.add(StandardMaterial {
+            base_color,
+            base_color_texture,
+            normal_map_texture,
+            perceptual_roughness: num(o, "roughness", 0.85).clamp(0.0, 1.0),
+            metallic: num(o, "metallic", 0.0).clamp(0.0, 1.0),
+            ..default()
+        });
         commands
         .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }))
         .id()
@@ -733,6 +764,16 @@ fn spawn_node(
             _ => Source::Scene(path.clone()),
         };
         commands.spawn((Transform::default(), Emitter { source, acc: 0.0, two_d: false, z: 0.0 }));
+    } else if kind == "lamp" {
+        // a level's lamp: light every way from one point, casting shadows
+        let color = match o.get("color") {
+            Some(Value::Color(c)) => to_color(**c),
+            _ => Color::WHITE,
+        };
+        commands.spawn((
+            PointLight { color, intensity: num(o, "brightness", 300_000.0), range: num(o, "range", 12.0), shadow_maps_enabled: true, ..default() },
+            Transform::from_translation(vec3(o.get("position"), Vec3::new(0.0, 2.5, 0.0))),
+        ));
     } else if kind == "light" {
         *have_light = true;
         let p = vec3(o.get("position"), Vec3::new(5.0, 12.0, 8.0));
@@ -828,7 +869,7 @@ fn watched_files(rt: &Runtime) -> Vec<(std::path::PathBuf, Option<std::time::Sys
     let dir = rt.it.resolve_path(".");
     let mut files: Vec<std::path::PathBuf> = std::iter::once(rt.it.file.clone()).chain(rt.it.reads.iter().cloned()).collect();
     // pictures on 3D objects, cached as "3d <fit> <file>"
-    files.extend(rt.textures.keys().filter_map(|k| k.strip_prefix("3d ")?.split_once(' ').map(|(_, f)| dir.join(f))));
+    files.extend(rt.textures.keys().filter_map(|k| k.strip_prefix("3d ").or(k.strip_prefix("3dn "))?.split_once(' ').map(|(_, f)| dir.join(f))));
     files.sort();
     files.dedup();
     files.into_iter().map(|f| {

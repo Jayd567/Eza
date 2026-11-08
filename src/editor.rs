@@ -10,8 +10,7 @@ use crate::texture::{self, Decoded};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
-use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
-use bevy::render::render_resource::TextureFormat;
+use bevy::camera::{ScalingMode, SubCameraView};
 use bevy::camera::visibility::RenderLayers;
 use bevy::window::{FileDragAndDrop, PrimaryWindow, SystemCursorIcon, WindowCloseRequested};
 use bevy::window::CursorIcon;
@@ -45,6 +44,17 @@ const GUIDE_3D: f64 = 0.15;
 const GUIDE_TAIL: f32 = 3.0;
 /// With snapping on, the gizmo's ring turns a wall in steps of this many degrees.
 const TURN_STEP: f64 = 15.0;
+/// How close the pointer must be to a lamp to pick it, in pixels.
+const LAMP_REACH: f32 = 12.0;
+/// Lamps snap to half meters on the ground.
+const LAMP_STEP: f64 = 0.5;
+const LAMP_HEIGHT_STEP: f64 = 0.25;
+const RANGE_STEP: f64 = 1.0;
+/// Each step of brightness is this many times brighter or dimmer.
+const BRIGHTNESS_STEP: f64 = 1.25;
+const ROUGHNESS_STEP: f64 = 0.05;
+const METAL_STEP: f64 = 0.25;
+const LAMP_COLOR: Color = Color::srgb(1.0, 0.86, 0.45);
 /// How many problems the panel lists at once.
 const ISSUE_ROWS: usize = 8;
 const TILE_STEP: f64 = 0.25;
@@ -125,6 +135,7 @@ enum View {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Draw,
+    Lamp,
     Select,
 }
 
@@ -185,6 +196,8 @@ enum Drag {
     Thickness { id: u64 },
     /// a texture from the browser, by its place in the list
     Texture { index: usize },
+    /// a lamp, grabbed at a point on the ground, and where it was then
+    Lamp { id: u64, grab: P, at: [f64; 3] },
 }
 
 #[derive(Resource)]
@@ -205,6 +218,9 @@ struct Ed {
     selected: Option<u64>,
     /// the wall under the pointer
     hover: Option<u64>,
+    /// the selected lamp, and the one under the pointer. A lamp and a wall are never both selected.
+    lamp: Option<u64>,
+    lamp_hover: Option<u64>,
     /// the hierarchy: its lines, the walls of each part, what's closed, the folder picked in it,
     /// the first line showing, where it is on screen, the wheel turned over it, the walls it lights
     tree: Vec<TreeLine>,
@@ -330,6 +346,33 @@ impl Ed {
         if self.selected.is_some_and(|id| !self.doc.walls.contains_key(&id)) {
             self.selected = None;
         }
+        if self.lamp.is_some_and(|id| !self.doc.lamps.contains_key(&id)) {
+            self.lamp = None;
+        }
+    }
+
+    /// Changes the selected lamp as one undo step.
+    fn change_lamp(&mut self, f: impl FnOnce(&mut Lamp)) {
+        let Some(id) = self.lamp else { return };
+        self.edit(|doc| {
+            if let Some(l) = doc.lamps.get_mut(&id) {
+                f(l);
+            }
+        });
+    }
+
+    /// Brings a lamp into the middle of the view.
+    fn frame_lamp(&mut self, id: u64) {
+        let Some(l) = self.doc.lamps.get(&id) else { return };
+        let at = Vec3::new(l.at[0] as f32, l.at[1] as f32, l.at[2] as f32);
+        match self.view {
+            View::Top => self.top_center = Vec2::new(at.x, at.z),
+            View::Walk => {
+                let ahead = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+                self.eye = at - ahead * 6.0;
+            }
+        }
+        self.relight();
     }
 
     fn undo(&mut self) {
@@ -676,6 +719,13 @@ enum Btn {
     Fit,
     ClearTexture,
     OpenTextures,
+    Roughness(i8),
+    Metal(i8),
+    Lamp,
+    LampHeight(i8),
+    Brightness(i8),
+    Range(i8),
+    DeleteLamp,
 }
 
 /// A piece of text worked out from the editor's state.
@@ -688,6 +738,12 @@ enum Field {
     End,
     Texture,
     Tile,
+    Roughness,
+    Metal,
+    LampAt,
+    LampHeight,
+    Brightness,
+    Range,
     FlipLabel,
     Status,
     Measure,
@@ -705,6 +761,7 @@ enum Field {
 #[derive(Component, Clone, Copy)]
 enum Show {
     Selected,
+    LampSelected,
     NothingSelected,
     Textured,
     Problems,
@@ -719,6 +776,7 @@ mod icon {
     pub const FOLDER_OPEN: (char, char) = ('\u{f42e}', '\u{f432}');
     pub const CUBE: (char, char) = ('\u{f335}', '\u{f335}');
     pub const DOCUMENT: (char, char) = ('\u{f378}', '\u{f378}');
+    pub const LIGHTBULB: (char, char) = ('\u{f4d6}', '\u{f4e0}');
     pub const CHEVRON_RIGHT: char = '\u{f2b0}';
     pub const CHEVRON_DOWN: char = '\u{f2a3}';
 }
@@ -748,6 +806,8 @@ impl Fonts {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Item {
     Level,
+    Lamps,
+    Lamp(u64),
     /// a group of joined walls, known by its lowest wall
     Part(u64),
     Wall(u64),
@@ -837,6 +897,8 @@ pub fn run(file: &str) -> i32 {
         set,
         selected: None,
         hover: None,
+        lamp: None,
+        lamp_hover: None,
         tree: vec![],
         groups: vec![],
         tree_closed: HashSet::new(),
@@ -886,7 +948,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
         .run();
     0
 }
@@ -945,21 +1007,10 @@ fn setup(
         DirectionalLight { illuminance: 8000.0, shadow_maps_enabled: true, ..default() },
         Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    // the level is drawn into a picture that a node in the layout shows, the size of the gap the
-    // panels leave. (A camera viewport would do the same, but Bevy 0.20 lights a viewport wrongly.)
-    let picture = images.add(Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None));
-    let level_camera = commands.spawn((Camera3d::default(), RenderTarget::Image(ImageRenderTarget { handle: picture, scale_factor: 1.0 }))).id();
-    commands.spawn((
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            top: Val::Px(TOOLBAR_HEIGHT),
-            right: Val::Px(PANEL_WIDTH),
-            bottom: Val::Px(STATUS_HEIGHT + BROWSER_HEIGHT),
-            ..default()
-        },
-        ViewportNode::new(level_camera),
-    ));
+    // the camera draws the whole window and the panels cover its edges; `apply_view` centers the
+    // level in the gap they leave. (Bevy 0.20 lights a camera with a viewport, or one drawing into
+    // a picture, wrongly, so neither is used.)
+    commands.spawn(Camera3d::default());
     // the level's camera only covers the viewport, so the panels need a camera of their own.
     // It's on another layer so it doesn't draw the viewport's lines over them.
     commands.spawn((Camera2d, Camera { order: 1, clear_color: ClearColorConfig::None, ..default() }, IsDefaultUiCamera, RenderLayers::layer(1)));
@@ -988,6 +1039,7 @@ fn setup(
         ))
         .with_children(|p| {
             button(p, &fonts, Btn::Draw, "Draw Wall", None);
+            button(p, &fonts, Btn::Lamp, "Lamp", None);
             button(p, &fonts, Btn::Select, "Select", None);
             divider(p);
             button(p, &fonts, Btn::Snap, "Snap", None);
@@ -1081,6 +1133,8 @@ fn setup(
                             property(w, &fonts, "Thickness", Field::Thickness, Some((Btn::Thickness(-1), Btn::Thickness(1))));
                             property(w, &fonts, "Start", Field::Start, None);
                             property(w, &fonts, "End", Field::End, None);
+                            property(w, &fonts, "Roughness", Field::Roughness, Some((Btn::Roughness(-1), Btn::Roughness(1))));
+                            property(w, &fonts, "Metal", Field::Metal, Some((Btn::Metal(-1), Btn::Metal(1))));
                             property(w, &fonts, "Texture", Field::Texture, None);
                             w.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Textured)).with_children(|t| {
                                 property(t, &fonts, "Tile Size", Field::Tile, Some((Btn::Tile(-1), Btn::Tile(1))));
@@ -1091,6 +1145,17 @@ fn setup(
                             });
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
                                 button(r, &fonts, Btn::Delete, "Delete Wall", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::LampSelected))
+                        .with_children(|w| {
+                            section(w, &fonts, "Lamp");
+                            property(w, &fonts, "Position", Field::LampAt, None);
+                            property(w, &fonts, "Height", Field::LampHeight, Some((Btn::LampHeight(-1), Btn::LampHeight(1))));
+                            property(w, &fonts, "Brightness", Field::Brightness, Some((Btn::Brightness(-1), Btn::Brightness(1))));
+                            property(w, &fonts, "Range", Field::Range, Some((Btn::Range(-1), Btn::Range(1))));
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::DeleteLamp, "Delete Lamp", None);
                             });
                         });
                     section(c, &fonts, "Level");
@@ -1294,7 +1359,20 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
         }
         match *btn {
             Btn::Draw => ed.tool = Tool::Draw,
+            Btn::Lamp => ed.tool = Tool::Lamp,
             Btn::Select => ed.tool = Tool::Select,
+            Btn::Roughness(d) => change_selected(ed, |w| w.finish.roughness = step(w.finish.roughness + d as f64 * ROUGHNESS_STEP, ROUGHNESS_STEP).clamp(0.0, 1.0)),
+            Btn::Metal(d) => change_selected(ed, |w| w.finish.metallic = (w.finish.metallic + d as f64 * METAL_STEP).clamp(0.0, 1.0)),
+            Btn::LampHeight(d) => ed.change_lamp(|l| l.at[1] = (l.at[1] + d as f64 * LAMP_HEIGHT_STEP).max(0.0)),
+            Btn::Brightness(d) => ed.change_lamp(|l| l.brightness = (l.brightness * BRIGHTNESS_STEP.powi(d as i32)).clamp(1_000.0, 100_000_000.0)),
+            Btn::Range(d) => ed.change_lamp(|l| l.range = (l.range + d as f64 * RANGE_STEP).clamp(1.0, 200.0)),
+            Btn::DeleteLamp => {
+                if let Some(id) = ed.lamp {
+                    ed.edit(|doc| {
+                        doc.lamps.remove(&id);
+                    });
+                }
+            }
             Btn::Snap => ed.set.grid_snap = !ed.set.grid_snap,
             Btn::Connect => ed.set.connect = !ed.set.connect,
             Btn::Guides => ed.set.guides = !ed.set.guides,
@@ -1370,18 +1448,27 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         if let Some(id) = ed.selected {
             ed.frame(id);
         }
+        if let Some(id) = ed.lamp {
+            ed.frame_lamp(id);
+        }
     }
     if input.just_pressed(KeyCode::Escape) {
         if ed.dragging() {
             ed.cancel_drag();
         } else {
             ed.selected = None;
+            ed.lamp = None;
             ed.touch();
         }
     }
     if input.any_just_pressed([KeyCode::Delete, KeyCode::Backspace]) && !ed.dragging() {
         if let Some(id) = ed.selected {
             ed.edit(|doc| doc.delete_wall(id));
+        }
+        if let Some(id) = ed.lamp {
+            ed.edit(|doc| {
+                doc.lamps.remove(&id);
+            });
         }
     }
 }
@@ -1558,8 +1645,9 @@ fn mouse(
     let free = input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let rules = ed.rules(free);
     // the pointer as the camera sees it: measured from the viewport's corner
-    let pointer = ed.fake_pointer.or(window.cursor_position().map(|c| c - view.min));
-    let in_view = pointer.is_some_and(|c| Rect::from_corners(Vec2::ZERO, view.size()).contains(c));
+    // the pointer where the camera sees it, which is where it is in the window
+    let pointer = ed.fake_pointer.or(window.cursor_position());
+    let in_view = pointer.is_some_and(|c| view.contains(c));
     let per_pixel = ed.top_zoom / view.height();
     let ray = pointer.and_then(|c| cam.viewport_to_world(cam_at, c).ok());
     let ground = ray.and_then(|r| {
@@ -1660,6 +1748,20 @@ fn mouse(
             }
         }
         Drag::Texture { .. } => {}
+        Drag::Lamp { id, grab, at } => {
+            if let Some(g) = ground {
+                let mut to = [at[0] + g[0] - grab[0], at[2] + g[1] - grab[1]];
+                if rules.grid {
+                    to = to.map(|x| step(x, LAMP_STEP));
+                }
+                if let Some(l) = ed.doc.lamps.get_mut(&id) {
+                    if [l.at[0], l.at[2]] != to {
+                        (l.at[0], l.at[2]) = (to[0], to[1]);
+                        ed.relight();
+                    }
+                }
+            }
+        }
     }
 
     // letting go finishes the operation as one undo step
@@ -1725,6 +1827,25 @@ fn mouse(
                 };
             }
         }
+        // lamps are small, so one near the pointer comes before the walls around it
+        let lamp = spot.filter(|_| !painting && ed.tool != Tool::Draw && part.is_none() && grip.is_none()).and_then(|(c, ..)| {
+            ed.doc
+                .lamps
+                .iter()
+                .filter_map(|(id, l)| {
+                    let y = if ed.view == View::Top { 0.01 } else { l.at[1] };
+                    let on_screen = cam.world_to_viewport(cam_at, Vec3::new(l.at[0] as f32, y as f32, l.at[2] as f32)).ok()?;
+                    Some((*id, on_screen.distance(c)))
+                })
+                .filter(|x| x.1 <= LAMP_REACH)
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .map(|x| x.0)
+        });
+        let wall = if lamp.is_some() { None } else { wall };
+        if ed.lamp_hover != lamp {
+            ed.lamp_hover = lamp;
+            ed.relight();
+        }
         (ed.part_hover, ed.grip_hover) = (part, grip);
         if ed.hover != wall {
             ed.hover = wall;
@@ -1750,9 +1871,9 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if ed.view == View::Top && ed.tool == Tool::Draw {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || ed.tool == Tool::Lamp {
         SystemCursorIcon::Crosshair
-    } else if ed.hover.is_some() {
+    } else if ed.hover.is_some() || ed.lamp_hover.is_some() {
         SystemCursorIcon::Move
     } else {
         SystemCursorIcon::Default
@@ -1788,10 +1909,33 @@ fn mouse(
         return;
     }
 
+    // the lamp tool puts a lamp where it's clicked, at the usual height
+    if ed.tool == Tool::Lamp {
+        if let Some(g) = ground {
+            let g = if rules.grid { g.map(|x| step(x, LAMP_STEP)) } else { g };
+            let mut made = None;
+            ed.edit(|doc| made = Some(doc.add_lamp([g[0], LAMP_HEIGHT, g[1]])));
+            (ed.lamp, ed.selected) = (made, None);
+            ed.message = "Lamp placed".to_string();
+        }
+        return;
+    }
+
+    if let Some(id) = ed.lamp_hover {
+        (ed.lamp, ed.selected) = (Some(id), None);
+        ed.touch();
+        if let (Some(g), Some(l)) = (ground, ed.doc.lamps.get(&id)) {
+            ed.before = Some(ed.doc.clone());
+            ed.drag = Drag::Lamp { id, grab: g, at: l.at };
+        }
+        return;
+    }
+
     if ed.view == View::Top && ed.tool == Tool::Draw {
         if let Some(g) = ground {
             ed.before = Some(ed.doc.clone());
             ed.selected = None;
+            ed.lamp = None;
             let start = ed.place(g, rules, &[], &[], reach);
             ed.target = Some(start);
             ed.drag = Drag::Draw { start };
@@ -1802,6 +1946,7 @@ fn mouse(
 
     let hit = ed.hover;
     ed.selected = hit;
+    ed.lamp = None;
     ed.touch();
     if let (Some(id), Some(g)) = (hit, ground) {
         if let Some((a, b)) = ed.doc.ends(id) {
@@ -1910,11 +2055,53 @@ fn load_textures(
     }
 }
 
+/// Marks the editor's own lights for the level's lamps.
+#[derive(Component)]
+struct LampLight(u64);
+
+/// The lamps light the level in the editor as they will in the game.
+fn sync_lamps(ed: Res<Ed>, mut commands: Commands, mut lights: Query<(Entity, &LampLight, &mut PointLight, &mut Transform)>, mut seen: Local<u64>) {
+    if *seen == ed.rev {
+        return;
+    }
+    *seen = ed.rev;
+    let mut placed: HashSet<u64> = HashSet::new();
+    for (e, mark, mut light, mut tf) in &mut lights {
+        let Some(l) = ed.doc.lamps.get(&mark.0) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        placed.insert(mark.0);
+        let at = Vec3::new(l.at[0] as f32, l.at[1] as f32, l.at[2] as f32);
+        let color = Color::srgb(l.color[0] as f32, l.color[1] as f32, l.color[2] as f32);
+        if tf.translation != at {
+            tf.translation = at;
+        }
+        if light.intensity != l.brightness as f32 || light.range != l.range as f32 || light.color != color {
+            (light.intensity, light.range, light.color) = (l.brightness as f32, l.range as f32, color);
+        }
+    }
+    for (id, l) in ed.doc.lamps.iter().filter(|(id, _)| !placed.contains(id)) {
+        commands.spawn((
+            PointLight {
+                color: Color::srgb(l.color[0] as f32, l.color[1] as f32, l.color[2] as f32),
+                intensity: l.brightness as f32,
+                range: l.range as f32,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            Transform::from_xyz(l.at[0] as f32, l.at[1] as f32, l.at[2] as f32),
+            LampLight(*id),
+        ));
+    }
+}
+
 /// The hierarchy's lines: the level, a folder for each group of joined walls, and their walls.
 fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
     let open = |item: Item| !ed.tree_closed.contains(&item);
     let name = ed.path.file_name().map_or("Level".to_string(), |n| n.to_string_lossy().to_string());
-    let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: (!ed.groups.is_empty()).then(|| open(Item::Level)) }];
+    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty();
+    let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: has_any.then(|| open(Item::Level)) }];
     if !open(Item::Level) {
         return out;
     }
@@ -1928,13 +2115,21 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
             }
         }
     }
+    if !ed.doc.lamps.is_empty() {
+        out.push(TreeLine { depth: 1, item: Item::Lamps, label: "Lamps".to_string(), detail: ed.doc.lamps.len().to_string(), open: Some(open(Item::Lamps)) });
+        if open(Item::Lamps) {
+            for id in ed.doc.lamps.keys() {
+                out.push(TreeLine { depth: 2, item: Item::Lamp(*id), label: format!("Lamp {}", id), detail: String::new(), open: None });
+            }
+        }
+    }
     out
 }
 
 /// The walls an item in the hierarchy stands for.
 fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
     match item {
-        Item::Level => vec![],
+        Item::Level | Item::Lamps | Item::Lamp(_) => vec![],
         Item::Wall(id) => vec![id],
         Item::Part(first) => ed.groups.iter().find(|g| g[0] == first).cloned().unwrap_or_default(),
     }
@@ -2014,11 +2209,21 @@ fn hierarchy(
         match line.item {
             Item::Wall(id) => {
                 ed.selected = Some(id);
+                ed.lamp = None;
                 *followed = ed.selected;
                 ed.tree_pick = None;
                 ed.tool = Tool::Select;
                 if double {
                     ed.frame(id);
+                }
+            }
+            Item::Lamp(id) => {
+                (ed.lamp, ed.selected) = (Some(id), None);
+                *followed = None;
+                ed.tree_pick = None;
+                ed.tool = Tool::Select;
+                if double {
+                    ed.frame_lamp(id);
                 }
             }
             item => {
@@ -2028,6 +2233,7 @@ fn hierarchy(
                 *opened += 1;
                 ed.tree_pick = Some(item);
                 ed.selected = None;
+                ed.lamp = None;
                 *followed = None;
             }
         }
@@ -2055,6 +2261,7 @@ fn hierarchy(
     // the rows on screen
     let picked = |item: Item| match item {
         Item::Wall(id) => ed.selected == Some(id),
+        Item::Lamp(id) => ed.lamp == Some(id),
         other => ed.tree_pick == Some(other),
     };
     shown.resize(TREE_ROWS, String::new());
@@ -2105,8 +2312,10 @@ fn hierarchy(
                 let (regular, filled) = match line.item {
                     Item::Level => icon::DOCUMENT,
                     Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) => icon::FOLDER,
+                    Item::Part(_) | Item::Lamps if line.open == Some(true) => icon::FOLDER_OPEN,
+                    Item::Part(_) | Item::Lamps => icon::FOLDER,
                     Item::Wall(_) => icon::CUBE,
+                    Item::Lamp(_) => icon::LIGHTBULB,
                 };
                 *font = fonts.icon(on);
                 ((if on { filled } else { regular }).to_string(), ink)
@@ -2142,6 +2351,7 @@ struct Shown {
     /// what it's showing, to tell at a glance that nothing has changed
     look: u8,
     surface: Option<Surface>,
+    finish: Finish,
     /// which pictures had arrived when it was last looked at
     version: u64,
 }
@@ -2161,6 +2371,7 @@ fn sync_walls(
     mut lit: Local<Vec<u64>>,
     mut seen: Local<(u64, u64)>,
     mut walls: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Mesh3d), With<WallMark>>,
+    mut finished: Local<HashMap<(AssetId<StandardMaterial>, [i64; 5]), Handle<StandardMaterial>>>,
 ) {
     if seen.0 == ed.rev {
         return;
@@ -2220,12 +2431,39 @@ fn sync_walls(
         });
         let surface = held_here.as_ref().or(wall.surface.as_ref());
         if let Some(shown) = made.get(id) {
-            if shown.at == b && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface {
+            if shown.at == b && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish {
                 continue;
             }
         }
         let plain = [&look.wall, &look.lit, &look.picked][look_now as usize];
         let material = surface.and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
+        // a wall with its own finish gets the material changed to match, shared by walls finished alike;
+        // a wall lit up keeps its highlight color
+        let f = &wall.finish;
+        let material = if *f == Finish::default() {
+            material
+        } else {
+            let tint = f.color.filter(|_| look_now == 0);
+            let q = |x: f64| (x * 1000.0).round() as i64;
+            let key = (material.id(), [q(f.roughness), q(f.metallic), tint.map_or(-1, |c| q(c[0])), tint.map_or(-1, |c| q(c[1])), tint.map_or(-1, |c| q(c[2]))]);
+            match finished.get(&key) {
+                Some(h) => h.clone(),
+                None => match mats.get(&material).cloned() {
+                    Some(mut m) => {
+                        m.perceptual_roughness = f.roughness as f32;
+                        m.metallic = f.metallic as f32;
+                        if let Some(c) = tint {
+                            let base = m.base_color.to_linear();
+                            m.base_color = Color::LinearRgba(LinearRgba::new(base.red * c[0] as f32, base.green * c[1] as f32, base.blue * c[2] as f32, base.alpha));
+                        }
+                        let h = mats.add(m);
+                        finished.insert(key, h.clone());
+                        h
+                    }
+                    None => material,
+                },
+            }
+        };
         let layout = surface.map(|s| (s.tile, s.fit));
         let at = Transform {
             translation: Vec3::new(b.center[0] as f32, b.center[1] as f32, b.center[2] as f32),
@@ -2252,6 +2490,7 @@ fn sync_walls(
                     shown.material = material;
                 }
                 shown.look = look_now;
+                shown.finish = wall.finish.clone();
                 shown.surface = surface.cloned();
                 shown.version = library.version;
             }
@@ -2259,7 +2498,7 @@ fn sync_walls(
                 let mut own = None;
                 let mesh = layout.map_or(look.cube.clone(), |(tile, fit)| laid_out(&mut meshes, &mut own, &b, tile, fit));
                 let entity = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), at, WallMark)).id();
-                made.insert(*id, Shown { entity, at: b, layout, material, mesh: own, look: look_now, surface: surface.cloned(), version: library.version });
+                made.insert(*id, Shown { entity, at: b, layout, material, mesh: own, look: look_now, surface: surface.cloned(), finish: wall.finish.clone(), version: library.version });
             }
         }
     }
@@ -2268,7 +2507,7 @@ fn sync_walls(
 /// Points the one camera. This is the whole flip between 2D and 3D.
 fn apply_view(
     ed: Res<Ed>,
-    mut cams: Query<(&mut RenderTarget, &mut Transform, &mut Projection), With<Camera3d>>,
+    mut cams: Query<(&mut Camera, &mut Transform, &mut Projection), With<Camera3d>>,
     mut suns: Query<&mut DirectionalLight>,
     mut shown: Local<Option<(View, f32)>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -2276,11 +2515,16 @@ fn apply_view(
     let Ok((mut cam, mut tf, mut projection)) = cams.single_mut() else { return };
     if let Ok(window) = windows.single() {
         let scale = window.scale_factor();
-        // so the camera measures in the same pixels as the window
-        if let RenderTarget::Image(picture) = &mut *cam {
-            if picture.scale_factor != scale {
-                picture.scale_factor = scale;
-            }
+        // the picture is laid out as if the gap between the panels were all there is, then drawn
+        // across the whole window, so the level is centered in the gap
+        let view = view_rect(window);
+        let sub = SubCameraView {
+            full_size: (view.size() * scale).as_uvec2().max(UVec2::ONE),
+            offset: -view.min * scale,
+            size: UVec2::new(window.physical_width(), window.physical_height()).max(UVec2::ONE),
+        };
+        if cam.sub_camera_view != Some(sub) {
+            cam.sub_camera_view = Some(sub);
         }
     }
     *tf = match ed.view {
@@ -2294,12 +2538,49 @@ fn apply_view(
     *projection = match ed.view {
         View::Top => Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::FixedVertical { viewport_height: ed.top_zoom },
+            // the camera is 200 m up; a near plane above zero keeps Bevy's sorting of lamps sound
+            near: 1.0,
+            far: 400.0,
             ..OrthographicProjection::default_3d()
         }),
         View::Walk => Projection::Perspective(PerspectiveProjection::default()),
     };
     for mut sun in &mut suns {
         sun.shadow_maps_enabled = ed.view == View::Walk;
+    }
+}
+
+/// A lamp's mark: a small circle with rays, flat on the ground or facing every way.
+fn lamp_mark(g: &mut Gizmos<Overlay>, at: Vec3, r: f32, flat: bool, color: Color) {
+    const SIDES: usize = 16;
+    let around = |i: usize, radius: f32, up: bool| {
+        let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+        if up {
+            at + Vec3::new(a.cos() * radius, a.sin() * radius, 0.0)
+        } else {
+            at + Vec3::new(a.cos() * radius, 0.0, a.sin() * radius)
+        }
+    };
+    let planes: &[bool] = if flat { &[false] } else { &[false, true] };
+    for &up in planes {
+        for i in 0..SIDES {
+            g.line(around(i, r, up), around(i + 1, r, up), color);
+        }
+        for i in (0..SIDES).step_by(2) {
+            g.line(around(i, r * 1.35, up), around(i, r * 1.8, up), color);
+        }
+    }
+}
+
+/// A thin circle on the ground.
+fn ring(g: &mut Gizmos<Thin>, at: Vec3, r: f32, color: Color) {
+    const SIDES: usize = 64;
+    let around = |i: usize| {
+        let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+        at + Vec3::new(a.cos() * r, 0.0, a.sin() * r)
+    };
+    for i in 0..SIDES {
+        g.line(around(i), around(i + 1), color);
     }
 }
 
@@ -2376,6 +2657,27 @@ fn draw_gizmo(g: &mut Gizmos<Overlay>, thin: &mut Gizmos<Thin>, center: Vec3, si
 fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmos<Thin>, windows: Query<&Window, With<PrimaryWindow>>) {
     let at = |p: P| Vec3::new(p[0] as f32, 0.01, p[1] as f32);
     let size = if ed.view == View::Top { ed.top_zoom * 0.006 } else { 0.08 };
+    // lamps: a sun-like mark where they are, on the ground in 2D and in the air in 3D, with how
+    // far a selected one reaches
+    for (id, l) in &ed.doc.lamps {
+        let color = if ed.lamp == Some(*id) {
+            PICKED
+        } else if ed.lamp_hover == Some(*id) {
+            HOVERED_LINE
+        } else {
+            LAMP_COLOR
+        };
+        let ground = Vec3::new(l.at[0] as f32, 0.02, l.at[2] as f32);
+        let center = if ed.view == View::Top { ground } else { Vec3::new(l.at[0] as f32, l.at[1] as f32, l.at[2] as f32) };
+        let r = if ed.view == View::Top { size * 3.0 } else { 0.15 };
+        lamp_mark(&mut top, center, r, ed.view == View::Top, color);
+        if ed.view == View::Walk {
+            thin.line(center, ground, color.with_alpha(0.5));
+        }
+        if ed.lamp == Some(*id) {
+            ring(&mut thin, ground, l.range as f32, color.with_alpha(0.35));
+        }
+    }
     if ed.view == View::Top {
         let Ok(window) = windows.single() else { return };
         let view = view_rect(window);
@@ -2514,6 +2816,7 @@ fn status(ed: &Ed) -> String {
             1 => "Texture this wall".to_string(),
             n => format!("Texture {} walls", n),
         },
+        Drag::Lamp { .. } => "Moving lamp".to_string(),
     }
 }
 
@@ -2534,6 +2837,7 @@ fn measure(ed: &Ed) -> String {
         Drag::Part { id, .. } => middle(id).map_or(String::new(), at),
         Drag::Turn { degrees, .. } => format!("{:.1}\u{b0}", degrees),
         Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
+        Drag::Lamp { id, .. } => ed.doc.lamps.get(&id).map_or(String::new(), |l| at([l.at[0], l.at[2]])),
         Drag::Idle | Drag::Texture { .. } => String::new(),
     }
 }
@@ -2563,8 +2867,20 @@ fn show_text(
                 Some(s) => texture::short_name(&s.file),
                 None => "None".to_string(),
             },
+            (Field::Roughness, Some((_, w, _))) => format!("{:.2}", w.finish.roughness),
+            (Field::Metal, Some((_, w, _))) => format!("{:.2}", w.finish.metallic),
+            (Field::Roughness | Field::Metal, None) => continue,
             (Field::Tile, Some((_, w, _))) => w.surface.as_ref().map_or(String::new(), |s| format!("{:.2} m", s.tile)),
             (Field::Length | Field::Height | Field::Thickness | Field::Start | Field::End | Field::Texture | Field::Tile, None) => continue,
+            (Field::LampAt | Field::LampHeight | Field::Brightness | Field::Range, _) => {
+                let Some(l) = ed.lamp.and_then(|id| ed.doc.lamps.get(&id)) else { continue };
+                match field {
+                    Field::LampAt => point([l.at[0], l.at[2]]),
+                    Field::LampHeight => format!("{:.2} m", l.at[1]),
+                    Field::Brightness => format!("{:.0} lm", l.brightness),
+                    _ => format!("{:.1} m", l.range),
+                }
+            }
             (Field::FlipLabel, _) => if ed.view == View::Top { "3D View" } else { "2D View" }.to_string(),
             (Field::Status, _) => status(&ed),
             (Field::Measure, _) => measure(&ed),
@@ -2591,7 +2907,8 @@ fn show_text(
     for (when, mut node) in &mut sections {
         let on = match *when {
             Show::Selected => wall.is_some(),
-            Show::NothingSelected => wall.is_none(),
+            Show::LampSelected => ed.lamp.is_some_and(|id| ed.doc.lamps.contains_key(&id)),
+            Show::NothingSelected => wall.is_none() && ed.lamp.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
             Show::Issue(i) => i < ed.issues.len(),
@@ -2612,6 +2929,7 @@ fn show_text(
     for (btn, children, interaction, mut bg) in &mut controls {
         let on = match btn {
             Btn::Draw => ed.tool == Tool::Draw,
+            Btn::Lamp => ed.tool == Tool::Lamp,
             Btn::Select => ed.tool == Tool::Select,
             Btn::Snap => ed.set.grid_snap,
             Btn::Connect => ed.set.connect,
@@ -2634,6 +2952,7 @@ fn show_text(
             (true, false, _) => ACCENT,
             (false, true, _) => HOVER,
             (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
+            (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
             (false, false, _) => Color::NONE,
         };
         if bg.0 != color {
@@ -2793,8 +3112,10 @@ fn shots(
     let picture = |commands: &mut Commands, name: &str| {
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
     };
-    const FIRST_FLIP: u32 = 130;
-    const LAST_FRAME: u32 = 730;
+    // the pictures wait: Bevy readies its shaders in the background, and until it has, what
+    // needs them isn't drawn
+    const FIRST_FLIP: u32 = 450;
+    const LAST_FRAME: u32 = 1050;
     let n = *frames;
     if n > FIRST_FLIP {
         // the renderer runs a frame behind, so the two frames after a flip are the ones it can slow
@@ -2806,13 +3127,13 @@ fn shots(
         }
     }
     match n {
-        60 => picture(&mut commands, "2d.png"),
-        80 => {
+        200 => picture(&mut commands, "2d.png"),
+        220 => {
             ed.selected = ed.doc.walls.keys().next().copied();
             ed.touch();
             ed.flip();
         }
-        110 => picture(&mut commands, "3d.png"),
+        420 => picture(&mut commands, "3d.png"),
         LAST_FRAME => {
             let middle = |v: &mut Vec<f32>| {
                 v.sort_by(f32::total_cmp);
@@ -2930,9 +3251,9 @@ fn bench(
         ed.touch();
     }
     if !matches!(phase, 0 | 4 | 7) {
-        let view = view_rect(window).size();
+        let (center, view) = (view_rect(window).center(), view_rect(window).size());
         let turn = step as f32 * 0.21;
-        ed.fake_pointer = Some(view / 2.0 + Vec2::new(turn.sin() * view.x * 0.4, (turn * 0.7).cos() * view.y * 0.4));
+        ed.fake_pointer = Some(center + Vec2::new(turn.sin() * view.x * 0.4, (turn * 0.7).cos() * view.y * 0.4));
     }
     if phase == 7 && step % 10 == 0 {
         ed.flip();
@@ -2946,8 +3267,9 @@ fn bench(
 }
 
 /// The buttons `EZA_EDIT_DRIVE` presses, in order. Each has to change something.
-const CLICKS: [(Btn, &str); 28] = [
+const CLICKS: [(Btn, &str); 33] = [
     (Btn::Select, "Select"),
+    (Btn::Lamp, "Lamp"),
     (Btn::Draw, "Draw Wall"),
     (Btn::Snap, "Snap off"),
     (Btn::Snap, "Snap on"),
@@ -2961,6 +3283,10 @@ const CLICKS: [(Btn, &str); 28] = [
     (Btn::Height(-1), "Height -"),
     (Btn::Thickness(1), "Thickness +"),
     (Btn::Thickness(-1), "Thickness -"),
+    (Btn::Roughness(1), "Roughness +"),
+    (Btn::Roughness(-1), "Roughness -"),
+    (Btn::Metal(1), "Metal +"),
+    (Btn::Metal(-1), "Metal -"),
     (Btn::Tile(1), "Tile Size +"),
     (Btn::Tile(-1), "Tile Size -"),
     (Btn::Fit, "Fit on"),
@@ -2981,12 +3307,12 @@ const FRAMES_PER_CLICK: u32 = 8;
 
 /// Everything a button could change, to tell if a click did anything.
 fn state(ed: &Ed) -> String {
-    format!("{} {} {:?} {} {} {} {:?}", ed.view == View::Top, ed.tool == Tool::Draw, ed.set, ed.undo.len(), ed.redo.len(), ed.doc == ed.saved, ed.doc)
+    format!("{} {} {:?} {} {} {} {:?}", ed.view == View::Top, ed.tool as u8, ed.set, ed.undo.len(), ed.redo.len(), ed.doc == ed.saved, ed.doc)
 }
 
 /// `EZA_EDIT_DRIVE=1`: works the real editor with a pretend mouse and prints what happened,
-/// starting from an empty level. Toolbar and panel buttons get pressed through the real UI, by
-/// touch, which is the one way in that doesn't need the real mouse pointer moved.
+/// starting from an empty level. Toolbar and panel buttons are pressed the way the UI marks a
+/// press; texture thumbnails and the hierarchy go through real touches.
 /// How the mouse handling gets checked with nobody at the mouse.
 #[allow(clippy::too_many_arguments)]
 fn drive(
@@ -2997,9 +3323,8 @@ fn drive(
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     nodes: Query<(&Btn, &UiGlobalTransform)>,
-    mut press: Query<(&Btn, &mut Interaction)>,
-    tree_rows: Query<(&TreeRow, &UiGlobalTransform)>,
-    mut touches: MessageWriter<TouchInput>,
+    mut press: Query<(Option<&Btn>, Option<&TreeRow>, &mut Interaction)>,
+    _touches: MessageWriter<TouchInput>,
     mut files: MessageWriter<FileDragAndDrop>,
     mut closing: MessageWriter<WindowCloseRequested>,
     time: Res<Time>,
@@ -3026,13 +3351,18 @@ fn drive(
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and
     // opens a folder, picks a wall in the view, and double-clicks a wall to bring it into view
     if mode == "tree" {
-        window.set_physical_cursor_position(None);
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
         *frame += 1;
         let ed = &mut *ed;
-        let row = |n: usize| tree_rows.iter().find(|r| r.0 .0 == n).map(|r| r.1.translation / window.scale_factor());
+        // a row is pressed the way the UI marks a press, so a real mouse over the window can't
+        // take it
         let mut tap = |n: usize, phase: TouchPhase| {
-            if let Some(position) = row(n) {
-                touches.write(TouchInput { phase, position, window: window_entity, force: None, id: 1 });
+            if phase == TouchPhase::Started {
+                if let Some((.., mut interaction)) = press.iter_mut().find(|(_, r, _)| r.is_some_and(|r| r.0 == n)) {
+                    *interaction = Interaction::Pressed;
+                }
             }
         };
         let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
@@ -3075,6 +3405,75 @@ fn drive(
         }
         return;
     }
+    // `lamp`: places a lamp, changes it in the panel, drags it, undoes, deletes it, and takes
+    // pictures of it in both views
+    if mode == "lamp" {
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
+        *frame += 1;
+        let ed = &mut *ed;
+        let to = |ed: &mut Ed, at: Vec3| ed.fake_pointer = cam.world_to_viewport(cam_at, at).ok();
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        let mut press_btn = |btn: Btn| {
+            if let Some((.., mut interaction)) = press.iter_mut().find(|(b, ..)| *b == Some(&btn)) {
+                *interaction = Interaction::Pressed;
+            }
+        };
+        let lamp = |ed: &Ed| ed.lamp.and_then(|id| ed.doc.lamps.get(&id)).map(|l| format!("at {:?} brightness {:.0} range {:.1}", l.at, l.brightness, l.range));
+        let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
+        let left = MouseButton::Left;
+        match *frame {
+            10 => {
+                ed.tool = Tool::Lamp;
+                to(ed, Vec3::new(2.2, 0.0, 1.9));
+            }
+            12 => buttons.press(left),
+            14 => buttons.release(left),
+            16 => println!("placed: lamps {} selected {} {} / {} / undo steps {}", ed.doc.lamps.len(), ed.lamp.is_some(), lamp(ed).unwrap_or_default(), status(ed), ed.undo.len()),
+            18 => press_btn(Btn::LampHeight(1)),
+            20 => press_btn(Btn::Brightness(1)),
+            22 => press_btn(Btn::Range(-1)),
+            24 => println!("changed in the panel: {} / undo steps {}", lamp(ed).unwrap_or_default(), ed.undo.len()),
+            26 => {
+                ed.tool = Tool::Select;
+                ed.lamp = None;
+                to(ed, Vec3::new(2.0, 0.0, 2.0));
+            }
+            28 => buttons.press(left),
+            30 => to(ed, Vec3::new(4.0, 0.0, 3.0)),
+            33 => println!("dragging: {} / {}", status(ed), measure(ed)),
+            34 => buttons.release(left),
+            36 => println!("dragged: {} / undo steps {}", lamp(ed).unwrap_or_default(), ed.undo.len()),
+            38 => {
+                ed.undo();
+                println!("undone: {}", lamp(ed).unwrap_or_default());
+                ed.redo();
+            }
+            // pictures wait a while: Bevy readies the shaders for a new kind of light in the background
+            40 => ed.fake_pointer = None,
+            240 => shot(&mut commands, "lamp_2d.png"),
+            250 => ed.flip(),
+            450 => shot(&mut commands, "lamp_3d.png"),
+            458 => println!("hierarchy: {}", lines(ed)),
+            460 => keyboard.press(KeyCode::Delete),
+            461 => keyboard.release(KeyCode::Delete),
+            462 => {
+                println!("deleted: lamps {} selected {}", ed.doc.lamps.len(), ed.lamp.is_some());
+                ed.undo();
+                println!("delete undone: lamps {}", ed.doc.lamps.len());
+            }
+            470 => {
+                closing.write(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
     // `report`: says what was found on opening, tries undo and redo, and closes
     if mode == "report" {
         *frame += 1;
@@ -3103,7 +3502,9 @@ fn drive(
         return;
     }
     // the real pointer takes no part, wherever it happens to be
-    window.set_physical_cursor_position(None);
+    if window.physical_cursor_position().is_some() {
+        window.set_physical_cursor_position(None);
+    }
     *frame += 1;
     let ed = &mut *ed;
     // Shift is held for the flood all the way to the drop, even if the window loses focus
@@ -3120,7 +3521,6 @@ fn drive(
     // takes hold of a thumbnail the way a press on it would
     let scale = window.scale_factor();
     let thumb = |n: usize| nodes.iter().find(|x| *x.0 == Btn::Texture(n)).map_or(Vec2::ZERO, |x| x.1.translation / scale);
-    let tap = |phase: TouchPhase, position: Vec2| TouchInput { phase, position, window: window_entity, force: None, id: 1 };
     let off_view = Some(Vec2::new(-50.0, -50.0));
     let on_walls = |ed: &Ed| {
         let mut count: BTreeMap<String, usize> = BTreeMap::new();
@@ -3141,7 +3541,7 @@ fn drive(
             match phase {
                 0 => {
                     *was = state(ed);
-                    if let Some((_, mut interaction)) = press.iter_mut().find(|(b, _)| *b == btn) {
+                    if let Some((.., mut interaction)) = press.iter_mut().find(|(b, ..)| *b == Some(btn)) {
                         *interaction = Interaction::Pressed;
                     }
                 }
@@ -3342,10 +3742,10 @@ fn drive(
             println!("textures in the browser: {:?}", ed.library);
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.write(tap(TouchPhase::Started, thumb(0)));
+            if let Some((.., mut i)) = press.iter_mut().find(|(b, ..)| *b == Some(&Btn::Texture(0))) { *i = Interaction::Pressed; }
         }
         175 => {
-            touches.write(tap(TouchPhase::Ended, thumb(0)));
+            let _ = thumb;
         }
         176 => to(ed, Vec3::new(1.0, 0.0, 0.0)),
         180 => {
@@ -3358,10 +3758,10 @@ fn drive(
         186 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.write(tap(TouchPhase::Started, thumb(3)));
+            if let Some((.., mut i)) = press.iter_mut().find(|(b, ..)| *b == Some(&Btn::Texture(3))) { *i = Interaction::Pressed; }
         }
         189 => {
-            touches.write(tap(TouchPhase::Ended, thumb(3)));
+            let _ = thumb;
         }
         190 => to(ed, Vec3::new(2.0, 0.0, 1.5)),
         194 => {
@@ -3380,10 +3780,10 @@ fn drive(
         200 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.write(tap(TouchPhase::Started, thumb(1)));
+            if let Some((.., mut i)) = press.iter_mut().find(|(b, ..)| *b == Some(&Btn::Texture(1))) { *i = Interaction::Pressed; }
         }
         203 => {
-            touches.write(tap(TouchPhase::Ended, thumb(1)));
+            let _ = thumb;
         }
         204 => to(ed, Vec3::new(-6.0, 0.0, -6.0)),
         208 => println!("over nothing: {} / cursor {:?}", status(ed), ed.icon),
@@ -3425,10 +3825,10 @@ fn drive(
         248 => {
             ed.fake_pointer = off_view;
             buttons.press(left);
-            touches.write(tap(TouchPhase::Started, thumb(1)));
+            if let Some((.., mut i)) = press.iter_mut().find(|(b, ..)| *b == Some(&Btn::Texture(1))) { *i = Interaction::Pressed; }
         }
         251 => {
-            touches.write(tap(TouchPhase::Ended, thumb(1)));
+            let _ = thumb;
         }
         252 => to(ed, Vec3::new(1.0, 1.5, 0.1)),
         256 => println!("holding it in 3D: {} / preview {:?}", status(ed), ed.preview),

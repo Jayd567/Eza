@@ -29,6 +29,7 @@ problems: ["Gap", "Missing gone"] / broken {"textures/gone.png": "the file isn't
 holding it in 3D: Texture this wall / preview [3]
 dropped in 3D: cyan on 1 wall / {"textures/cyan.png": 1, "textures/gone.png": 1, "textures/red.png": 3}
 Select: ok
+Lamp: ok
 Draw Wall: ok
 Snap off: ok
 Snap on: ok
@@ -42,6 +43,10 @@ Height +: ok
 Height -: ok
 Thickness +: ok
 Thickness -: ok
+Roughness +: ok
+Roughness -: ok
+Metal +: ok
+Metal -: ok
 Tile Size +: ok
 Tile Size -: ok
 Fit on: ok
@@ -56,5 +61,5 @@ Fix: ok
 Remove Texture: ok
 Save: ok
 Delete Wall: ok
-after clicking: walls 4 problems 1 undo steps 18
+after clicking: walls 4 problems 1 undo steps 22
 closing with 4 walls unsaved

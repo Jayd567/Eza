@@ -82,7 +82,7 @@ pub struct Lamp {
     pub range: f64,
 }
 
-pub const DEFAULT_BRIGHTNESS: f64 = 100_000.0;
+pub const DEFAULT_BRIGHTNESS: f64 = 300_000.0;
 pub const DEFAULT_RANGE: f64 = 12.0;
 pub const LAMP_HEIGHT: f64 = 2.5;
 

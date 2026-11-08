@@ -14,7 +14,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 bevy = { version = "0.20.1", optional = true, default-features = false, features = [
     "std", "async_executor", "multi_threaded", "bevy_log", "bevy_asset",
     "bevy_winit", "bevy_window", "default_font",
-    "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_mesh",
+    "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_mesh", "bevy_mikktspace",
     "bevy_image", "bevy_shader", "bevy_color", "tonemapping_luts", "ktx2", "zstd_rust", "hdr",
     "bevy_post_process", "bevy_anti_alias",
     "bevy_ui", "bevy_ui_render", "bevy_text", "bevy_sprite", "bevy_sprite_render",
