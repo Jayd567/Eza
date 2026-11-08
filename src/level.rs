@@ -6,8 +6,10 @@ use crate::value::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path};
 
+pub mod shape;
+
 /// Bumped when the file format changes.
-pub const FORMAT: f64 = 3.0;
+pub const FORMAT: f64 = 4.0;
 pub const DEFAULT_HEIGHT: f64 = 3.0;
 pub const DEFAULT_THICKNESS: f64 = 0.2;
 /// How many meters one repeat of a texture covers, to match the one meter grid.
@@ -81,6 +83,26 @@ pub struct Lamp {
     /// how far it reaches, in meters
     pub range: f64,
 }
+
+/// A floor or a ceiling: a flat slab filling the outline its corners make. Its corners are
+/// corners like the walls' ones, so moving a wall's corner reshapes the floors that share it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Floor {
+    /// the outline, in order round it
+    pub corners: Vec<u64>,
+    /// how high its underside is
+    pub bottom: f64,
+    pub thickness: f64,
+    /// a ceiling: left out of the 2D view, which looks down from above, and can be hidden in 3D
+    pub ceiling: bool,
+    pub surface: Option<Surface>,
+    pub finish: Finish,
+}
+
+pub const FLOOR_THICKNESS: f64 = 0.1;
+/// A gap between two wall ends up to this wide is a doorway: the room carries on across it.
+pub const DOORWAY: f64 = 3.0;
+pub const CEILING_THICKNESS: f64 = 0.2;
 
 pub const DEFAULT_BRIGHTNESS: f64 = 300_000.0;
 pub const DEFAULT_RANGE: f64 = 12.0;
@@ -217,6 +239,7 @@ pub struct Level {
     pub verts: BTreeMap<u64, P>,
     pub walls: BTreeMap<u64, Wall>,
     pub lamps: BTreeMap<u64, Lamp>,
+    pub floors: BTreeMap<u64, Floor>,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -271,7 +294,7 @@ fn box_around(a: P, b: P, spare: f64) -> (P, P) {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.next_id == other.next_id
     }
 }
 
@@ -547,6 +570,16 @@ impl Level {
             }
         }
         self.verts.remove(&from);
+        for f in self.floors.values_mut() {
+            for c in f.corners.iter_mut().filter(|c| **c == from) {
+                *c = to;
+            }
+            f.corners.dedup();
+            while f.corners.len() > 1 && f.corners.first() == f.corners.last() {
+                f.corners.pop();
+            }
+        }
+        self.floors.retain(|_, f| f.corners.len() >= 3);
         let mut seen = vec![];
         self.walls.retain(|_, w| {
             let pair = (w.a.min(w.b), w.a.max(w.b));
@@ -817,7 +850,7 @@ impl Level {
 
     /// Every texture the level uses.
     pub fn textures(&self) -> Vec<String> {
-        let files: BTreeSet<&String> = self.walls.values().filter_map(|w| w.surface.as_ref()).map(|s| &s.file).collect();
+        let files: BTreeSet<&String> = self.walls.values().filter_map(|w| w.surface.as_ref()).chain(self.floors.values().filter_map(|f| f.surface.as_ref())).map(|s| &s.file).collect();
         files.into_iter().cloned().collect()
     }
 
@@ -826,10 +859,136 @@ impl Level {
         self.prune();
     }
 
-    /// Removes vertices no wall uses.
+    /// Removes vertices no wall or floor uses.
     fn prune(&mut self) {
-        let used: Vec<u64> = self.walls.values().flat_map(|w| [w.a, w.b]).collect();
+        let used: BTreeSet<u64> = self.walls.values().flat_map(|w| [w.a, w.b]).chain(self.floors.values().flat_map(|f| f.corners.iter().copied())).collect();
         self.verts.retain(|id, _| used.contains(id));
+    }
+
+    /// Where a floor's corners are, in order round it.
+    pub fn outline(&self, floor: u64) -> Option<Vec<P>> {
+        self.floors.get(&floor)?.corners.iter().map(|c| self.verts.get(c).copied()).collect()
+    }
+
+    /// The smallest room the walls close in around `p`, as its corners in order round it.
+    pub fn room_at(&self, p: P) -> Option<Vec<u64>> {
+        let mut links: HashMap<u64, Vec<u64>> = HashMap::new();
+        for w in self.walls.values() {
+            links.entry(w.a).or_default().push(w.b);
+            links.entry(w.b).or_default().push(w.a);
+        }
+        // a doorway left as a gap still closes the room: wall ends facing each other across a
+        // small gap are joined for this, nearest first
+        let ends: Vec<(u64, P)> = links.iter().filter(|(_, n)| n.len() == 1).filter_map(|(v, _)| Some((*v, *self.verts.get(v)?))).collect();
+        let mut pairs: Vec<(f64, u64, u64)> = vec![];
+        for (i, (a, pa)) in ends.iter().enumerate() {
+            for (b, pb) in &ends[i + 1..] {
+                let d = dist(*pa, *pb);
+                if d <= DOORWAY {
+                    pairs.push((d, *a, *b));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        let mut joined: BTreeSet<u64> = BTreeSet::new();
+        for (_, a, b) in pairs {
+            if !joined.contains(&a) && !joined.contains(&b) {
+                joined.extend([a, b]);
+                links.entry(a).or_default().push(b);
+                links.entry(b).or_default().push(a);
+            }
+        }
+        let at = |v: u64| self.verts.get(&v).copied();
+        shape::rooms(&links, &at)
+            .into_iter()
+            .filter_map(|r| {
+                let pts: Vec<P> = r.iter().filter_map(|v| at(*v)).collect();
+                shape::contains(&pts, p).then(|| (shape::signed_area(&pts).abs(), r))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    }
+
+    /// Fills the room around `p` with a floor, or a ceiling resting on top of its walls. Gives
+    /// the new one's id, or `None` if there's no closed room there or it already has one.
+    pub fn fill_room(&mut self, p: P, ceiling: bool) -> Option<u64> {
+        let corners = self.room_at(p)?;
+        let mut sorted = corners.clone();
+        sorted.sort_unstable();
+        let taken = self.floors.values().any(|f| {
+            let mut c = f.corners.clone();
+            c.sort_unstable();
+            f.ceiling == ceiling && c == sorted
+        });
+        if taken {
+            return None;
+        }
+        // a ceiling sits on the lowest wall round the room
+        let n = corners.len();
+        let height = (0..n)
+            .filter_map(|i| self.walls.values().find(|w| (w.a == corners[i] && w.b == corners[(i + 1) % n]) || (w.b == corners[i] && w.a == corners[(i + 1) % n])))
+            .map(|w| w.height)
+            .fold(f64::MAX, f64::min);
+        let height = if height == f64::MAX { DEFAULT_HEIGHT } else { height };
+        let (bottom, thickness) = if ceiling { (height, CEILING_THICKNESS) } else { (0.0, FLOOR_THICKNESS) };
+        let id = self.new_id();
+        self.floors.insert(id, Floor { corners, bottom, thickness, ceiling, surface: None, finish: Finish::default() });
+        Some(id)
+    }
+
+    /// A floor of its own corners covering a box on the ground, for floors without walls round them.
+    pub fn add_floor_box(&mut self, a: P, b: P, ceiling: bool) -> Option<u64> {
+        let (lo, hi) = box_around(a, b, 0.0);
+        if hi[0] - lo[0] < MIN_LENGTH || hi[1] - lo[1] < MIN_LENGTH {
+            return None;
+        }
+        let corners = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]].map(|p| self.vertex_at(p).unwrap_or_else(|| self.add_vertex(p)));
+        let (bottom, thickness) = if ceiling { (DEFAULT_HEIGHT, CEILING_THICKNESS) } else { (0.0, FLOOR_THICKNESS) };
+        let id = self.new_id();
+        self.floors.insert(id, Floor { corners: corners.to_vec(), bottom, thickness, ceiling, surface: None, finish: Finish::default() });
+        Some(id)
+    }
+
+    pub fn delete_floor(&mut self, floor: u64) {
+        self.floors.remove(&floor);
+        self.prune();
+    }
+
+    /// The floor under a point on the ground: the highest one there, ceilings only if asked.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub fn pick_floor(&self, p: P, ceilings: bool) -> Option<u64> {
+        self.floors
+            .iter()
+            .filter(|(_, f)| ceilings || !f.ceiling)
+            .filter(|(id, _)| self.outline(**id).is_some_and(|o| shape::contains(&o, p)))
+            .max_by(|a, b| a.1.bottom.total_cmp(&b.1.bottom))
+            .map(|(id, _)| *id)
+    }
+
+    /// The first floor a ray hits, on its top or underside, with how far along the ray.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub fn pick_floor_ray(&self, from: [f64; 3], dir: [f64; 3], ceilings: bool) -> Option<(u64, f64)> {
+        let mut best: Option<(u64, f64)> = None;
+        for (id, f) in self.floors.iter().filter(|(_, f)| ceilings || !f.ceiling) {
+            let Some(o) = self.outline(*id) else { continue };
+            for y in [f.bottom + f.thickness, f.bottom] {
+                if dir[1].abs() < 1e-12 {
+                    continue;
+                }
+                let t = (y - from[1]) / dir[1];
+                if t > 0.0 && shape::contains(&o, [from[0] + dir[0] * t, from[2] + dir[2] * t]) && best.is_none_or(|b| t < b.1) {
+                    best = Some((*id, t));
+                }
+            }
+        }
+        best
+    }
+
+    /// The slab a floor makes, ready to draw.
+    pub fn floor_slab(&self, floor: u64) -> Option<shape::Slab> {
+        let f = self.floors.get(&floor)?;
+        let (tile, fit) = f.surface.as_ref().map_or((DEFAULT_TILE, false), |s| (s.tile, s.fit));
+        shape::slab(&self.outline(floor)?, f.bottom, f.thickness, tile, fit)
     }
 
     /// Whether wall `id` should reach past vertex `v` to fill a corner: yes if another wall
@@ -979,6 +1138,25 @@ impl Level {
                 }
             }
         }
+        for (id, f) in &self.floors {
+            if f.corners.len() < 3 || f.corners.iter().any(|c| !self.verts.contains_key(c)) {
+                out.push(format!("floor {} uses a corner that doesn't exist, or has fewer than three", id));
+            } else if self.floor_slab(*id).is_none() {
+                out.push(format!("floor {} has no area, or an outline that crosses itself", id));
+            }
+            if !(f.thickness > 0.0 && f.bottom.is_finite() && f.thickness.is_finite()) {
+                out.push(format!("floor {} has no thickness or a height that can't be", id));
+            }
+            let fin = &f.finish;
+            if !((0.0..=1.0).contains(&fin.roughness) && (0.0..=1.0).contains(&fin.metallic) && fin.color.is_none_or(|c| c.iter().all(|x| (0.0..=1.0).contains(x)))) {
+                out.push(format!("floor {} has a color, roughness or metal outside 0 to 1", id));
+            }
+            for file in f.surface.iter().map(|s| &s.file).chain(&fin.normal_map) {
+                if !stays_inside(file) {
+                    out.push(format!("floor {} uses a picture outside the level's folder ({})", id, file));
+                }
+            }
+        }
         for (id, l) in &self.lamps {
             let numbers = l.at.iter().chain(&l.color).chain([&l.brightness, &l.range]);
             if numbers.clone().any(|x| !x.is_finite()) || l.brightness < 0.0 || l.range <= 0.0 || l.color.iter().any(|x| !(0.0..=1.0).contains(x)) {
@@ -1008,25 +1186,19 @@ impl Level {
             o.set("b", n(w.b as f64));
             o.set("height", n(w.height));
             o.set("thickness", n(w.thickness));
-            if let Some(s) = &w.surface {
-                o.set("texture", Value::Str(s.file.clone()));
-                o.set("tile", n(s.tile));
-                o.set("fit", Value::Bool(s.fit));
+            write_look(&mut o, &w.surface, &w.finish);
+            Value::obj(o)
+        });
+        let floors = self.floors.iter().map(|(id, f)| {
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("corners", Value::list(f.corners.iter().map(|c| n(*c as f64)).collect()));
+            o.set("bottom", n(f.bottom));
+            o.set("thickness", n(f.thickness));
+            if f.ceiling {
+                o.set("ceiling", Value::Bool(true));
             }
-            // only what differs from the usual, so plain walls stay short
-            let f = &w.finish;
-            if let Some(c) = f.color {
-                o.set("color", Value::list(c.iter().map(|x| n(*x)).collect()));
-            }
-            if f.roughness != DEFAULT_ROUGHNESS {
-                o.set("roughness", n(f.roughness));
-            }
-            if f.metallic != 0.0 {
-                o.set("metallic", n(f.metallic));
-            }
-            if let Some(m) = &f.normal_map {
-                o.set("normal_map", Value::Str(m.clone()));
-            }
+            write_look(&mut o, &f.surface, &f.finish);
             Value::obj(o)
         });
         let lamps = self.lamps.iter().map(|(id, l)| {
@@ -1047,6 +1219,9 @@ impl Level {
         doc.set("walls", Value::list(walls.collect()));
         if !self.lamps.is_empty() {
             doc.set("lamps", Value::list(lamps.collect()));
+        }
+        if !self.floors.is_empty() {
+            doc.set("floors", Value::list(floors.collect()));
         }
         Value::obj(doc)
     }
@@ -1093,25 +1268,7 @@ impl Level {
         }
         for v in items("walls")?.iter() {
             let Value::Obj(o) = v else { return Err("a wall in the level is damaged".into()) };
-            // levels from before textures simply don't have these
-            let surface = match o.get("texture") {
-                Some(Value::Str(file)) => Some(Surface {
-                    file: file.clone(),
-                    tile: num(o, "tile").ok().filter(|t| *t > 0.0).unwrap_or(DEFAULT_TILE),
-                    fit: matches!(o.get("fit"), Some(Value::Bool(true))),
-                }),
-                _ => None,
-            };
-            // levels from before finishes have the usual one
-            let finish = Finish {
-                color: three(o, "color")?,
-                roughness: num(o, "roughness").unwrap_or(DEFAULT_ROUGHNESS),
-                metallic: num(o, "metallic").unwrap_or(0.0),
-                normal_map: match o.get("normal_map") {
-                    Some(Value::Str(m)) => Some(m.clone()),
-                    _ => None,
-                },
-            };
+            let (surface, finish) = read_look(o)?;
             let wall = Wall { a: num(o, "a")? as u64, b: num(o, "b")? as u64, height: num(o, "height")?, thickness: num(o, "thickness")?, surface, finish };
             level.walls.insert(num(o, "id")? as u64, wall);
         }
@@ -1124,7 +1281,21 @@ impl Level {
                 level.lamps.insert(num(o, "id")? as u64, lamp);
             }
         }
-        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).max().copied().unwrap_or(0);
+        // levels from before floors have none
+        if let Some(Value::List(floors)) = doc.get("floors") {
+            for v in floors.iter() {
+                let Value::Obj(o) = v else { return Err("a floor in the level is damaged".into()) };
+                let Some(Value::List(cs)) = o.get("corners") else { return Err("a floor in the level is missing its corners".into()) };
+                let corners = cs.iter().map(|c| match c {
+                    Value::Num(x) => Ok(*x as u64),
+                    _ => Err("a floor in the level has a damaged corner".to_string()),
+                }).collect::<Result<Vec<u64>, String>>()?;
+                let (surface, finish) = read_look(o)?;
+                let floor = Floor { corners, bottom: num(o, "bottom")?, thickness: num(o, "thickness")?, ceiling: matches!(o.get("ceiling"), Some(Value::Bool(true))), surface, finish };
+                level.floors.insert(num(o, "id")? as u64, floor);
+            }
+        }
+        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);
         match level.problems().first() {
             Some(p) => Err(format!("the level is damaged: {}", p)),
@@ -1151,6 +1322,62 @@ impl Level {
     pub fn write(&self, path: &Path) -> Result<(), String> {
         write_safely(path, &self.to_text()?)
     }
+}
+
+/// Writes a texture and finish, only what differs from the usual so plain walls stay short.
+fn write_look(o: &mut Obj, surface: &Option<Surface>, f: &Finish) {
+    let n = |x: f64| Value::Num(x);
+    if let Some(s) = surface {
+        o.set("texture", Value::Str(s.file.clone()));
+        o.set("tile", n(s.tile));
+        o.set("fit", Value::Bool(s.fit));
+    }
+    if let Some(c) = f.color {
+        o.set("color", Value::list(c.iter().map(|x| n(*x)).collect()));
+    }
+    if f.roughness != DEFAULT_ROUGHNESS {
+        o.set("roughness", n(f.roughness));
+    }
+    if f.metallic != 0.0 {
+        o.set("metallic", n(f.metallic));
+    }
+    if let Some(m) = &f.normal_map {
+        o.set("normal_map", Value::Str(m.clone()));
+    }
+}
+
+/// Reads a texture and finish. Levels from before textures or finishes have the usual ones.
+fn read_look(o: &Obj) -> Result<(Option<Surface>, Finish), String> {
+    let num = |k: &str| match o.get(k) {
+        Some(Value::Num(x)) => Some(*x),
+        _ => None,
+    };
+    let surface = match o.get("texture") {
+        Some(Value::Str(file)) => Some(Surface {
+            file: file.clone(),
+            tile: num("tile").filter(|t| *t > 0.0).unwrap_or(DEFAULT_TILE),
+            fit: matches!(o.get("fit"), Some(Value::Bool(true))),
+        }),
+        _ => None,
+    };
+    let color = match o.get("color") {
+        None => None,
+        Some(Value::List(l)) if l.len() == 3 && l.iter().all(|x| matches!(x, Value::Num(_))) => {
+            let c: Vec<f64> = l.iter().map(|x| if let Value::Num(x) = x { *x } else { 0.0 }).collect();
+            Some([c[0], c[1], c[2]])
+        }
+        Some(_) => return Err("a part of the level has a damaged 'color'".to_string()),
+    };
+    let finish = Finish {
+        color,
+        roughness: num("roughness").unwrap_or(DEFAULT_ROUGHNESS),
+        metallic: num("metallic").unwrap_or(0.0),
+        normal_map: match o.get("normal_map") {
+            Some(Value::Str(m)) => Some(m.clone()),
+            _ => None,
+        },
+    };
+    Ok((surface, finish))
 }
 
 #[cfg(test)]
@@ -1622,6 +1849,78 @@ mod tests {
         assert_eq!(back.boxes(), l.boxes());
         assert_eq!(back.check(0.5), l.check(0.5));
         assert_eq!(back.textures(), l.textures());
+    }
+
+    #[test]
+    fn floors_fill_rooms_and_follow_their_corners() {
+        // three rooms in a row, and the middle one's wall split by a junction
+        let mut l = rooms(1);
+        wall(&mut l, [4.0, 0.0], [8.0, 0.0]);
+        wall(&mut l, [8.0, 0.0], [8.0, 4.0]);
+        wall(&mut l, [8.0, 4.0], [4.0, 4.0]);
+        assert_eq!(l.fill_room([9.0, 2.0], false), None, "outside every room");
+        let f = l.fill_room([6.0, 1.0], false).unwrap();
+        assert_eq!(l.fill_room([6.0, 3.0], false), None, "a room has one floor");
+        let c = l.fill_room([6.0, 3.0], true).unwrap();
+        assert_eq!(l.floors[&f].corners.len(), 4);
+        assert_eq!((l.floors[&f].bottom, l.floors[&c].bottom), (0.0, DEFAULT_HEIGHT));
+        let slab = l.floor_slab(f).unwrap();
+        assert!(slab.positions.iter().all(|p| (4.0..=8.0).contains(&(p[0] as f64)) && (0.0..=4.0).contains(&(p[2] as f64))));
+        // picking: the floor from above, the ceiling only when asked for
+        assert_eq!(l.pick_floor([6.0, 2.0], false), Some(f));
+        assert_eq!(l.pick_floor([6.0, 2.0], true), Some(c));
+        assert_eq!(l.pick_floor_ray([6.0, 10.0, 2.0], [0.0, -1.0, 0.0], false).map(|x| x.0), Some(f));
+        // moving a corner reshapes the floor
+        let corner = l.vertex_at([8.0, 4.0]).unwrap();
+        l.move_vertex(corner, [9.0, 5.0]);
+        assert!(l.outline(f).unwrap().contains(&[9.0, 5.0]));
+        // taking a wall away keeps the floor's corners
+        let w = *l.walls.iter().find(|(_, w)| w.a == corner || w.b == corner).unwrap().0;
+        l.delete_wall(w);
+        assert!(l.problems().is_empty(), "{:?}", l.problems());
+        // and it's all saved
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!(back, l);
+        assert!(back.floors[&c].ceiling);
+        // a floor of its own on open ground
+        let own = l.add_floor_box([20.0, 20.0], [22.0, 23.0], false).unwrap();
+        assert_eq!(l.outline(own).unwrap().len(), 4);
+        l.delete_floor(own);
+        assert!(l.vertex_at([20.0, 20.0]).is_none());
+    }
+
+    #[test]
+    fn a_doorway_left_as_a_gap_still_makes_a_room() {
+        // a room whose left wall has a 2 m gap in it, and a wall sticking in from the bottom
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [6.0, 0.0]);
+        wall(&mut l, [6.0, 0.0], [6.0, 6.0]);
+        wall(&mut l, [6.0, 6.0], [0.0, 6.0]);
+        wall(&mut l, [0.0, 6.0], [0.0, 4.0]);
+        wall(&mut l, [0.0, 2.0], [0.0, 0.0]);
+        wall(&mut l, [3.0, 0.0], [3.0, 2.0]);
+        let f = l.fill_room([1.0, 3.0], false).unwrap();
+        assert_eq!(l.outline(f).unwrap().len(), 7, "{:?}", l.outline(f));
+        let area = shape::signed_area(&l.outline(f).unwrap()).abs() / 2.0;
+        assert!((area - 36.0).abs() < 1e-9, "{}", area);
+        // a gap too wide to be a doorway isn't closed
+        let mut open = Level::default();
+        wall(&mut open, [0.0, 0.0], [6.0, 0.0]);
+        wall(&mut open, [6.0, 0.0], [6.0, 6.0]);
+        wall(&mut open, [6.0, 6.0], [0.0, 6.0]);
+        assert_eq!(open.fill_room([3.0, 3.0], false), None);
+    }
+
+    #[test]
+    fn joining_corners_keeps_floors_whole() {
+        let mut l = room();
+        let f = l.fill_room([2.0, 2.0], false).unwrap();
+        // drag one corner onto its neighbour: the floor is a triangle now
+        let (a, b) = (l.vertex_at([4.0, 4.0]).unwrap(), l.vertex_at([4.0, 0.0]).unwrap());
+        l.move_vertex(a, [4.0, 0.0]);
+        l.attach(a, Snap::Vertex(b));
+        assert_eq!(l.floors[&f].corners.len(), 3);
+        assert!(l.problems().is_empty(), "{:?}", l.problems());
     }
 
     #[test]

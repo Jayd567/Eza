@@ -12,6 +12,8 @@ use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
 use bevy::camera::{ScalingMode, SubCameraView};
 use bevy::camera::visibility::RenderLayers;
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::window::{FileDragAndDrop, PrimaryWindow, SystemCursorIcon, WindowCloseRequested};
 use bevy::window::CursorIcon;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -53,6 +55,10 @@ const RANGE_STEP: f64 = 1.0;
 /// Each step of brightness is this many times brighter or dimmer.
 const BRIGHTNESS_STEP: f64 = 1.25;
 const ROUGHNESS_STEP: f64 = 0.05;
+/// Floors go up and down a quarter meter at a time, and thicken by a few centimeters.
+const FLOOR_HEIGHT_STEP: f64 = 0.25;
+const FLOOR_THICKNESS_STEP: f64 = 0.05;
+const MIN_FLOOR_THICKNESS: f64 = 0.02;
 const METAL_STEP: f64 = 0.25;
 const LAMP_COLOR: Color = Color::srgb(1.0, 0.86, 0.45);
 /// How many problems the panel lists at once.
@@ -136,6 +142,8 @@ enum View {
 enum Tool {
     Draw,
     Lamp,
+    Floor,
+    Ceiling,
     Select,
 }
 
@@ -144,6 +152,8 @@ enum Grip {
     EndA,
     EndB,
     Side,
+    /// a corner of the selected floor
+    Corner(u64),
 }
 
 /// A piece of the gizmo on a selected wall in 3D. The only ring is the one around the up axis:
@@ -198,6 +208,8 @@ enum Drag {
     Texture { index: usize },
     /// a lamp, grabbed at a point on the ground, and where it was then
     Lamp { id: u64, grab: P, at: [f64; 3] },
+    /// a floor or ceiling drawn as a box, from one corner
+    FloorBox { start: P, ceiling: bool },
 }
 
 #[derive(Resource)]
@@ -221,6 +233,11 @@ struct Ed {
     /// the selected lamp, and the one under the pointer. A lamp and a wall are never both selected.
     lamp: Option<u64>,
     lamp_hover: Option<u64>,
+    /// the selected floor or ceiling, and the one under the pointer. Only one thing is selected.
+    floor: Option<u64>,
+    floor_hover: Option<u64>,
+    /// ceilings show in 3D; off, they're out of the way to look into rooms from above
+    ceilings: bool,
     /// the hierarchy: its lines, the walls of each part, what's closed, the folder picked in it,
     /// the first line showing, where it is on screen, the wheel turned over it, the walls it lights
     tree: Vec<TreeLine>,
@@ -349,6 +366,43 @@ impl Ed {
         if self.lamp.is_some_and(|id| !self.doc.lamps.contains_key(&id)) {
             self.lamp = None;
         }
+        if self.floor.is_some_and(|id| !self.doc.floors.contains_key(&id)) {
+            self.floor = None;
+        }
+    }
+
+    /// Selects one thing, or nothing: a wall, a lamp or a floor.
+    fn select(&mut self, wall: Option<u64>, lamp: Option<u64>, floor: Option<u64>) {
+        (self.selected, self.lamp, self.floor) = (wall, lamp, floor);
+    }
+
+    /// Changes the selected floor as one undo step.
+    fn change_floor(&mut self, f: impl FnOnce(&mut Floor)) {
+        let Some(id) = self.floor else { return };
+        self.edit(|doc| {
+            if let Some(x) = doc.floors.get_mut(&id) {
+                f(x);
+            }
+        });
+    }
+
+    /// Brings a floor into the middle of the view.
+    fn frame_floor(&mut self, id: u64) {
+        let (Some(f), Some(o)) = (self.doc.floors.get(&id), self.doc.outline(id)) else { return };
+        let (lo, hi) = o.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        let middle = Vec3::new((lo[0] + hi[0]) as f32 / 2.0, f.bottom as f32, (lo[1] + hi[1]) as f32 / 2.0);
+        let size = ((hi[0] - lo[0]).max(hi[1] - lo[1]) as f32).max(1.0);
+        match self.view {
+            View::Top => {
+                self.top_center = Vec2::new(middle.x, middle.z);
+                self.top_zoom = (size * 2.0).clamp(4.0, 400.0);
+            }
+            View::Walk => {
+                let ahead = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+                self.eye = middle - ahead * (size * 1.2 + 2.0);
+            }
+        }
+        self.relight();
     }
 
     /// Changes the selected lamp as one undo step.
@@ -562,6 +616,24 @@ impl Ed {
     fn drop_texture(&mut self, index: usize, in_view: bool, flood: bool) {
         let Some(file) = self.library.get(index).cloned().filter(|_| in_view) else { return };
         let name = texture::short_name(&file);
+        if let (None, Some(floor)) = (self.hover, self.floor_hover) {
+            if let Some(why) = self.broken.get(&file) {
+                self.message = format!("Can't use {}: {}", name, why);
+                return;
+            }
+            if let Err(e) = texture::ensure(&self.path, &file) {
+                self.message = format!("Can't use {}: {}", name, e);
+                return;
+            }
+            self.edit(|doc| {
+                if let Some(f) = doc.floors.get_mut(&floor) {
+                    let (tile, fit) = f.surface.as_ref().map_or((DEFAULT_TILE, false), |s| (s.tile, s.fit));
+                    f.surface = Some(Surface { file: file.clone(), tile, fit });
+                }
+            });
+            self.message = format!("{} on the floor", name);
+            return;
+        }
         let Some(id) = self.hover else {
             self.message = format!("{} wasn't used: there's no wall there", name);
             return;
@@ -627,6 +699,7 @@ struct Thin;
 #[derive(Resource)]
 struct Look {
     wall: Handle<StandardMaterial>,
+    floor: Handle<StandardMaterial>,
     picked: Handle<StandardMaterial>,
     /// under the pointer, or moving along with the wall being dragged
     lit: Handle<StandardMaterial>,
@@ -726,6 +799,17 @@ enum Btn {
     Brightness(i8),
     Range(i8),
     DeleteLamp,
+    Floor,
+    Ceiling,
+    /// show ceilings in 3D
+    Ceilings,
+    FloorHeight(i8),
+    FloorThickness(i8),
+    FloorRoughness(i8),
+    FloorMetal(i8),
+    FloorTile(i8),
+    FloorClearTexture,
+    DeleteFloor,
 }
 
 /// A piece of text worked out from the editor's state.
@@ -744,6 +828,14 @@ enum Field {
     LampHeight,
     Brightness,
     Range,
+    FloorKind,
+    FloorHeight,
+    FloorThickness,
+    FloorArea,
+    FloorRoughness,
+    FloorMetal,
+    FloorTexture,
+    FloorTile,
     FlipLabel,
     Status,
     Measure,
@@ -762,6 +854,8 @@ enum Field {
 enum Show {
     Selected,
     LampSelected,
+    FloorSelected,
+    FloorTextured,
     NothingSelected,
     Textured,
     Problems,
@@ -777,6 +871,7 @@ mod icon {
     pub const CUBE: (char, char) = ('\u{f335}', '\u{f335}');
     pub const DOCUMENT: (char, char) = ('\u{f378}', '\u{f378}');
     pub const LIGHTBULB: (char, char) = ('\u{f4d6}', '\u{f4e0}');
+    pub const LAYER: (char, char) = ('\u{f4cb}', '\u{f4d5}');
     pub const CHEVRON_RIGHT: char = '\u{f2b0}';
     pub const CHEVRON_DOWN: char = '\u{f2a3}';
 }
@@ -808,6 +903,8 @@ enum Item {
     Level,
     Lamps,
     Lamp(u64),
+    Floors,
+    Floor(u64),
     /// a group of joined walls, known by its lowest wall
     Part(u64),
     Wall(u64),
@@ -899,6 +996,9 @@ pub fn run(file: &str) -> i32 {
         hover: None,
         lamp: None,
         lamp_hover: None,
+        floor: None,
+        floor_hover: None,
+        ceilings: true,
         tree: vec![],
         groups: vec![],
         tree_closed: HashSet::new(),
@@ -949,7 +1049,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
         .run();
     0
 }
@@ -978,7 +1078,8 @@ fn setup(
     let wall = mats.add(StandardMaterial { base_color: Color::srgb(0.78, 0.76, 0.72), perceptual_roughness: 0.9, ..default() });
     let picked = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.62, 0.25), perceptual_roughness: 0.9, ..default() });
     let lit = mats.add(StandardMaterial { base_color: Color::srgb(0.90, 0.84, 0.70), perceptual_roughness: 0.9, ..default() });
-    commands.insert_resource(Look { wall, picked, lit, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
+    let floor = mats.add(StandardMaterial { base_color: Color::srgb(0.56, 0.54, 0.51), perceptual_roughness: 0.9, ..default() });
+    commands.insert_resource(Look { wall, floor, picked, lit, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
     let (ask, asked) = channel::<String>();
     let (tell, answers) = channel();
     let level = ed.path.clone();
@@ -1041,12 +1142,15 @@ fn setup(
         .with_children(|p| {
             button(p, &fonts, Btn::Draw, "Draw Wall", None);
             button(p, &fonts, Btn::Lamp, "Lamp", None);
+            button(p, &fonts, Btn::Floor, "Floor", None);
+            button(p, &fonts, Btn::Ceiling, "Ceiling", None);
             button(p, &fonts, Btn::Select, "Select", None);
             divider(p);
             button(p, &fonts, Btn::Snap, "Snap", None);
             button(p, &fonts, Btn::Connect, "Join", None);
             button(p, &fonts, Btn::Guides, "Guides", None);
             button(p, &fonts, Btn::Grid, "Grid", None);
+            button(p, &fonts, Btn::Ceilings, "Ceilings", None);
             divider(p);
             button(p, &fonts, Btn::Undo, "Undo", None);
             button(p, &fonts, Btn::Redo, "Redo", None);
@@ -1157,6 +1261,26 @@ fn setup(
                             property(w, &fonts, "Range", Field::Range, Some((Btn::Range(-1), Btn::Range(1))));
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
                                 button(r, &fonts, Btn::DeleteLamp, "Delete Lamp", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::FloorSelected))
+                        .with_children(|w| {
+                            section(w, &fonts, "Floor");
+                            property(w, &fonts, "Type", Field::FloorKind, None);
+                            property(w, &fonts, "Area", Field::FloorArea, None);
+                            property(w, &fonts, "Height", Field::FloorHeight, Some((Btn::FloorHeight(-1), Btn::FloorHeight(1))));
+                            property(w, &fonts, "Thickness", Field::FloorThickness, Some((Btn::FloorThickness(-1), Btn::FloorThickness(1))));
+                            property(w, &fonts, "Roughness", Field::FloorRoughness, Some((Btn::FloorRoughness(-1), Btn::FloorRoughness(1))));
+                            property(w, &fonts, "Metal", Field::FloorMetal, Some((Btn::FloorMetal(-1), Btn::FloorMetal(1))));
+                            property(w, &fonts, "Texture", Field::FloorTexture, None);
+                            w.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::FloorTextured)).with_children(|t| {
+                                property(t, &fonts, "Tile Size", Field::FloorTile, Some((Btn::FloorTile(-1), Btn::FloorTile(1))));
+                                t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                    button(r, &fonts, Btn::FloorClearTexture, "Remove Texture", None);
+                                });
+                            });
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::DeleteFloor, "Delete Floor", None);
                             });
                         });
                     section(c, &fonts, "Level");
@@ -1361,6 +1485,27 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
         match *btn {
             Btn::Draw => ed.tool = Tool::Draw,
             Btn::Lamp => ed.tool = Tool::Lamp,
+            Btn::Floor => ed.tool = Tool::Floor,
+            Btn::Ceiling => ed.tool = Tool::Ceiling,
+            Btn::Ceilings => {
+                ed.ceilings = !ed.ceilings;
+                ed.relight();
+            }
+            Btn::FloorHeight(d) => ed.change_floor(|f| f.bottom = step(f.bottom + d as f64 * FLOOR_HEIGHT_STEP, FLOOR_HEIGHT_STEP)),
+            Btn::FloorThickness(d) => ed.change_floor(|f| f.thickness = (f.thickness + d as f64 * FLOOR_THICKNESS_STEP).max(MIN_FLOOR_THICKNESS)),
+            Btn::FloorRoughness(d) => ed.change_floor(|f| f.finish.roughness = step(f.finish.roughness + d as f64 * ROUGHNESS_STEP, ROUGHNESS_STEP).clamp(0.0, 1.0)),
+            Btn::FloorMetal(d) => ed.change_floor(|f| f.finish.metallic = (f.finish.metallic + d as f64 * METAL_STEP).clamp(0.0, 1.0)),
+            Btn::FloorTile(d) => ed.change_floor(|f| {
+                if let Some(s) = &mut f.surface {
+                    s.tile = (s.tile + d as f64 * TILE_STEP).clamp(MIN_TILE, MAX_TILE);
+                }
+            }),
+            Btn::FloorClearTexture => ed.change_floor(|f| f.surface = None),
+            Btn::DeleteFloor => {
+                if let Some(id) = ed.floor {
+                    ed.edit(|doc| doc.delete_floor(id));
+                }
+            }
             Btn::Select => ed.tool = Tool::Select,
             Btn::Roughness(d) => change_selected(ed, |w| w.finish.roughness = step(w.finish.roughness + d as f64 * ROUGHNESS_STEP, ROUGHNESS_STEP).clamp(0.0, 1.0)),
             Btn::Metal(d) => change_selected(ed, |w| w.finish.metallic = (w.finish.metallic + d as f64 * METAL_STEP).clamp(0.0, 1.0)),
@@ -1452,13 +1597,15 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         if let Some(id) = ed.lamp {
             ed.frame_lamp(id);
         }
+        if let Some(id) = ed.floor {
+            ed.frame_floor(id);
+        }
     }
     if input.just_pressed(KeyCode::Escape) {
         if ed.dragging() {
             ed.cancel_drag();
         } else {
-            ed.selected = None;
-            ed.lamp = None;
+            ed.select(None, None, None);
             ed.touch();
         }
     }
@@ -1470,6 +1617,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
             ed.edit(|doc| {
                 doc.lamps.remove(&id);
             });
+        }
+        if let Some(id) = ed.floor {
+            ed.edit(|doc| doc.delete_floor(id));
         }
     }
 }
@@ -1553,6 +1703,14 @@ fn grips(doc: &Level, id: u64) -> Vec<(Grip, Vec3)> {
     let side = [mid[0] - (b[1] - a[1]) / len * out, mid[1] + (b[0] - a[0]) / len * out];
     let at = |p: P, y: f64| Vec3::new(p[0] as f32, y as f32, p[1] as f32);
     vec![(Grip::EndA, at(a, 0.02)), (Grip::EndB, at(b, 0.02)), (Grip::Side, at(side, 0.02))]
+}
+
+/// The corners of a selected floor, to drag. They're corners like any other, so walls joined
+/// to one move along with it.
+fn corner_grips(doc: &Level, id: u64) -> Vec<(Grip, Vec3)> {
+    let Some(f) = doc.floors.get(&id) else { return vec![] };
+    let y = (f.bottom + f.thickness) as f32 + 0.01;
+    f.corners.iter().filter_map(|c| doc.verts.get(c).map(|p| (Grip::Corner(*c), Vec3::new(p[0] as f32, y, p[1] as f32)))).collect()
 }
 
 /// Where a selected wall's gizmo sits, and its unit of size.
@@ -1748,7 +1906,7 @@ fn mouse(
                 ed.moved(&[], &[id]);
             }
         }
-        Drag::Texture { .. } => {}
+        Drag::Texture { .. } | Drag::FloorBox { .. } => {}
         Drag::Lamp { id, grab, at } => {
             if let Some(g) = ground {
                 let mut to = [at[0] + g[0] - grab[0], at[2] + g[1] - grab[1]];
@@ -1781,6 +1939,16 @@ fn mouse(
                 }
             }
             Drag::Vertex { v, snap } => ed.doc.attach(v, snap),
+            Drag::FloorBox { start, ceiling } => {
+                let end = ed.cursor.map(|g| if rules.grid { g.map(|x| x.round()) } else { g });
+                let made = end.and_then(|end| ed.doc.add_floor_box(start, end, ceiling));
+                ed.select(None, None, made);
+                ed.message = match made {
+                    Some(_) if ceiling => "Ceiling added".to_string(),
+                    Some(_) => "Floor added".to_string(),
+                    None => "There's no closed room there: drag to make a floor of any size".to_string(),
+                };
+            }
             Drag::Texture { index } => ed.drop_texture(index, in_view, input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
             _ => {}
         }
@@ -1809,8 +1977,9 @@ fn mouse(
             let handles = ed.selected.filter(|_| !painting);
             let gizmo = handles.filter(|_| ed.view == View::Walk).and_then(|id| gizmo_at(&ed.doc, id, ed.eye));
             part = gizmo.and_then(|(center, size)| part_under(cam, cam_at, center, size, c));
-            grip = handles.filter(|_| part.is_none()).and_then(|id| {
-                grips(&ed.doc, id)
+            let floor_corners = ed.floor.filter(|_| !painting).map(|id| corner_grips(&ed.doc, id)).unwrap_or_default();
+            grip = handles.filter(|_| part.is_none()).map(|id| grips(&ed.doc, id)).or((!floor_corners.is_empty()).then_some(floor_corners)).and_then(|list| {
+                list
                     .into_iter()
                     .filter_map(|(g, at)| Some((g, cam.world_to_viewport(cam_at, at).ok()?.distance(c))))
                     .filter(|x| x.1 <= GRIP_REACH)
@@ -1823,11 +1992,25 @@ fn mouse(
                     View::Top => ground.and_then(|g| ed.doc.pick_ground(g, (PICK_REACH * per_pixel) as f64)),
                     View::Walk => ray.and_then(|r| {
                         let (o, d) = (r.origin, *r.direction);
-                        Level::ray_into(&ed.boxes, [o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64]).map(|x| x.0)
+                        let (o, d) = ([o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64]);
+                        let wall = Level::ray_into(&ed.boxes, o, d);
+                        // a floor in front of a wall is what's pointed at
+                        let floor = ed.doc.pick_floor_ray(o, d, ed.ceilings);
+                        match (wall, floor) {
+                            (Some(w), Some(f)) if f.1 < w.1 => None,
+                            (w, _) => w.map(|x| x.0),
+                        }
                     }),
                 };
             }
         }
+        let floor = spot.filter(|_| part.is_none() && grip.is_none() && wall.is_none() && !(ed.view == View::Top && ed.tool == Tool::Draw && !painting)).and_then(|_| match ed.view {
+            View::Top => ground.and_then(|g| ed.doc.pick_floor(g, false)),
+            View::Walk => ray.and_then(|r| {
+                let (o, d) = (r.origin, *r.direction);
+                ed.doc.pick_floor_ray([o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64], ed.ceilings).map(|x| x.0)
+            }),
+        });
         // lamps are small, so one near the pointer comes before the walls around it
         let lamp = spot.filter(|_| !painting && ed.tool != Tool::Draw && part.is_none() && grip.is_none()).and_then(|(c, ..)| {
             ed.doc
@@ -1843,6 +2026,11 @@ fn mouse(
                 .map(|x| x.0)
         });
         let wall = if lamp.is_some() { None } else { wall };
+        let floor = if lamp.is_some() { None } else { floor };
+        if ed.floor_hover != floor {
+            ed.floor_hover = floor;
+            ed.relight();
+        }
         if ed.lamp_hover != lamp {
             ed.lamp_hover = lamp;
             ed.relight();
@@ -1864,7 +2052,7 @@ fn mouse(
         ed.preview = preview;
         ed.relight();
     }
-    ed.icon = if painting && in_view && ed.hover.is_none() {
+    ed.icon = if painting && in_view && ed.hover.is_none() && ed.floor_hover.is_none() {
         SystemCursorIcon::NotAllowed
     } else if ed.dragging() {
         SystemCursorIcon::Grabbing
@@ -1872,7 +2060,7 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || ed.tool == Tool::Lamp {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling) {
         SystemCursorIcon::Crosshair
     } else if ed.hover.is_some() || ed.lamp_hover.is_some() {
         SystemCursorIcon::Move
@@ -1897,6 +2085,13 @@ fn mouse(
         return;
     }
 
+    if let Some(Grip::Corner(v)) = ed.grip_hover {
+        ed.before = Some(ed.doc.clone());
+        ed.drag = Drag::Vertex { v, snap: Snap::Vertex(v) };
+        ed.touch();
+        return;
+    }
+
     if let (Some(grip), Some(id)) = (ed.grip_hover, ed.selected) {
         let Some(w) = ed.doc.walls.get(&id).cloned() else { return };
         let end = |v: u64| Drag::Vertex { v, snap: Snap::Vertex(v) };
@@ -1904,7 +2099,7 @@ fn mouse(
         ed.drag = match grip {
             Grip::EndA => end(w.a),
             Grip::EndB => end(w.b),
-            Grip::Side => Drag::Thickness { id },
+            Grip::Side | Grip::Corner(_) => Drag::Thickness { id },
         };
         ed.touch();
         return;
@@ -1916,14 +2111,41 @@ fn mouse(
             let g = if rules.grid { g.map(|x| step(x, LAMP_STEP)) } else { g };
             let mut made = None;
             ed.edit(|doc| made = Some(doc.add_lamp([g[0], LAMP_HEIGHT, g[1]])));
-            (ed.lamp, ed.selected) = (made, None);
+            ed.select(None, made, None);
             ed.message = "Lamp placed".to_string();
         }
         return;
     }
 
+    // the floor and ceiling tools fill the room clicked in, or draw a box where there's none
+    if matches!(ed.tool, Tool::Floor | Tool::Ceiling) {
+        let ceiling = ed.tool == Tool::Ceiling;
+        if let Some(g) = ground {
+            let room = ed.doc.room_at(g).is_some();
+            let mut made = None;
+            if room {
+                ed.edit(|doc| made = doc.fill_room(g, ceiling));
+            }
+            match made {
+                Some(id) => {
+                    ed.select(None, None, Some(id));
+                    ed.message = if ceiling { "Ceiling added".to_string() } else { "Floor added".to_string() };
+                }
+                None if room => ed.message = if ceiling { "This room has a ceiling already".to_string() } else { "This room has a floor already".to_string() },
+                None => {
+                    let g = if rules.grid { g.map(|x| x.round()) } else { g };
+                    ed.before = Some(ed.doc.clone());
+                    ed.select(None, None, None);
+                    ed.drag = Drag::FloorBox { start: g, ceiling };
+                    ed.touch();
+                }
+            }
+        }
+        return;
+    }
+
     if let Some(id) = ed.lamp_hover {
-        (ed.lamp, ed.selected) = (Some(id), None);
+        ed.select(None, Some(id), None);
         ed.touch();
         if let (Some(g), Some(l)) = (ground, ed.doc.lamps.get(&id)) {
             ed.before = Some(ed.doc.clone());
@@ -1935,8 +2157,7 @@ fn mouse(
     if ed.view == View::Top && ed.tool == Tool::Draw {
         if let Some(g) = ground {
             ed.before = Some(ed.doc.clone());
-            ed.selected = None;
-            ed.lamp = None;
+            ed.select(None, None, None);
             let start = ed.place(g, rules, &[], &[], reach);
             ed.target = Some(start);
             ed.drag = Drag::Draw { start };
@@ -1946,8 +2167,7 @@ fn mouse(
     }
 
     let hit = ed.hover;
-    ed.selected = hit;
-    ed.lamp = None;
+    ed.select(hit, None, if hit.is_none() { ed.floor_hover } else { None });
     ed.touch();
     if let (Some(id), Some(g)) = (hit, ground) {
         if let Some((a, b)) = ed.doc.ends(id) {
@@ -2056,6 +2276,94 @@ fn load_textures(
     }
 }
 
+/// Marks a floor's mesh in the view.
+#[derive(Component)]
+struct FloorMark;
+
+/// The floors and ceilings in the view, rebuilt when one changes. Ceilings are left out of the
+/// 2D view, which looks down on the level from above, and out of 3D when they're switched off.
+#[allow(clippy::too_many_arguments)]
+fn sync_floors(
+    ed: Res<Ed>,
+    look: Res<Look>,
+    mut library: ResMut<Library>,
+    mut images: ResMut<Assets<Image>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+    mut made: Local<HashMap<u64, (Entity, String, Handle<Mesh>)>>,
+    mut finished: Local<HashMap<(AssetId<StandardMaterial>, [i64; 5]), Handle<StandardMaterial>>>,
+    mut seen: Local<Option<(u64, u64)>>,
+) {
+    if *seen == Some((ed.rev, library.version)) {
+        return;
+    }
+    *seen = Some((ed.rev, library.version));
+    made.retain(|id, (e, ..)| {
+        let keep = ed.doc.floors.contains_key(id);
+        if !keep {
+            commands.entity(*e).despawn();
+        }
+        keep
+    });
+    for (id, f) in &ed.doc.floors {
+        let look_now: u8 = if ed.floor == Some(*id) { 2 } else if ed.floor_hover == Some(*id) { 1 } else { 0 };
+        let shown = !f.ceiling || (ed.view == View::Walk && ed.ceilings);
+        let key = format!("{:?} {:?} {} {} {}", ed.doc.outline(*id), f, look_now, shown, library.version);
+        if made.get(id).is_some_and(|m| m.1 == key) {
+            continue;
+        }
+        if let Some((e, _, mesh)) = made.remove(id) {
+            commands.entity(e).despawn();
+            meshes.remove(&mesh);
+        }
+        let Some(slab) = ed.doc.floor_slab(*id) else { continue };
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, slab.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, slab.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, slab.uvs);
+        mesh.insert_indices(Indices::U32(slab.indices));
+        let plain = [&look.floor, &look.lit, &look.picked][look_now as usize];
+        let material = f.surface.as_ref().and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
+        let material = with_finish(&mut mats, &mut finished, material, &f.finish, look_now);
+        let mesh = meshes.add(mesh);
+        let e = commands
+            .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material), Transform::IDENTITY, if shown { Visibility::Inherited } else { Visibility::Hidden }, FloorMark))
+            .id();
+        made.insert(*id, (e, key, mesh));
+    }
+}
+
+/// A material changed to match a finish, shared by everything finished alike. Something lit
+/// up keeps its highlight color.
+fn with_finish(
+    mats: &mut Assets<StandardMaterial>,
+    finished: &mut HashMap<(AssetId<StandardMaterial>, [i64; 5]), Handle<StandardMaterial>>,
+    material: Handle<StandardMaterial>,
+    f: &Finish,
+    look_now: u8,
+) -> Handle<StandardMaterial> {
+    if *f == Finish::default() {
+        return material;
+    }
+    let tint = f.color.filter(|_| look_now == 0);
+    let q = |x: f64| (x * 1000.0).round() as i64;
+    let key = (material.id(), [q(f.roughness), q(f.metallic), tint.map_or(-1, |c| q(c[0])), tint.map_or(-1, |c| q(c[1])), tint.map_or(-1, |c| q(c[2]))]);
+    if let Some(h) = finished.get(&key) {
+        return h.clone();
+    }
+    let Some(mut m) = mats.get(&material).cloned() else { return material };
+    m.perceptual_roughness = f.roughness as f32;
+    m.metallic = f.metallic as f32;
+    if let Some(c) = tint {
+        let base = m.base_color.to_linear();
+        m.base_color = Color::LinearRgba(LinearRgba::new(base.red * c[0] as f32, base.green * c[1] as f32, base.blue * c[2] as f32, base.alpha));
+    }
+    let h = mats.add(m);
+    finished.insert(key, h.clone());
+    h
+}
+
 /// Marks the editor's own lights for the level's lamps.
 #[derive(Component)]
 struct LampLight(u64);
@@ -2101,7 +2409,7 @@ fn sync_lamps(ed: Res<Ed>, mut commands: Commands, mut lights: Query<(Entity, &L
 fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
     let open = |item: Item| !ed.tree_closed.contains(&item);
     let name = ed.path.file_name().map_or("Level".to_string(), |n| n.to_string_lossy().to_string());
-    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty();
+    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty() || !ed.doc.floors.is_empty();
     let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: has_any.then(|| open(Item::Level)) }];
     if !open(Item::Level) {
         return out;
@@ -2113,6 +2421,16 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
             for id in walls {
                 let detail = ed.doc.walls.get(id).and_then(|w| w.surface.as_ref()).map_or(String::new(), |s| texture::short_name(&s.file));
                 out.push(TreeLine { depth: 2, item: Item::Wall(*id), label: format!("Wall {}", id), detail, open: None });
+            }
+        }
+    }
+    if !ed.doc.floors.is_empty() {
+        out.push(TreeLine { depth: 1, item: Item::Floors, label: "Floors".to_string(), detail: ed.doc.floors.len().to_string(), open: Some(open(Item::Floors)) });
+        if open(Item::Floors) {
+            for (id, f) in &ed.doc.floors {
+                let detail = f.surface.as_ref().map_or(String::new(), |s| texture::short_name(&s.file));
+                let label = format!("{} {}", if f.ceiling { "Ceiling" } else { "Floor" }, id);
+                out.push(TreeLine { depth: 2, item: Item::Floor(*id), label, detail, open: None });
             }
         }
     }
@@ -2130,7 +2448,7 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
 /// The walls an item in the hierarchy stands for.
 fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
     match item {
-        Item::Level | Item::Lamps | Item::Lamp(_) => vec![],
+        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Floor(_) => vec![],
         Item::Wall(id) => vec![id],
         Item::Part(first) => ed.groups.iter().find(|g| g[0] == first).cloned().unwrap_or_default(),
     }
@@ -2209,8 +2527,7 @@ fn hierarchy(
         *last_click = (now, Some(line.item));
         match line.item {
             Item::Wall(id) => {
-                ed.selected = Some(id);
-                ed.lamp = None;
+                ed.select(Some(id), None, None);
                 *followed = ed.selected;
                 ed.tree_pick = None;
                 ed.tool = Tool::Select;
@@ -2219,12 +2536,21 @@ fn hierarchy(
                 }
             }
             Item::Lamp(id) => {
-                (ed.lamp, ed.selected) = (Some(id), None);
+                ed.select(None, Some(id), None);
                 *followed = None;
                 ed.tree_pick = None;
                 ed.tool = Tool::Select;
                 if double {
                     ed.frame_lamp(id);
+                }
+            }
+            Item::Floor(id) => {
+                ed.select(None, None, Some(id));
+                *followed = None;
+                ed.tree_pick = None;
+                ed.tool = Tool::Select;
+                if double {
+                    ed.frame_floor(id);
                 }
             }
             item => {
@@ -2233,8 +2559,7 @@ fn hierarchy(
                 }
                 *opened += 1;
                 ed.tree_pick = Some(item);
-                ed.selected = None;
-                ed.lamp = None;
+                ed.select(None, None, None);
                 *followed = None;
             }
         }
@@ -2263,6 +2588,7 @@ fn hierarchy(
     let picked = |item: Item| match item {
         Item::Wall(id) => ed.selected == Some(id),
         Item::Lamp(id) => ed.lamp == Some(id),
+        Item::Floor(id) => ed.floor == Some(id),
         other => ed.tree_pick == Some(other),
     };
     shown.resize(TREE_ROWS, String::new());
@@ -2313,10 +2639,11 @@ fn hierarchy(
                 let (regular, filled) = match line.item {
                     Item::Level => icon::DOCUMENT,
                     Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps => icon::FOLDER,
+                    Item::Part(_) | Item::Lamps | Item::Floors if line.open == Some(true) => icon::FOLDER_OPEN,
+                    Item::Part(_) | Item::Lamps | Item::Floors => icon::FOLDER,
                     Item::Wall(_) => icon::CUBE,
                     Item::Lamp(_) => icon::LIGHTBULB,
+                    Item::Floor(_) => icon::LAYER,
                 };
                 *font = fonts.icon(on);
                 ((if on { filled } else { regular }).to_string(), ink)
@@ -2438,33 +2765,8 @@ fn sync_walls(
         }
         let plain = [&look.wall, &look.lit, &look.picked][look_now as usize];
         let material = surface.and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
-        // a wall with its own finish gets the material changed to match, shared by walls finished alike;
-        // a wall lit up keeps its highlight color
-        let f = &wall.finish;
-        let material = if *f == Finish::default() {
-            material
-        } else {
-            let tint = f.color.filter(|_| look_now == 0);
-            let q = |x: f64| (x * 1000.0).round() as i64;
-            let key = (material.id(), [q(f.roughness), q(f.metallic), tint.map_or(-1, |c| q(c[0])), tint.map_or(-1, |c| q(c[1])), tint.map_or(-1, |c| q(c[2]))]);
-            match finished.get(&key) {
-                Some(h) => h.clone(),
-                None => match mats.get(&material).cloned() {
-                    Some(mut m) => {
-                        m.perceptual_roughness = f.roughness as f32;
-                        m.metallic = f.metallic as f32;
-                        if let Some(c) = tint {
-                            let base = m.base_color.to_linear();
-                            m.base_color = Color::LinearRgba(LinearRgba::new(base.red * c[0] as f32, base.green * c[1] as f32, base.blue * c[2] as f32, base.alpha));
-                        }
-                        let h = mats.add(m);
-                        finished.insert(key, h.clone());
-                        h
-                    }
-                    None => material,
-                },
-            }
-        };
+        // a wall with its own finish gets the material changed to match
+        let material = with_finish(&mut mats, &mut finished, material, &wall.finish, look_now);
         let layout = surface.map(|s| (s.tile, s.fit));
         let at = Transform {
             translation: Vec3::new(b.center[0] as f32, b.center[1] as f32, b.center[2] as f32),
@@ -2744,6 +3046,36 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
         }
     }
 
+    if let Drag::FloorBox { start, .. } = ed.drag {
+        if let Some(end) = ed.cursor {
+            let end = if ed.set.grid_snap { end.map(|x| x.round()) } else { end };
+            let c = [start, [end[0], start[1]], end, [start[0], end[1]]];
+            for i in 0..4 {
+                top.line(at(c[i]), at(c[(i + 1) % 4]), PICKED);
+            }
+        }
+    }
+    // the floor picked or pointed at, outlined where its top is
+    for (id, color) in ed.floor.map(|id| (id, PICKED)).into_iter().chain(ed.floor_hover.filter(|h| Some(*h) != ed.floor).map(|id| (id, HOVERED_LINE))) {
+        let (Some(f), Some(o)) = (ed.doc.floors.get(&id), ed.doc.outline(id)) else { continue };
+        let y = if ed.view == View::Top { 0.02 } else { (f.bottom + f.thickness) as f32 + 0.01 };
+        let lift = |p: P| Vec3::new(p[0] as f32, y, p[1] as f32);
+        for i in 0..o.len() {
+            top.line(lift(o[i]), lift(o[(i + 1) % o.len()]), color);
+        }
+    }
+    if ed.floor.is_some() && !matches!(ed.drag, Drag::Vertex { .. }) {
+        for (grip, p) in ed.floor.map(|id| corner_grips(&ed.doc, id)).unwrap_or_default() {
+            let color = if ed.grip_hover == Some(grip) { ACTIVE } else { PICKED };
+            if ed.view == View::Top {
+                mark(&mut top, p, ed.top_zoom * 0.012, color);
+            } else {
+                let (u, v) = (ed.eye - p).normalize_or_zero().any_orthonormal_pair();
+                square(&mut top, p, u, v, p.distance(ed.eye) * 0.008, color);
+            }
+        }
+    }
+
     if let Drag::Draw { start } = ed.drag {
         if let Some(end) = ed.target {
             top.line(at(ed.doc.point_of(start)), at(ed.doc.point_of(end)), PICKED);
@@ -2813,11 +3145,14 @@ fn status(ed: &Ed) -> String {
         Drag::Turn { .. } => format!("Turning wall{}", following),
         Drag::Thickness { .. } => "Changing thickness".to_string(),
         Drag::Texture { .. } => match ed.preview.len() {
+            0 if ed.floor_hover.is_some() => "Texture this floor".to_string(),
             0 => "Not over a wall".to_string(),
             1 => "Texture this wall".to_string(),
             n => format!("Texture {} walls", n),
         },
         Drag::Lamp { .. } => "Moving lamp".to_string(),
+        Drag::FloorBox { ceiling: true, .. } => "Drawing ceiling".to_string(),
+        Drag::FloorBox { .. } => "Drawing floor".to_string(),
     }
 }
 
@@ -2839,6 +3174,7 @@ fn measure(ed: &Ed) -> String {
         Drag::Turn { degrees, .. } => format!("{:.1}\u{b0}", degrees),
         Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
         Drag::Lamp { id, .. } => ed.doc.lamps.get(&id).map_or(String::new(), |l| at([l.at[0], l.at[2]])),
+        Drag::FloorBox { start, .. } => ed.cursor.map_or(String::new(), |end| format!("{:.2} x {:.2} m", (end[0] - start[0]).abs(), (end[1] - start[1]).abs())),
         Drag::Idle | Drag::Texture { .. } => String::new(),
     }
 }
@@ -2882,6 +3218,23 @@ fn show_text(
                     _ => format!("{:.1} m", l.range),
                 }
             }
+            (Field::FloorKind | Field::FloorHeight | Field::FloorThickness | Field::FloorArea | Field::FloorRoughness | Field::FloorMetal | Field::FloorTexture | Field::FloorTile, _) => {
+                let Some((id, f)) = ed.floor.and_then(|id| Some((id, ed.doc.floors.get(&id)?))) else { continue };
+                match field {
+                    Field::FloorKind => if f.ceiling { "Ceiling" } else { "Floor" }.to_string(),
+                    Field::FloorHeight => format!("{:.2} m", f.bottom),
+                    Field::FloorThickness => format!("{:.2} m", f.thickness),
+                    Field::FloorArea => ed.doc.outline(id).map_or(String::new(), |o| format!("{:.2} m\u{b2}", crate::level::shape::signed_area(&o).abs() / 2.0)),
+                    Field::FloorRoughness => format!("{:.2}", f.finish.roughness),
+                    Field::FloorMetal => format!("{:.2}", f.finish.metallic),
+                    Field::FloorTexture => match &f.surface {
+                        Some(s) if ed.broken.contains_key(&s.file) => format!("{} (can't show)", texture::short_name(&s.file)),
+                        Some(s) => texture::short_name(&s.file),
+                        None => "None".to_string(),
+                    },
+                    _ => f.surface.as_ref().map_or(String::new(), |s| format!("{:.2} m", s.tile)),
+                }
+            }
             (Field::FlipLabel, _) => if ed.view == View::Top { "3D View" } else { "2D View" }.to_string(),
             (Field::Status, _) => status(&ed),
             (Field::Measure, _) => measure(&ed),
@@ -2909,7 +3262,9 @@ fn show_text(
         let on = match *when {
             Show::Selected => wall.is_some(),
             Show::LampSelected => ed.lamp.is_some_and(|id| ed.doc.lamps.contains_key(&id)),
-            Show::NothingSelected => wall.is_none() && ed.lamp.is_none(),
+            Show::FloorSelected => ed.floor.is_some_and(|id| ed.doc.floors.contains_key(&id)),
+            Show::FloorTextured => ed.floor.and_then(|id| ed.doc.floors.get(&id)).is_some_and(|f| f.surface.is_some()),
+            Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
             Show::Issue(i) => i < ed.issues.len(),
@@ -2931,6 +3286,9 @@ fn show_text(
         let on = match btn {
             Btn::Draw => ed.tool == Tool::Draw,
             Btn::Lamp => ed.tool == Tool::Lamp,
+            Btn::Floor => ed.tool == Tool::Floor,
+            Btn::Ceiling => ed.tool == Tool::Ceiling,
+            Btn::Ceilings => ed.ceilings,
             Btn::Select => ed.tool == Tool::Select,
             Btn::Snap => ed.set.grid_snap,
             Btn::Connect => ed.set.connect,
@@ -2954,6 +3312,7 @@ fn show_text(
             (false, true, _) => HOVER,
             (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
             (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
+            (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
         };
         if bg.0 != color {
@@ -3408,6 +3767,100 @@ fn drive(
     }
     // `lamp`: places a lamp, changes it in the panel, drags it, undoes, deletes it, and takes
     // pictures of it in both views
+    // `floor`: fills the house with a floor and a ceiling, changes the ceiling in the panel,
+    // draws a floor of its own outside, undoes, deletes, picks a floor, and takes pictures
+    if mode == "floor" {
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
+        *frame += 1;
+        let ed = &mut *ed;
+        let to = |ed: &mut Ed, at: Vec3| ed.fake_pointer = cam.world_to_viewport(cam_at, at).ok();
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        let mut press_btn = |btn: Btn| {
+            if let Some((.., mut interaction)) = press.iter_mut().find(|(b, ..)| *b == Some(&btn)) {
+                *interaction = Interaction::Pressed;
+            }
+        };
+        let floor = |ed: &Ed| {
+            ed.floor.and_then(|id| Some((ed.doc.floors.get(&id)?, ed.doc.outline(id)?))).map(|(f, o)| {
+                format!("{} with {} corners, bottom {:.2} thickness {:.2}", if f.ceiling { "ceiling" } else { "floor" }, o.len(), f.bottom, f.thickness)
+            })
+        };
+        let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
+        let left = MouseButton::Left;
+        let inside = Vec3::new(2.0, 0.0, -1.0);
+        match *frame {
+            10 => {
+                ed.tool = Tool::Floor;
+                to(ed, inside);
+            }
+            12 => buttons.press(left),
+            14 => buttons.release(left),
+            16 => println!("filled: floors {} selected {} / {} / undo steps {}", ed.doc.floors.len(), floor(ed).unwrap_or_default(), status(ed), ed.undo.len()),
+            18 => buttons.press(left),
+            20 => buttons.release(left),
+            22 => println!("again: floors {} / {}", ed.doc.floors.len(), status(ed)),
+            24 => ed.tool = Tool::Ceiling,
+            26 => buttons.press(left),
+            28 => buttons.release(left),
+            30 => println!("ceiling: {} / {}", floor(ed).unwrap_or_default(), status(ed)),
+            32 => press_btn(Btn::FloorHeight(1)),
+            34 => press_btn(Btn::FloorThickness(1)),
+            36 => println!("changed in the panel: {} / undo steps {}", floor(ed).unwrap_or_default(), ed.undo.len()),
+            38 => {
+                ed.tool = Tool::Floor;
+                to(ed, Vec3::new(8.0, 0.0, 6.0));
+            }
+            40 => buttons.press(left),
+            42 => to(ed, Vec3::new(11.0, 0.0, 8.0)),
+            45 => println!("drawing: {} / {}", status(ed), measure(ed)),
+            46 => buttons.release(left),
+            48 => println!("drawn: floors {} {} / {}", ed.doc.floors.len(), floor(ed).unwrap_or_default(), status(ed)),
+            50 => {
+                ed.undo();
+                println!("undone: floors {}", ed.doc.floors.len());
+                ed.redo();
+            }
+            52 => {
+                ed.select(None, None, ed.doc.floors.keys().last().copied());
+                keyboard.press(KeyCode::Delete);
+            }
+            53 => keyboard.release(KeyCode::Delete),
+            54 => {
+                println!("deleted: floors {} corners {}", ed.doc.floors.len(), ed.doc.verts.len());
+                ed.undo();
+            }
+            56 => {
+                ed.tool = Tool::Select;
+                ed.select(None, None, None);
+                to(ed, inside);
+            }
+            58 => buttons.press(left),
+            60 => buttons.release(left),
+            62 => {
+                println!("picked in 2D: {}", floor(ed).unwrap_or_default());
+                println!("hierarchy: {}", lines(ed));
+            }
+            240 => shot(&mut commands, "floor_2d.png"),
+            242 => {
+                ed.fake_pointer = None;
+                ed.flip();
+            }
+            440 => shot(&mut commands, "floor_3d.png"),
+            442 => press_btn(Btn::Ceilings),
+            640 => shot(&mut commands, "floor_3d_open.png"),
+            650 => {
+                closing.write(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
     if mode == "lamp" {
         if window.physical_cursor_position().is_some() {
             window.set_physical_cursor_position(None);

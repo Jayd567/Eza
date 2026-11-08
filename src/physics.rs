@@ -17,12 +17,22 @@ struct Solid {
     half: [f64; 3],
     cos: f64,
     sin: f64,
+    /// a floor's outline on the ground: it's a slab of that shape, which pushes only up or down
+    outline: Option<Vec<[f64; 2]>>,
 }
 
 /// How a body should be pushed to get out of a solid: the direction (length 1) and distance.
 /// `None` if they aren't overlapping. The push is along one of the solid's own axes, so a body
 /// slides along a diagonal wall instead of catching on it.
 fn push_out(pos: [f64; 3], half: [f64; 3], s: &Solid) -> Option<([f64; 3], f64)> {
+    if let Some(outline) = &s.outline {
+        let pen = half[1] + s.half[1] - (pos[1] - s.center[1]).abs();
+        if pen <= 0.0 || !crate::level::shape::contains(outline, [pos[0], pos[2]]) {
+            return None;
+        }
+        let sign = if pos[1] >= s.center[1] { 1.0 } else { -1.0 };
+        return Some(([0.0, sign, 0.0], pen));
+    }
     let d = [pos[0] - s.center[0], pos[1] - s.center[1], pos[2] - s.center[2]];
     // the body's position and size, seen along the solid's axes
     let local = [d[0] * s.cos - d[2] * s.sin, d[1], d[0] * s.sin + d[2] * s.cos];
@@ -63,10 +73,14 @@ fn collect_solids(v: &Value, out: &mut Vec<Solid>) {
         Some(Value::Bool(b)) => *b,
         _ => SOLID_KINDS.contains(&o.type_name.as_str()),
     };
-    if solid && !moving {
+    if o.type_name == "floor" && !matches!(o.get("solid"), Some(Value::Bool(false))) {
+        if let Some(f) = floor_solid(o) {
+            out.push(f);
+        }
+    } else if solid && !moving {
         if let Some((center, half)) = aabb_with(o, true) {
             let yaw = vec3(o.get("rotation")).map_or(0.0, |r| r[1].to_radians());
-            out.push(Solid { center, half, cos: yaw.cos(), sin: yaw.sin() });
+            out.push(Solid { center, half, cos: yaw.cos(), sin: yaw.sin(), outline: None });
         }
     }
     if let Some(Value::List(ch)) = o.get("children") {
@@ -74,6 +88,24 @@ fn collect_solids(v: &Value, out: &mut Vec<Solid>) {
             collect_solids(c, out);
         }
     }
+}
+
+/// A level's floor: its outline, and how high it is.
+fn floor_solid(o: &Obj) -> Option<Solid> {
+    let Some(Value::List(pts)) = o.get("points") else { return None };
+    let outline = pts.iter().map(|p| match p {
+        Value::List(xz) => match (xz.first(), xz.get(1)) {
+            (Some(Value::Num(x)), Some(Value::Num(z))) => Some([*x, *z]),
+            _ => None,
+        },
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    let n = |k: &str| match o.get(k) {
+        Some(Value::Num(x)) => Some(*x),
+        _ => None,
+    };
+    let (bottom, thickness) = (n("bottom")?, n("thickness")?);
+    Some(Solid { center: [0.0, bottom + thickness / 2.0, 0.0], half: [0.0, thickness / 2.0, 0.0], cos: 1.0, sin: 0.0, outline: Some(outline) })
 }
 
 fn close(a: [f64; 3], b: [f64; 3]) -> bool {
@@ -266,7 +298,7 @@ mod tests {
     /// A wall 10 long, turned by some degrees. At -45 it runs along the line x = z.
     fn wall(yaw_degrees: f64) -> Solid {
         let yaw = yaw_degrees.to_radians();
-        Solid { center: [0.0; 3], half: [5.0, 1.5, 0.1], cos: yaw.cos(), sin: yaw.sin() }
+        Solid { center: [0.0; 3], half: [5.0, 1.5, 0.1], cos: yaw.cos(), sin: yaw.sin(), outline: None }
     }
 
     #[test]
@@ -283,6 +315,26 @@ mod tests {
         // this spot is inside the wall when straight, and clear of it when turned
         assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(0.0)).is_some());
         assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(-45.0)).is_none());
+    }
+
+    #[test]
+    fn a_floor_holds_up_what_stands_inside_it() {
+        // an L-shaped floor from 1 to 1.2 m up
+        let pts = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0]];
+        let mut o = Obj::new("floor");
+        o.set("points", Value::list(pts.iter().map(|p| Value::list(vec![Value::Num(p[0]), Value::Num(p[1])])).collect()));
+        o.set("bottom", Value::Num(1.0));
+        o.set("thickness", Value::Num(0.2));
+        let floor = floor_solid(&o).unwrap();
+        let body = [0.4, 0.9, 0.4];
+        // sinking into it from above: pushed back up onto its top
+        let (dir, depth) = push_out([1.0, 2.0, 1.0], body, &floor).unwrap();
+        assert_eq!(dir, [0.0, 1.0, 0.0]);
+        assert!((2.0 + depth - 2.1).abs() < 1e-9);
+        // in the corner the L leaves out, nothing holds it up
+        assert!(push_out([3.0, 2.0, 3.0], body, &floor).is_none());
+        // well under it, nothing either
+        assert!(push_out([1.0, -1.0, 1.0], body, &floor).is_none());
     }
 
     #[test]

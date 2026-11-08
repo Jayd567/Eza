@@ -2563,6 +2563,16 @@ scene
     cube position=4,1,0 width=2 height=2 depth=2 texture="crate.png" tile=2
 ```
 
+### Floors and ceilings
+
+Press **Floor** in the toolbar and click inside a room to give it a floor that fills it, right up to the walls. A doorway left as a gap of up to 3 meters doesn't stop it: the floor carries on across the gap. **Ceiling** does the same for a ceiling, resting on top of the room's walls. Where there's no room to fill, drag to draw a floor of any size. Each room has one floor and one ceiling, and clicking again says so.
+
+A floor's corners are the walls' corners, so moving a wall reshapes the floor with it. Select a floor and its corners show as handles you can drag, just like a wall's ends. In the panel, **Height** raises or lowers it (a floor raised to 3 meters is the floor of an upstairs room), **Thickness** makes it thicker, and **Roughness** and **Metal** work as they do for walls. Drag a texture onto a floor to put it on, and set its **Tile Size** in the panel.
+
+Ceilings aren't shown in the 2D view, which looks down from above. In 3D, the **Ceilings** button hides them so you can look into rooms from above, and shows them again. Floors and ceilings are listed in the **Hierarchy** under **Floors**, and **F** brings the selected one into view.
+
+In a game, floors are solid: a player walks on an upstairs floor and is stopped by a ceiling.
+
 ### Lamps and finishes
 
 Press **Lamp** in the toolbar and click anywhere on the floor to put a lamp there, 2.5 meters up. It lights everything around it in every direction and casts shadows. Click a lamp to select it, drag it to move it, and press **Delete** (or **Delete Lamp** in the panel) to take it away. In the panel, **Height** raises or lowers it, **Brightness** makes it stronger or weaker, and **Range** sets how far its light reaches. Lamps show in the **Hierarchy** under **Lamps**, and **F** brings the selected one into view.

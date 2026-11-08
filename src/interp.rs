@@ -3135,6 +3135,36 @@ impl Interp {
             o.set("children", Value::list(vec![]));
             walls.push(Value::obj(o));
         }
+        // floors and ceilings, their outlines worked out from their corners
+        for (id, f) in &doc.floors {
+            let Some(outline) = doc.outline(*id) else { continue };
+            let mut o = Obj::new("floor");
+            o.set("kind", Value::Str("floor".to_string()));
+            o.set("points", Value::list(outline.iter().map(|p| Value::list(vec![Value::Num(p[0] + offset[0]), Value::Num(p[1] + offset[2])])).collect()));
+            o.set("bottom", Value::Num(f.bottom + offset[1]));
+            o.set("thickness", Value::Num(f.thickness));
+            o.set("ceiling", Value::Bool(f.ceiling));
+            o.set("visible", Value::Bool(true));
+            if let Some(c) = root.get("color") {
+                o.set("color", c.clone());
+            }
+            if let Some(s) = &f.surface {
+                o.set("texture", Value::Str(crate::texture::full_path(&level_file, &s.file).to_string_lossy().to_string()));
+                o.set("tile", Value::Num(s.tile));
+                o.set("fit", Value::Bool(s.fit));
+            }
+            let fin = &f.finish;
+            if let Some(c) = fin.color {
+                o.set("color", color(c));
+            }
+            o.set("roughness", Value::Num(fin.roughness));
+            o.set("metallic", Value::Num(fin.metallic));
+            if let Some(m) = &fin.normal_map {
+                o.set("normal_map", Value::Str(crate::texture::full_path(&level_file, m).to_string_lossy().to_string()));
+            }
+            o.set("children", Value::list(vec![]));
+            walls.push(Value::obj(o));
+        }
         // the level's lamps light the scene like any other light
         for lamp in doc.lamps.values() {
             let mut o = Obj::new("lamp");
@@ -3260,6 +3290,7 @@ impl Interp {
                     && !NOISES.contains(&o.type_name.as_str())
                     && o.type_name != "scene"
                     && o.type_name != LEVEL_NODE
+                    && o.type_name != "floor"
                 {
                     ents.push((o.type_name.clone(), v.clone()));
                 }

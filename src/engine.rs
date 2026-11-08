@@ -768,6 +768,7 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
                 cube.scaled_by(Vec3::new(w, h, depth))
             }
             "cube" => Cuboid::new(w, h, num(o, "depth", w)).into(),
+            "floor" => floor_mesh(o).unwrap_or_else(|| Cuboid::new(0.0, 0.0, 0.0).into()),
             "cylinder" => Cylinder::new(w / 2.0, h).into(),
             _ => Capsule3d::new(0.4, 1.0).into(),
         };
@@ -775,6 +776,7 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             "plane" => Color::srgb(0.35, 0.55, 0.35),
             "player" => Color::srgb(0.25, 0.5, 0.95),
             "enemy" => Color::srgb(0.9, 0.3, 0.25),
+            "floor" => Color::srgb(0.6, 0.6, 0.64),
             _ if is_mesh => Color::srgb(0.65, 0.65, 0.72),
             _ => Color::srgb(0.95, 0.7, 0.2),
         };
@@ -795,6 +797,28 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             ..default()
         };
         (mesh, material)
+}
+
+/// A level's floor or ceiling, from its outline.
+fn floor_mesh(o: &Obj) -> Option<Mesh> {
+    let Some(Value::List(pts)) = o.get("points") else { return None };
+    let outline = pts.iter().map(|p| match p {
+        Value::List(xz) => match (xz.first(), xz.get(1)) {
+            (Some(Value::Num(x)), Some(Value::Num(z))) => Some([*x, *z]),
+            _ => None,
+        },
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    let s = crate::level::shape::slab(&outline, num(o, "bottom", 0.0) as f64, num(o, "thickness", 0.1) as f64, num(o, "tile", 1.0).max(0.01) as f64, matches!(o.get("fit"), Some(Value::Bool(true))))?;
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, s.positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, s.normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, s.uvs);
+    mesh.insert_indices(Indices::U32(s.indices));
+    if o.get("normal_map").is_some() {
+        let _ = mesh.generate_tangents();
+    }
+    Some(mesh)
 }
 
 /// How far across one batch of a level's walls is. Walls are drawn a batch at a time, so a
@@ -931,10 +955,11 @@ fn spawn_node(
             octaves: num(o, "octaves", 1.0).clamp(1.0, 8.0) as u32,
         });
     } else if kind == crate::interp::LEVEL_NODE {
-        // its walls are drawn together; its lamps light the scene one by one
+        // its walls and floors are drawn together; its lamps light the scene one by one
         let Some(Value::List(ch)) = o.get("children") else { return };
+        let drawn = |w: &Obj| w.type_name == "cube" || w.type_name == "floor";
         let walls: Vec<&Obj> = ch.iter().filter_map(|c| match c {
-            Value::Obj(w) if w.type_name == "cube" => Some(&**w),
+            Value::Obj(w) if drawn(w) => Some(&**w),
             _ => None,
         }).collect();
         // a named level is changed through its name, like any named object
@@ -944,7 +969,7 @@ fn spawn_node(
         };
         spawn_level_walls(commands, meshes, mats, pictures, &walls, level);
         for (i, c) in ch.iter().enumerate() {
-            if matches!(c, Value::Obj(w) if w.type_name != "cube") {
+            if matches!(c, Value::Obj(w) if !drawn(w)) {
                 let mut p = path.clone();
                 p.push(i);
                 spawn_node(commands, meshes, mats, pictures, c, p, noise.clone(), cam, have_light);
