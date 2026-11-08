@@ -2602,6 +2602,26 @@ Keep the game open while you work. When you save the script, a level it uses, or
 
 The editor does the same: a texture you save over in a paint program changes on the walls within two seconds, and a level saved by something else opens in its place (Ctrl+Z goes back). If you have unsaved work, the editor keeps it and tells you instead.
 
+### Time of day and weather
+
+Give a scene a time and some weather, and the sun, the sky, the light and the air all follow:
+
+```eza
+scene time=18 weather="rain"
+    level "maps/castle.level"
+```
+
+`time` is the hour on a 24 hour clock: `6` is sunrise, `12` is noon with the sun high, `18` is sunset with long golden shadows, and late at night the moon gives a dim blue light. Halves and quarters work too, like `time=17.5`. `weather` is `"clear"`, `"cloudy"`, `"rain"`, `"snow"` or `"fog"`: clouds dim the sun, rain and snow fall around the camera, and fog hides what's far away.
+
+Both can change while the game runs. This makes a whole day go by in about four minutes:
+
+```eza
+on every frame
+    change scene.time by 0.0016
+```
+
+A level can keep its own time and weather: in the editor, the **Time** and **Weather** rows in the panel's **Level** section set them, and the 3D view shows the level that way (the 2D view keeps an even light for drawing). A game uses the level's unless its `scene` says otherwise. Lamps in the level light up the dark the same as always.
+
 ### How good it looks
 
 Eza looks at your graphics card when the window opens and picks a quality to match: sharper shadows, smoother edges and more lamps casting shadows on a strong card, less of each on a laptop's built-in graphics. To choose for yourself, set `EZA_QUALITY` to `low`, `medium` or `high` before starting the game or the editor:
@@ -2827,6 +2847,29 @@ print(find_path(dungeon, [0, 0], [7, 0]))     # [[1, 0], [1, 1], [1, 2], [2, 2],
 ```
 
 It gives the cells to step through after the start, ending at the goal, or `none` if the goal can't be reached. Add `true` at the end for diagonal steps.
+
+### Walking round walls in 3D
+
+In a 3D scene, characters can find their own way round the walls of a level, and anything else solid, with no grid to make:
+
+```eza
+scene
+    level "maps/house.level"
+    player position=-9,1,0 physics=true
+    enemy position=3,1,0 physics=true
+
+enemy.walk_to(player)
+```
+
+The enemy works out a way through the doorways and follows it, and keeps following the player wherever they go, stopping a little way short of them. Give it a place instead, like `enemy.walk_to([4, 0, 2])`, and it walks there and stops.
+
+- `walk_speed` is how fast it walks, in meters a second (3 to start with): `enemy position=3,1,0 walk_speed=5`.
+- `enemy.walking` is `true` while it's on its way, and `false` once it's there or can't get there.
+- `enemy.stop_walking()` stops it.
+- It turns to face the way it's going.
+- `find_path([3, 1, 0], [-9, 1, 0])` gives the way itself, as the places to walk to in turn, or `none` if there's no way there.
+
+It goes round walls and solid shapes that are in the way of someone walking, steps over things lower than a step, and walks under things above head height. It keeps half a meter from walls, so a doorway needs to be wider than a meter. A doorway left as a gap between walls counts, the same as for floors.
 
 See [`examples/maze_chase.eza`](examples/maze_chase.eza) for a whole game: a slime that chases you through a maze.
 

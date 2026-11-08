@@ -1,0 +1,31 @@
+# A goblin chases you round the house, at sunset, in the rain.
+# W A S D to walk, left and right arrows to turn, T to make time go by.
+# The goblin finds its own way round the walls and through the doorway.
+
+scene time=18 weather="rain"
+    camera name="eye" position=-9,1.6,0 look_at=0,1.6,0
+    plane width=60 height=60
+    level "maps/house.level"
+    player position=-9,1,0 physics=true visible=false
+    enemy position=3,1,0 physics=true walk_speed=2.5
+
+enemy.walk_to(player)
+turn = 1.57
+
+on every frame
+    if keyboard.held("left") then change turn by -0.04
+    if keyboard.held("right") then change turn by 0.04
+    if keyboard.held("t") then change scene.time by 0.05
+
+    ahead = [sin(turn), 0, -cos(turn)]
+    side = [cos(turn), 0, sin(turn)]
+    walk = [0, 0, 0]
+    if keyboard.held("w") then change walk by ahead
+    if keyboard.held("s") then change walk by -ahead
+    if keyboard.held("d") then change walk by side
+    if keyboard.held("a") then change walk by -side
+
+    change player.velocity.x to walk.x * 5
+    change player.velocity.z to walk.z * 5
+    change eye.position to player.position + [0, 0.7, 0]
+    change eye.look_at to eye.position + ahead

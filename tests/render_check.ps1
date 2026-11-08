@@ -20,6 +20,7 @@ if (-not (Test-Path $Eza)) {
 }
 $scenes = @(
     (Join-Path $PSScriptRoot "render\room.eza"),
+    (Join-Path $PSScriptRoot "render\dusk.eza"),
     (Join-Path $root "examples\walk_level.eza")
 )
 $keep = Join-Path $PSScriptRoot "render\local"

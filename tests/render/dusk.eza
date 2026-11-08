@@ -1,0 +1,7 @@
+# The test room at dusk in light fog, for checking the time of day and weather.
+# tests\render_check.ps1 takes its picture.
+
+scene time=17.3 weather="fog"
+    camera position=0,6,9 look_at=0,0.5,-0.5
+    plane width=30 height=30
+    level "room.level"

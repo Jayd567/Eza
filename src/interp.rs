@@ -572,6 +572,9 @@ pub struct Interp {
     capture: Option<Vec<Capture>>,
     persists: Vec<PersistLayer>,
     tweens: Vec<Tween>,
+    /// characters walking somewhere with `walk_to`, and the grid they find their way on
+    pub walkers: Vec<crate::walk::Walker>,
+    pub nav: crate::walk::NavCache,
     handlers: Vec<Handler>,
     touch_handlers: Vec<TouchHandler>,
     event_handlers: Vec<EventHandler>,
@@ -660,6 +663,8 @@ impl Interp {
             capture: None,
             persists: vec![],
             tweens: vec![],
+            walkers: vec![],
+            nav: Default::default(),
             handlers: vec![],
             touch_handlers: vec![],
             event_handlers: vec![],
@@ -2799,6 +2804,7 @@ impl Interp {
         }
         keep.extend(std::mem::take(&mut self.tasks));
         self.tasks = keep;
+        crate::walk::step(self)?;
         crate::physics::step(self)?;
         crate::physics::step2d(self)?;
         self.refresh_labels()?;
@@ -3095,6 +3101,13 @@ impl Interp {
         self.reads.insert(level_file.clone());
         let doc = crate::level::Level::load(&level_file)
             .map_err(|m| EzaError::runtime(self.line, format!("can't load the level \"{}\": {}", file, m)))?;
+        // the level's own time of day and weather, unless the script gives its own here
+        if let (Some(t), None) = (doc.time, root.get("time")) {
+            root.set("time", Value::Num(t));
+        }
+        if let (Some(w), None) = (doc.weather, root.get("weather")) {
+            root.set("weather", Value::Str(w.name().to_string()));
+        }
         let offset = match root.get("position") {
             Some(Value::List(l)) if l.len() == 3 => [0, 1, 2].map(|i| if let Value::Num(x) = l[i] { x } else { 0.0 }),
             _ => [0.0; 3],
@@ -3662,6 +3675,12 @@ impl Interp {
                 let f = self.module_get(m, name)?;
                 return self.call_value(f, vals, named, aliases);
             }
+            // goblin.walk_to(player) / goblin.stop_walking(): walking round the walls on its own
+            if let (Value::Obj(ob), "walk_to" | "stop_walking") = (&o, name.as_str()) {
+                if ob.get("position").is_some() && ob.type_name != "sprite" {
+                    return self.walk_to(obj, name, args, &vals, scope);
+                }
+            }
             // list.add(x) / list.remove(x) / dict.remove(key) change the list or dictionary they're called on
             let changes_it = match (&o, name.as_str()) {
                 (Value::List(_), "add" | "remove") => true,
@@ -3729,6 +3748,66 @@ impl Interp {
             }
         }
         Ok(result)
+    }
+
+    /// `thing.walk_to(target)`: sends it walking to a spot like [4, 0, 2], or after something
+    /// that moves, like `player`, which it keeps following. `thing.stop_walking()` stops it.
+    fn walk_to(&mut self, obj: &Expr, name: &str, args: &[Arg], vals: &[Value], scope: &Rc<Scope>) -> R<Value> {
+        let Some(root) = root_name_of(obj) else {
+            return self.rt(format!(".{} needs something with a name, like goblin.{}(...)", name, name));
+        };
+        let (_, path) = self.lvalue(obj, scope)?;
+        let Some(var) = scope.lookup(root) else { return Ok(Value::None) };
+        let var = if path.is_empty() { var } else { deref_var(var) };
+        let same = |w: &crate::walk::Walker| Rc::ptr_eq(&w.var, &var) && path_eq(&w.path, &path);
+        self.walkers.retain(|w| !same(w));
+        if name == "stop_walking" {
+            let whole = var.borrow().get().clone();
+            if let Ok(Value::Obj(o)) = get_path(&whole, &path, self.line) {
+                let mut o = (*o).clone();
+                o.set("walking", Value::Bool(false));
+                if let Some(Value::List(v)) = o.get("velocity").cloned() {
+                    if v.len() == 3 {
+                        o.set("velocity", Value::list(vec![Value::Num(0.0), v[1].clone(), Value::Num(0.0)]));
+                    }
+                }
+                let updated = set_path(whole, &path, Value::obj(o), self.line)?;
+                self.commit(&var, updated);
+            }
+            return Ok(Value::None);
+        }
+        let target = match vals.first().map(|v| deref_val(v.clone())) {
+            Some(Value::List(l)) if l.len() == 3 && l.iter().all(|x| matches!(x, Value::Num(_))) => {
+                let n = |i: usize| if let Value::Num(x) = l[i] { x } else { 0.0 };
+                crate::walk::Target::Point([n(0), n(1), n(2)])
+            }
+            Some(Value::Obj(t)) if t.get("position").is_some() => {
+                // something with a name is followed wherever it goes; anything else, to where it is now
+                let place = args.first().and_then(|a| {
+                    let r = root_name_of(&a.value)?;
+                    let v = scope.lookup(r)?;
+                    Some((v, &a.value))
+                });
+                match place {
+                    Some((v, e)) => {
+                        let (_, p) = self.lvalue(e, scope)?;
+                        let v = if p.is_empty() { v } else { deref_var(v) };
+                        crate::walk::Target::Place(v, p)
+                    }
+                    None => match t.get("position") {
+                        Some(Value::List(l)) if l.len() == 3 => {
+                            let n = |i: usize| if let Value::Num(x) = l[i] { x } else { 0.0 };
+                            crate::walk::Target::Point([n(0), n(1), n(2)])
+                        }
+                        _ => return self.rt(".walk_to needs a place like [4, 0, 2], or something with a position"),
+                    },
+                }
+            }
+            Some(v) => return self.rt(format!(".walk_to needs a place like [4, 0, 2], or something with a position, like player, but got {}", v.type_name())),
+            None => return self.rt(".walk_to needs where to go, like goblin.walk_to(player) or goblin.walk_to([4, 0, 2])"),
+        };
+        self.walkers.push(crate::walk::Walker::new(var, path, target));
+        Ok(Value::None)
     }
 
     /// Puts a new value at a place like `goblin` or `enemies[2].pet` (a normal, rewindable change).

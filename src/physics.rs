@@ -90,6 +90,23 @@ fn collect_solids(v: &Value, out: &mut Vec<Solid>) {
     }
 }
 
+/// The solid things in the scene, for finding a way round them. Floors aren't in the way of
+/// anyone walking on them, and things that move by themselves are left out.
+pub fn blocks(it: &Interp) -> Vec<crate::nav::Block> {
+    let mut solids = vec![];
+    if let Some(scene) = it.global("scene") {
+        collect_solids(&scene, &mut solids);
+    }
+    for v in it.solid_values() {
+        collect_solids(&v, &mut solids);
+    }
+    solids
+        .into_iter()
+        .filter(|s| s.outline.is_none())
+        .map(|s| crate::nav::Block { center: s.center, half: s.half, yaw: s.sin.atan2(s.cos) })
+        .collect()
+}
+
 /// A level's floor: its outline, and how high it is.
 fn floor_solid(o: &Obj) -> Option<Solid> {
     let Some(Value::List(pts)) = o.get("points") else { return None };

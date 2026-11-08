@@ -263,13 +263,13 @@ mod plugin {
             _ => Msaa::Sample4,
         };
         for e in &cams {
-            commands.entity(e).insert(msaa);
+            commands.entity(e).try_insert(msaa);
         }
     }
 
     fn sun_cascades(mut commands: Commands, quality: Res<Quality>, suns: Query<Entity, Added<DirectionalLight>>) {
         for e in &suns {
-            commands.entity(e).insert(CascadeShadowConfigBuilder { num_cascades: quality.settings.sun_cascades, ..default() }.build());
+            commands.entity(e).try_insert(CascadeShadowConfigBuilder { num_cascades: quality.settings.sun_cascades, ..default() }.build());
         }
     }
 
@@ -285,7 +285,7 @@ mod plugin {
         mut commands: Commands,
     ) {
         for (e, l) in &added {
-            commands.entity(e).insert(Wanted(l.shadow_maps_enabled));
+            commands.entity(e).try_insert(Wanted(l.shadow_maps_enabled));
         }
         *wait -= time.delta_secs();
         if *wait > 0.0 {

@@ -190,6 +190,17 @@ pub fn builtin(it: &mut Interp, name: &str, args: Vec<Value>, named: Vec<(String
             let map = args[0].clone();
             return call(it, map, "find_path", args[1..].to_vec(), true);
         }
+        // find_path(from, to) with two points in the 3D world: the way round the walls
+        "find_path" if matches!(args.first(), Some(Value::List(l)) if l.len() == 3 && l.iter().all(|x| matches!(x, Value::Num(_)))) => {
+            let (from, to) = (vec_arg(it, &args, 0, name)?, vec_arg(it, &args, 1, name)?);
+            if to.len() != 3 {
+                return err(it, "find_path in the 3D world needs two places like [x, y, z]");
+            }
+            return Ok(match crate::walk::route(it, [from[0], from[2]], [to[0], to[2]]) {
+                Some(points) => Value::list(points.iter().map(|p| Value::list(vec![Value::Num(p[0]), Value::Num(from[1]), Value::Num(p[1])])).collect()),
+                None => Value::None,
+            });
+        }
         "find_path" => {
             // find_path(grid, [col, row], [col, row], diagonal): walls are "#" in text rows, or true / 1 in lists
             let grid: Vec<Vec<bool>> = match arg(it, &args, 0, name)? {

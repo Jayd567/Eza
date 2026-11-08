@@ -18,6 +18,7 @@ mod chart;
 mod inputs;
 mod particles;
 mod sound;
+mod weather;
 use inputs::{gui_inputs, input_sync, scripted_inputs, spawn_input};
 use particles::{particles, Emitter};
 use sound::{play_sounds, EzaSound};
@@ -260,7 +261,7 @@ pub fn play(path: &str) -> i32 {
             )
                 .chain(),
         )
-        .add_systems(Update, (auto_screenshot, benchmark))
+        .add_systems(Update, (auto_screenshot, benchmark, weather::sky_sync, weather::falling))
         .add_systems(First, work_starts)
         .add_systems(Last, work_ends)
         .run();
@@ -1165,6 +1166,7 @@ fn build_world(
             commands.spawn((
                 DirectionalLight { illuminance: 10_000.0, shadow_maps_enabled: true, ..default() },
                 Transform::from_xyz(5.0, 12.0, 8.0).looking_at(Vec3::ZERO, Vec3::Y),
+                weather::DefaultSun,
             ));
         }
         commands.insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 400.0, ..default() });

@@ -810,6 +810,9 @@ enum Btn {
     FloorTile(i8),
     FloorClearTexture,
     DeleteFloor,
+    /// the level's time of day, an hour at a time, and its weather, one kind at a time
+    Time(i8),
+    Weather(i8),
 }
 
 /// A piece of text worked out from the editor's state.
@@ -836,6 +839,8 @@ enum Field {
     FloorMetal,
     FloorTexture,
     FloorTile,
+    Time,
+    Weather,
     FlipLabel,
     Status,
     Measure,
@@ -1049,7 +1054,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
         .run();
     0
 }
@@ -1288,6 +1293,8 @@ fn setup(
                     property(c, &fonts, "Parts", Field::Parts, None);
                     property(c, &fonts, "Open Ends", Field::OpenEnds, None);
                     property(c, &fonts, "Join Range", Field::JoinRange, Some((Btn::JoinRange(-1), Btn::JoinRange(1))));
+                    property(c, &fonts, "Time", Field::Time, Some((Btn::Time(-1), Btn::Time(1))));
+                    property(c, &fonts, "Weather", Field::Weather, Some((Btn::Weather(-1), Btn::Weather(1))));
                     c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Problems))
                         .with_children(|w| {
                             section(w, &fonts, "Problems");
@@ -1506,6 +1513,16 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
                     ed.edit(|doc| doc.delete_floor(id));
                 }
             }
+            // the first press gives the level a time of its own, from noon
+            Btn::Time(d) => ed.edit(|doc| doc.time = Some(doc.time.map_or(12.0, |t| (t + d as f64).rem_euclid(24.0)))),
+            // weather goes round the kinds, and past the last back to the game's own
+            Btn::Weather(d) => ed.edit(|doc| {
+                let all = crate::sky::WEATHERS;
+                let at = doc.weather.and_then(|w| all.iter().position(|x| *x == w)).map_or(-1, |i| i as i64);
+                let n = all.len() as i64 + 1;
+                let next = (at + 1 + d as i64).rem_euclid(n) - 1;
+                doc.weather = (next >= 0).then(|| all[next as usize]);
+            }),
             Btn::Select => ed.tool = Tool::Select,
             Btn::Roughness(d) => change_selected(ed, |w| w.finish.roughness = step(w.finish.roughness + d as f64 * ROUGHNESS_STEP, ROUGHNESS_STEP).clamp(0.0, 1.0)),
             Btn::Metal(d) => change_selected(ed, |w| w.finish.metallic = (w.finish.metallic + d as f64 * METAL_STEP).clamp(0.0, 1.0)),
@@ -2273,6 +2290,57 @@ fn load_textures(
         library.pictures.insert(file, now);
         library.version += 1;
         ed.touch();
+    }
+}
+
+/// The 3D view shows the level at its time of day and in its weather, the way a game will. The
+/// 2D view keeps the editor's own even light, which is best for drawing.
+#[allow(clippy::too_many_arguments)]
+fn editor_sky(
+    ed: Res<Ed>,
+    mut commands: Commands,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut suns: Query<(&mut DirectionalLight, &mut Transform)>,
+    cams: Query<Entity, With<Camera3d>>,
+    mut seen: Local<Option<(bool, Option<u64>, Option<crate::sky::Weather>)>>,
+) {
+    let on = ed.view == View::Walk && (ed.doc.time.is_some() || ed.doc.weather.is_some());
+    let now = (on, ed.doc.time.map(f64::to_bits), ed.doc.weather);
+    if *seen == Some(now) {
+        return;
+    }
+    *seen = Some(now);
+    if !on {
+        clear.0 = Color::srgb(0.055, 0.058, 0.066);
+        *ambient = GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() };
+        for (mut light, mut tf) in &mut suns {
+            (light.illuminance, light.color) = (8000.0, Color::WHITE);
+            *tf = Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+        for e in &cams {
+            commands.entity(e).remove::<bevy::pbr::DistanceFog>();
+        }
+        return;
+    }
+    let s = crate::sky::sky(ed.doc.time.unwrap_or(12.0), ed.doc.weather.unwrap_or(crate::sky::Weather::Clear));
+    let rgb = |c: [f32; 3]| Color::srgb(c[0], c[1], c[2]);
+    clear.0 = rgb(s.sky_color);
+    *ambient = GlobalAmbientLight { color: rgb(s.ambient_color), brightness: s.ambient, ..default() };
+    let dir = Vec3::new(s.light_dir[0], s.light_dir[1], s.light_dir[2]);
+    for (mut light, mut tf) in &mut suns {
+        (light.illuminance, light.color) = (s.light_lux, rgb(s.light_color));
+        *tf = Transform::from_translation(-dir * 50.0).looking_to(dir, if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
+    }
+    for e in &cams {
+        match s.fog {
+            Some(f) => {
+                commands.entity(e).insert(bevy::pbr::DistanceFog { color: rgb(f.color), falloff: bevy::pbr::FogFalloff::Linear { start: f.start, end: f.end }, ..default() });
+            }
+            None => {
+                commands.entity(e).remove::<bevy::pbr::DistanceFog>();
+            }
+        }
     }
 }
 
@@ -3235,6 +3303,11 @@ fn show_text(
                     _ => f.surface.as_ref().map_or(String::new(), |s| format!("{:.2} m", s.tile)),
                 }
             }
+            (Field::Time, _) => ed.doc.time.map_or("Default".to_string(), crate::sky::clock),
+            (Field::Weather, _) => ed.doc.weather.map_or("Default".to_string(), |w| {
+                let n = w.name();
+                n[..1].to_uppercase() + &n[1..]
+            }),
             (Field::FlipLabel, _) => if ed.view == View::Top { "3D View" } else { "2D View" }.to_string(),
             (Field::Status, _) => status(&ed),
             (Field::Measure, _) => measure(&ed),
@@ -3312,6 +3385,7 @@ fn show_text(
             (false, true, _) => HOVER,
             (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
             (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
+            (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
         };

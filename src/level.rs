@@ -240,6 +240,9 @@ pub struct Level {
     pub walls: BTreeMap<u64, Wall>,
     pub lamps: BTreeMap<u64, Lamp>,
     pub floors: BTreeMap<u64, Floor>,
+    /// the time of day (0 to 24) and the weather a game shows the level in, if it says
+    pub time: Option<f64>,
+    pub weather: Option<crate::sky::Weather>,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -294,7 +297,7 @@ fn box_around(a: P, b: P, spare: f64) -> (P, P) {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.time == other.time && self.weather == other.weather && self.next_id == other.next_id
     }
 }
 
@@ -1157,6 +1160,9 @@ impl Level {
                 }
             }
         }
+        if self.time.is_some_and(|t| !(0.0..24.0).contains(&t)) {
+            out.push("the level's time of day isn't between 0 and 24".to_string());
+        }
         for (id, l) in &self.lamps {
             let numbers = l.at.iter().chain(&l.color).chain([&l.brightness, &l.range]);
             if numbers.clone().any(|x| !x.is_finite()) || l.brightness < 0.0 || l.range <= 0.0 || l.color.iter().any(|x| !(0.0..=1.0).contains(x)) {
@@ -1223,6 +1229,12 @@ impl Level {
         if !self.floors.is_empty() {
             doc.set("floors", Value::list(floors.collect()));
         }
+        if let Some(t) = self.time {
+            doc.set("time", n(t));
+        }
+        if let Some(w) = self.weather {
+            doc.set("weather", Value::Str(w.name().to_string()));
+        }
         Value::obj(doc)
     }
 
@@ -1281,6 +1293,12 @@ impl Level {
                 level.lamps.insert(num(o, "id")? as u64, lamp);
             }
         }
+        level.time = num(doc, "time").ok();
+        level.weather = match doc.get("weather") {
+            None => None,
+            Some(Value::Str(w)) => Some(crate::sky::Weather::from_name(w).ok_or_else(|| format!("the level's weather \"{}\" isn't one Eza knows", w))?),
+            Some(_) => return Err("the level's weather is damaged".to_string()),
+        };
         // levels from before floors have none
         if let Some(Value::List(floors)) = doc.get("floors") {
             for v in floors.iter() {
@@ -1909,6 +1927,20 @@ mod tests {
         wall(&mut open, [6.0, 0.0], [6.0, 6.0]);
         wall(&mut open, [6.0, 6.0], [0.0, 6.0]);
         assert_eq!(open.fill_room([3.0, 3.0], false), None);
+    }
+
+    #[test]
+    fn time_and_weather_are_saved_with_the_level() {
+        let mut l = room();
+        assert!(!l.to_text().unwrap().contains("weather"));
+        l.time = Some(18.5);
+        l.weather = Some(crate::sky::Weather::Snow);
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!((back.time, back.weather), (Some(18.5), Some(crate::sky::Weather::Snow)));
+        let odd = l.to_text().unwrap().replace("\"snow\"", "\"hail\"");
+        assert!(Level::from_text(&odd).unwrap_err().contains("hail"));
+        l.time = Some(25.0);
+        assert!(!l.problems().is_empty());
     }
 
     #[test]
