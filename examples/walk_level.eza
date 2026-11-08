@@ -1,0 +1,29 @@
+# Walk around a level drawn in the level editor.
+# To change the house:  eza edit examples\maps\house.level
+# W A S D to walk, left and right arrows to turn. The way in is on the left side.
+
+scene
+    camera name="eye" position=-9,1.6,0 look_at=0,1.6,0
+    light position=5,12,8 brightness=10000
+    plane width=60 height=60
+    level "maps/house.level"
+    player position=-9,1,0 physics=true visible=false
+
+turn = 1.57
+
+on every frame
+    if keyboard.held("left") then change turn by -0.04
+    if keyboard.held("right") then change turn by 0.04
+
+    ahead = [sin(turn), 0, -cos(turn)]
+    side = [cos(turn), 0, sin(turn)]
+    walk = [0, 0, 0]
+    if keyboard.held("w") then change walk by ahead
+    if keyboard.held("s") then change walk by -ahead
+    if keyboard.held("d") then change walk by side
+    if keyboard.held("a") then change walk by -side
+
+    change player.velocity.x to walk.x * 5
+    change player.velocity.z to walk.z * 5
+    change eye.position to player.position + [0, 0.7, 0]
+    change eye.look_at to eye.position + ahead

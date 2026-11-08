@@ -10,3 +10,6 @@ dist/
 examples/output/
 *.db
 tempCodeRunnerFile.eza
+
+# the level editor's crash rescue files (a level's unsaved work)
+*.unsaved.level

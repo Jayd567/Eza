@@ -48,6 +48,9 @@ struct Runtime {
     font_cache: HashMap<String, Handle<Font>>,
     /// F1 time-travel debugger: the game is paused while this is on
     debug: bool,
+    /// hot reload: when each watched file was last changed, and the new version waiting to take over
+    stamps: Option<Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>>,
+    reload: Option<Interp>,
     hold: u32,
     /// bumped by `go to`, so per-script caches start over
     generation: u32,
@@ -138,6 +141,8 @@ impl Runtime {
             atlas_layouts: HashMap::new(),
             font_cache: HashMap::new(),
             debug: false,
+            stamps: None,
+            reload: None,
             hold: 0,
             generation: 0,
             sounds: HashMap::new(),
@@ -192,6 +197,19 @@ struct EzaNode {
     material: Handle<StandardMaterial>,
 }
 
+/// The scene's `camera` line.
+struct CameraSpec {
+    position: Vec3,
+    look_at: Vec3,
+    name: Option<String>,
+}
+
+/// The 3D camera. A named one follows its variable's `position` and `look_at`.
+#[derive(Component)]
+struct ScriptCamera {
+    name: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum NoiseKind {
     Simplex,
@@ -232,7 +250,7 @@ pub fn play(path: &str) -> i32 {
         .add_systems(Startup, (setup, setup_debug, setup_errors))
         .add_systems(
             Update,
-            (scripted_inputs, scene_switch, gui_click, gui_inputs, debug_input, step, error_ui, dyn_sync, sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles)
+            (hot_reload, scripted_inputs, scene_switch, gui_click, gui_inputs, debug_input, step, error_ui, dyn_sync, sync, sync2d, gui_sync, chart_sync, input_sync, play_sounds, particles)
                 .chain(),
         )
         .add_systems(Update, auto_screenshot)
@@ -489,11 +507,91 @@ fn sphere_mesh(r: f32, seg: u32, nz: &Option<NoiseCfg>) -> Mesh {
 
 // ---------- systems ----------
 
+/// Lays a texture out on a unit cube standing where `b` is. Only the texture coordinates change.
+pub fn set_box_uvs(mesh: &mut Mesh, b: &crate::level::WallBox, tile: f64, fit: bool) {
+    use bevy::render::mesh::VertexAttributeValues::Float32x3;
+    let (Some(Float32x3(points)), Some(Float32x3(normals))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.attribute(Mesh::ATTRIBUTE_NORMAL)) else { return };
+    let uvs: Vec<[f32; 2]> = points.iter().zip(normals).map(|(p, n)| crate::texture::box_uv(b, *p, *n, tile, fit)).collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+}
+
+/// A picture for a 3D surface, smooth from any distance. `fit` pictures don't wrap round at their edges.
+pub fn surface_image(d: &crate::texture::Decoded, fit: bool) -> Image {
+    use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSamplerDescriptor};
+    let first = (d.width * d.height * 4) as usize;
+    let mut im = Image::new(
+        Extent3d { width: d.width, height: d.height, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        d.data[..first].to_vec(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    im.data = d.data.clone();
+    im.texture_descriptor.mip_level_count = d.levels;
+    let edge = if fit { ImageAddressMode::ClampToEdge } else { ImageAddressMode::Repeat };
+    im.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: edge,
+        address_mode_v: edge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..default()
+    });
+    im
+}
+
+/// What's shown instead of a texture that can't be read: impossible to mistake for a real one.
+pub fn missing_image() -> Image {
+    let (pink, black) = ([255, 0, 200, 255], [20, 20, 20, 255]);
+    let data = [pink, black, black, pink].concat();
+    let mut im = Image::new(
+        Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    let mut sampler = bevy::image::ImageSamplerDescriptor::nearest();
+    sampler.address_mode_u = bevy::image::ImageAddressMode::Repeat;
+    sampler.address_mode_v = bevy::image::ImageAddressMode::Repeat;
+    im.sampler = ImageSampler::Descriptor(sampler);
+    im
+}
+
+/// The pictures on 3D objects: each file is read once, however many walls use it.
+struct Pictures<'a> {
+    images: &'a mut Assets<Image>,
+    cache: &'a mut HashMap<String, Handle<Image>>,
+    /// the script's folder, which texture files are named from
+    dir: &'a Path,
+}
+
+impl Pictures<'_> {
+    fn get(&mut self, file: &str, fit: bool) -> Handle<Image> {
+        let key = format!("3d {} {}", fit, file);
+        if let Some(h) = self.cache.get(&key) {
+            return h.clone();
+        }
+        let im = match crate::texture::read(&self.dir.join(file)) {
+            Ok(d) => surface_image(&d, fit),
+            Err(why) => {
+                eprintln!("[Warning] can't show the texture \"{}\": {}", file, why);
+                missing_image()
+            }
+        };
+        let h = self.images.add(im);
+        self.cache.insert(key, h.clone());
+        h
+    }
+}
+
 /// Creates the 3D object (mesh + material) for an Eza object and returns its entity.
 fn spawn_visual(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
+    pictures: &mut Pictures,
     o: &Obj,
     noise: &Option<NoiseCfg>,
     source: Source,
@@ -502,9 +600,28 @@ fn spawn_visual(
         let (w, h) = (num(o, "width", 1.0), num(o, "height", 1.0));
         let seg = num(o, "seg", 32.0) as u32;
         let is_mesh = MESHES.contains(&kind);
+        let picture = match o.get("texture") {
+            Some(Value::Str(file)) => Some(file.clone()),
+            Some(Value::Image(img)) => Some(img.path.clone()),
+            _ => None,
+        };
+        let fit = matches!(o.get("fit"), Some(Value::Bool(true)));
         let mesh: Mesh = match kind {
             "plane" => plane_mesh(w, h, seg, noise),
             "sphere" => sphere_mesh(w / 2.0, seg, noise),
+            // a cube with a texture tiles by the meter, the same as walls in the level editor
+            "cube" if picture.is_some() => {
+                let depth = num(o, "depth", w);
+                let at = transform_of(o).translation;
+                let b = crate::level::WallBox {
+                    center: [at.x as f64, at.y as f64, at.z as f64],
+                    size: [w as f64, h as f64, depth as f64],
+                    yaw: vec3(o.get("rotation"), Vec3::ZERO).y as f64,
+                };
+                let mut cube: Mesh = Cuboid::new(1.0, 1.0, 1.0).into();
+                set_box_uvs(&mut cube, &b, num(o, "tile", 1.0).max(0.01) as f64, fit);
+                cube.scaled_by(Vec3::new(w, h, depth))
+            }
             "cube" => Cuboid::new(w, h, num(o, "depth", w)).into(),
             "cylinder" => Cylinder::new(w / 2.0, h).into(),
             _ => Capsule3d::new(0.4, 1.0).into(),
@@ -518,9 +635,12 @@ fn spawn_visual(
         };
         let base_color = match o.get("color") {
             Some(Value::Color(c)) => to_color(**c),
+            // a picture shows its own colors unless the script asks for a tint
+            _ if picture.is_some() => Color::WHITE,
             _ => fallback,
         };
-        let material = mats.add(StandardMaterial { base_color, perceptual_roughness: 0.85, ..default() });
+        let base_color_texture = picture.map(|file| pictures.get(&file, fit));
+        let material = mats.add(StandardMaterial { base_color, base_color_texture, perceptual_roughness: 0.85, ..default() });
         commands
         .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }))
         .id()
@@ -550,7 +670,9 @@ fn dyn_sync(
                     let e = if o.type_name == "sprite" {
                         spawn_sprite(&mut commands, rt, &mut images, &mut atlases, &o, Source::Dyn(id), 0.5)
                     } else {
-                        spawn_visual(&mut commands, &mut meshes, &mut mats, &o, &None, Source::Dyn(id))
+                        let dir = rt.it.resolve_path(".");
+                        let mut pictures = Pictures { images: &mut images, cache: &mut rt.textures, dir: &dir };
+                        spawn_visual(&mut commands, &mut meshes, &mut mats, &mut pictures, &o, &None, Source::Dyn(id))
                     };
                     reg.insert(id, e);
                 }
@@ -571,10 +693,11 @@ fn spawn_node(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
+    pictures: &mut Pictures,
     v: &Value,
     path: Vec<usize>,
     noise: Option<NoiseCfg>,
-    cam: &mut Option<Vec3>,
+    cam: &mut Option<CameraSpec>,
     have_light: &mut bool,
 ) {
     let Value::Obj(o) = v else { return };
@@ -593,8 +716,14 @@ fn spawn_node(
             amp: num(o, "amp", 1.0),
             octaves: num(o, "octaves", 1.0).clamp(1.0, 8.0) as u32,
         });
+    } else if kind == crate::interp::LEVEL_NODE {
+        // nothing to draw: its walls are its children
     } else if kind == "camera" {
-        *cam = Some(vec3(o.get("position"), Vec3::new(0.0, 12.0, 18.0)));
+        let name = match o.get("name") {
+            Some(Value::Str(n)) => Some(n.clone()),
+            _ => None,
+        };
+        *cam = Some(CameraSpec { position: vec3(o.get("position"), Vec3::new(0.0, 12.0, 18.0)), look_at: vec3(o.get("look_at"), Vec3::ZERO), name });
     } else if kind == "particles" {
         let source = match o.get("name") {
             Some(Value::Str(n)) => Source::Global(n.clone()),
@@ -614,13 +743,13 @@ fn spawn_node(
             _ if MESHES.contains(&kind) => Source::Scene(path.clone()),
             _ => Source::Global(kind.to_string()),
         };
-        spawn_visual(commands, meshes, mats, o, &noise, source);
+        spawn_visual(commands, meshes, mats, pictures, o, &noise, source);
     }
     if let Some(Value::List(ch)) = o.get("children") {
         for (i, c) in ch.iter().enumerate() {
             let mut p = path.clone();
             p.push(i);
-            spawn_node(commands, meshes, mats, c, p, noise.clone(), cam, have_light);
+            spawn_node(commands, meshes, mats, pictures, c, p, noise.clone(), cam, have_light);
         }
     }
 }
@@ -656,19 +785,27 @@ fn scene_switch(
         exit.send(AppExit::Success);
         return;
     }
-    let Some(next) = rt.it.go_to.take() else { return };
+    if let Some(it) = rt.reload.take() {
+        // hot reload: the same script from the start, with pictures read again
+        rt.it = it;
+        rt.textures.clear();
+        rt.errors.clear();
+        (rt.failed, rt.stamps) = (false, None);
+    } else {
+        let Some(next) = rt.it.go_to.take() else { return };
+        let prev = std::mem::replace(&mut rt.it, Interp::new(&next));
+        match Interp::start(&next, Some(prev), true) {
+            Ok(it) => rt.it = it,
+            Err(e) => {
+                eprintln!("{}", e);
+                rt.failed = true;
+                exit.send(AppExit::error());
+                return;
+            }
+        }
+    }
     for e in &things {
         commands.entity(e).despawn_recursive();
-    }
-    let prev = std::mem::replace(&mut rt.it, Interp::new(&next));
-    match Interp::start(&next, Some(prev), true) {
-        Ok(it) => rt.it = it,
-        Err(e) => {
-            eprintln!("{}", e);
-            rt.failed = true;
-            exit.send(AppExit::error());
-            return;
-        }
     }
     rt.gui.clear();
     rt.generation += 1;
@@ -681,6 +818,50 @@ fn scene_switch(
         w.title = format!("Eza - {}", rt.it.file.display());
     }
     build_world(&mut commands, &mut meshes, &mut mats, &mut images, &mut atlases, &mut rt);
+}
+
+/// The files the running script came from, and when each was last changed.
+fn watched_files(rt: &Runtime) -> Vec<(std::path::PathBuf, Option<std::time::SystemTime>)> {
+    let dir = rt.it.resolve_path(".");
+    let mut files: Vec<std::path::PathBuf> = std::iter::once(rt.it.file.clone()).chain(rt.it.reads.iter().cloned()).collect();
+    // pictures on 3D objects, cached as "3d <fit> <file>"
+    files.extend(rt.textures.keys().filter_map(|k| k.strip_prefix("3d ")?.split_once(' ').map(|(_, f)| dir.join(f))));
+    files.sort();
+    files.dedup();
+    files.into_iter().map(|f| {
+        let when = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+        (f, when)
+    }).collect()
+}
+
+/// Hot reload: when the script, a level or a picture it uses is saved, the game starts again
+/// with the new version. A version that doesn't run is reported and the old one keeps going.
+fn hot_reload(mut rt: NonSendMut<Runtime>, time: Res<Time>, mut waited: Local<f32>) {
+    const EVERY: f32 = 0.5;
+    *waited += time.delta_secs();
+    if *waited < EVERY || crate::is_built() || rt.it.go_to.is_some() || rt.reload.is_some() || std::env::var_os("EZA_NO_RELOAD").is_some() {
+        return;
+    }
+    *waited = 0.0;
+    let now = watched_files(&rt);
+    let changed: Vec<String> = match &rt.stamps {
+        None => vec![],
+        Some(old) => now.iter().filter(|f| !old.contains(f)).map(|(f, _)| f.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string())).collect(),
+    };
+    rt.stamps = Some(now);
+    if changed.is_empty() {
+        return;
+    }
+    let file = rt.it.file.clone();
+    match Interp::start(&file, None, true) {
+        Ok(it) if it.quitting => {}
+        Ok(it) => {
+            println!("[Reloaded] {} changed", changed.join(", "));
+            rt.reload = Some(it);
+        }
+        Err(e) => eprintln!("{}
+[Not reloaded] {} changed, but the new version has a problem, so the old one keeps running", e, changed.join(", ")),
+    }
 }
 
 fn build_world(
@@ -697,8 +878,10 @@ fn build_world(
     let (mut cam, mut have_light) = (None, false);
     if let Some(Value::Obj(scene)) = rt.it.global("scene") {
         if let Some(Value::List(ch)) = scene.get("children") {
+            let dir = rt.it.resolve_path(".");
+            let mut pictures = Pictures { images: &mut *images, cache: &mut rt.textures, dir: &dir };
             for (i, c) in ch.iter().enumerate() {
-                spawn_node(&mut commands, &mut meshes, &mut mats, c, vec![i], None, &mut cam, &mut have_light);
+                spawn_node(&mut commands, &mut meshes, &mut mats, &mut pictures, c, vec![i], None, &mut cam, &mut have_light);
             }
         }
     } else {
@@ -707,8 +890,9 @@ fn build_world(
         }
     }
     if has_scene || stage.is_none() {
-        let cam = cam.unwrap_or(Vec3::new(0.0, 12.0, 18.0));
-        commands.spawn((Camera3d::default(), Transform::from_translation(cam).looking_at(Vec3::ZERO, Vec3::Y)));
+        let cam = cam.unwrap_or(CameraSpec { position: Vec3::new(0.0, 12.0, 18.0), look_at: Vec3::ZERO, name: None });
+        let view = Transform::from_translation(cam.position).looking_at(cam.look_at, Vec3::Y);
+        commands.spawn((Camera3d::default(), view, ScriptCamera { name: cam.name }));
         if !have_light {
             commands.spawn((
                 DirectionalLight { illuminance: 10_000.0, shadows_enabled: true, ..default() },
@@ -827,9 +1011,22 @@ fn step(
 
 fn sync(
     rt: NonSend<Runtime>,
-    mut q: Query<(&EzaNode, &mut Transform, &mut Visibility)>,
+    mut q: Query<(&EzaNode, &mut Transform, &mut Visibility), Without<ScriptCamera>>,
+    mut cams: Query<(&ScriptCamera, &mut Transform)>,
     mut mats: ResMut<Assets<StandardMaterial>>,
 ) {
+    for (cam, mut tf) in &mut cams {
+        let Some(Value::Obj(o)) = cam.name.as_ref().and_then(|n| rt.it.global(n)) else { continue };
+        let position = vec3(o.get("position"), tf.translation);
+        let look_at = vec3(o.get("look_at"), Vec3::ZERO);
+        // looking straight up or down from where you stand has no sensible "up"
+        if (look_at - position).cross(Vec3::Y).length_squared() > 1e-8 {
+            let view = Transform::from_translation(position).looking_at(look_at, Vec3::Y);
+            if *tf != view {
+                *tf = view;
+            }
+        }
+    }
     let scene = rt.it.global("scene");
     for (node, mut tf, mut vis) in &mut q {
         let v = match &node.source {

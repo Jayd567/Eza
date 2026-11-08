@@ -1,0 +1,3450 @@
+//! `eza edit`: the level editor. There is one level document, one set of walls and one camera:
+//! the 2D view is that camera looking straight down, so flipping to 3D only moves the camera.
+//! Nothing is rebuilt. Walls are unit cubes, so moving a wall only changes its transform; plain
+//! walls share one, and a wall with a texture has its own copy that differs only in how the
+//! texture lies on it.
+use crate::engine::{missing_image, set_box_uvs, surface_image};
+use crate::history::{self, Found, Rescue};
+use crate::level::*;
+use crate::texture::{self, Decoded};
+use bevy::input::mouse::{MouseMotion, MouseWheel};
+use bevy::input::touch::{TouchInput, TouchPhase};
+use bevy::prelude::*;
+use bevy::render::camera::{ScalingMode, Viewport};
+use bevy::render::view::RenderLayers;
+use bevy::window::{FileDragAndDrop, PrimaryWindow, SystemCursorIcon, WindowCloseRequested};
+use bevy::winit::cursor::CursorIcon;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+const UNDO_LIMIT: usize = 200;
+/// How often unsaved work is written out, in seconds.
+const AUTOSAVE: f32 = 30.0;
+/// How close to a handle the pointer must be, in pixels.
+const GRIP_REACH: f32 = 14.0;
+/// How far in pixels a click in 2D may miss a wall and still pick it.
+const PICK_REACH: f32 = 8.0;
+/// How far the thickness handle sits from the wall's face.
+const SIDE_GAP: f64 = 0.35;
+const HEIGHT_STEP: f64 = 0.25;
+const THICKNESS_STEP: f64 = 0.05;
+const MIN_HEIGHT: f64 = 0.25;
+const MIN_THICKNESS: f64 = 0.05;
+const JOIN_STEP: f64 = 0.1;
+const MIN_JOIN: f64 = 0.1;
+const MAX_JOIN: f64 = 2.0;
+/// How far guides may nudge a point: this many pixels in 2D, but never more than `GUIDE_MAX` meters.
+const GUIDE_PIXELS: f32 = 8.0;
+const GUIDE_MAX: f64 = 0.25;
+const GUIDE_3D: f64 = 0.15;
+/// How far past the point a guide line is drawn, in meters.
+const GUIDE_TAIL: f32 = 3.0;
+/// With snapping on, the gizmo's ring turns a wall in steps of this many degrees.
+const TURN_STEP: f64 = 15.0;
+/// How many problems the panel lists at once.
+const ISSUE_ROWS: usize = 8;
+const TILE_STEP: f64 = 0.25;
+const MIN_TILE: f64 = 0.25;
+const MAX_TILE: f64 = 16.0;
+/// How often the textures folder is looked at again, in seconds.
+const RESCAN: f32 = 2.0;
+const THE_FILE_IS_GONE: &str = "the file isn't there";
+
+// The gizmo's proportions. Sizes are in units of `GIZMO_SCALE` times the distance from the
+// camera, so it's the same size on screen however far away the wall is.
+const GIZMO_SCALE: f32 = 0.17;
+const ARROW_LENGTH: f32 = 1.2;
+const CONE_LENGTH: f32 = 0.26;
+const CONE_RADIUS: f32 = 0.075;
+const RING_RADIUS: f32 = 0.85;
+const PLANE_AT: f32 = 0.36;
+const PLANE_HALF: f32 = 0.08;
+/// How close to a piece of the gizmo the pointer must be, in pixels.
+const PART_REACH: f32 = 8.0;
+
+// The look of the editor, in one place so every panel added later matches.
+// Inter is for names and buttons, JetBrains Mono for numbers, coordinates and measurements.
+const INTER_SIZE: f32 = 12.0;
+const MONO_SIZE: f32 = 11.0;
+const PAD_Y: f32 = 4.0;
+const PAD_X: f32 = 6.0;
+/// Every property (and later tree) row is exactly this tall.
+const ROW: f32 = 22.0;
+/// Only buttons and dropdowns are rounded. Everything else is square.
+const BUTTON_RADIUS: f32 = 2.0;
+/// Fluent icons are drawn for 20 px and shown a little smaller, to sit in a 22 px row.
+const ICON_SIZE: f32 = 16.0;
+/// How far each level of the hierarchy is pushed in.
+const INDENT: f32 = 14.0;
+/// Rows the hierarchy can show at once; only the ones on screen exist, however big the level.
+const TREE_ROWS: usize = 80;
+/// Two clicks closer together than this, in seconds, are a double-click.
+const DOUBLE_CLICK: f32 = 0.4;
+const TOOLBAR_HEIGHT: f32 = 30.0;
+const STATUS_HEIGHT: f32 = 22.0;
+const PANEL_WIDTH: f32 = 264.0;
+const LABEL_WIDTH: f32 = 72.0;
+const THUMB: f32 = 64.0;
+const THUMB_WIDTH: f32 = THUMB + 8.0;
+const GHOST: f32 = 48.0;
+const BROWSER_HEIGHT: f32 = ROW + THUMB + ROW + PAD_Y * 2.0;
+
+const BAR: Color = Color::srgb(0.176, 0.176, 0.188);
+const PANEL: Color = Color::srgb(0.145, 0.145, 0.150);
+const EDGE: Color = Color::srgb(0.075, 0.075, 0.085);
+const DIVIDER: Color = Color::srgb(0.27, 0.27, 0.29);
+const CONTROL: Color = Color::srgb(0.235, 0.235, 0.25);
+const HOVER: Color = Color::srgb(0.30, 0.30, 0.32);
+const ACCENT: Color = Color::srgb(0.0, 0.478, 0.800);
+const ACCENT_HOVER: Color = Color::srgb(0.11, 0.56, 0.87);
+const SECTION: Color = Color::srgb(0.17, 0.44, 0.65);
+const TEXT: Color = Color::srgb(0.87, 0.87, 0.87);
+const TEXT_DIM: Color = Color::srgb(0.50, 0.50, 0.53);
+const WALL_LINE: Color = Color::srgb(0.95, 0.96, 1.0);
+const PICKED: Color = Color::srgb(1.0, 0.65, 0.2);
+const SNAP_VERTEX: Color = Color::srgb(0.3, 1.0, 0.45);
+const SNAP_WALL: Color = Color::srgb(1.0, 0.9, 0.3);
+const GUIDE: Color = Color::srgb(0.35, 0.75, 1.0);
+const PROBLEM: Color = Color::srgb(1.0, 0.32, 0.27);
+const HOVERED_LINE: Color = Color::srgb(1.0, 0.82, 0.55);
+const AXIS_X: Color = Color::srgb(0.96, 0.22, 0.36);
+const AXIS_Y: Color = Color::srgb(0.55, 0.85, 0.05);
+const AXIS_Z: Color = Color::srgb(0.17, 0.57, 0.97);
+const ACTIVE: Color = Color::srgb(1.0, 0.86, 0.25);
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Top,
+    Walk,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Draw,
+    Select,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Grip {
+    EndA,
+    EndB,
+    Side,
+}
+
+/// A piece of the gizmo on a selected wall in 3D. The only ring is the one around the up axis:
+/// walls stand straight, so there's nothing for rings that tilt them to do.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    X,
+    /// walls stand on the ground, so going up makes a wall taller
+    Y,
+    Z,
+    PlaneXZ,
+    PlaneXY,
+    PlaneZY,
+    Turn,
+}
+
+impl Part {
+    /// Which directions this piece moves in.
+    fn mask(self) -> Vec3 {
+        match self {
+            Part::X => Vec3::X,
+            Part::Y => Vec3::Y,
+            Part::Z => Vec3::Z,
+            Part::PlaneXZ | Part::Turn => Vec3::new(1.0, 0.0, 1.0),
+            Part::PlaneXY => Vec3::new(1.0, 1.0, 0.0),
+            Part::PlaneZY => Vec3::new(0.0, 1.0, 1.0),
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Part::X | Part::PlaneZY => AXIS_X,
+            Part::Y | Part::PlaneXZ | Part::Turn => AXIS_Y,
+            Part::Z | Part::PlaneXY => AXIS_Z,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Idle,
+    Draw { start: Snap },
+    Vertex { v: u64, snap: Snap },
+    /// where the wall was grabbed on the ground, and where its ends were then
+    Wall { id: u64, grab: P, a: P, b: P },
+    /// `center` is where the gizmo was, `grab` the world point it was grabbed at
+    Part { id: u64, part: Part, center: Vec3, grab: Vec3, a: P, b: P, height: f64 },
+    /// `grab` is the angle the ring was grabbed at, `degrees` how far it's turned since
+    Turn { id: u64, center: Vec3, grab: f32, a: P, b: P, degrees: f64 },
+    Thickness { id: u64 },
+    /// a texture from the browser, by its place in the list
+    Texture { index: usize },
+}
+
+#[derive(Resource)]
+struct Ed {
+    doc: Level,
+    /// the document as it was saved, to tell if there's anything to lose
+    saved: Level,
+    /// when the level file was last changed, as far as the editor knows (`None`: not looked yet)
+    disk: Option<Option<SystemTime>>,
+    /// the document before the drag in progress
+    before: Option<Level>,
+    undo: Vec<Level>,
+    redo: Vec<Level>,
+    path: PathBuf,
+    view: View,
+    tool: Tool,
+    set: Settings,
+    selected: Option<u64>,
+    /// the wall under the pointer
+    hover: Option<u64>,
+    /// the hierarchy: its lines, the walls of each part, what's closed, the folder picked in it,
+    /// the first line showing, where it is on screen, the wheel turned over it, the walls it lights
+    tree: Vec<TreeLine>,
+    groups: Vec<Vec<u64>>,
+    tree_closed: HashSet<Item>,
+    tree_pick: Option<Item>,
+    tree_scroll: usize,
+    tree_area: Rect,
+    tree_wheel: f32,
+    tree_lit: Vec<u64>,
+    part_hover: Option<Part>,
+    grip_hover: Option<Grip>,
+    /// the pointer, level, camera position and zoom the hover was last worked out for
+    hover_for: Option<(Vec2, u64, Vec3, f32)>,
+    icon: SystemCursorIcon,
+    drag: Drag,
+    /// what the pointer would snap to right now
+    target: Option<Snap>,
+    /// what the point being placed is lined up with right now
+    guides: Vec<Guide>,
+    cursor: Option<P>,
+    message: String,
+    issues: Vec<Issue>,
+    /// the problem whose Fix button is under the pointer
+    previewing: Option<usize>,
+    parts: usize,
+    open_ends: usize,
+    /// what the texture browser lists
+    library: Vec<String>,
+    /// the walls the texture being dragged would land on, in order
+    preview: Vec<u64>,
+    /// each texture's overall color, for the wall lines in 2D
+    average: HashMap<String, [f32; 3]>,
+    /// textures that can't be shown, and why
+    broken: BTreeMap<String, String>,
+    /// bumped by anything that changes how the walls look
+    rev: u64,
+    /// bumped when the level itself may have changed, not just what's lit up
+    shape_rev: u64,
+    /// every wall's box as of the last change, so hovering doesn't work them out again
+    boxes: BTreeMap<u64, WallBox>,
+    /// what a drag has moved since the walls were last brought up to date: corners, then walls.
+    /// `None` means anything may have changed.
+    moved: Option<(Vec<u64>, Vec<u64>)>,
+    top_center: Vec2,
+    /// how many meters tall the 2D view is
+    top_zoom: f32,
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+    speed: f32,
+    eye_placed: bool,
+    /// `EZA_EDIT_DRIVE`: where the pretend mouse is
+    fake_pointer: Option<Vec2>,
+}
+
+impl Ed {
+    fn touch(&mut self) {
+        self.rev += 1;
+        self.shape_rev += 1;
+        self.moved = None;
+    }
+
+    /// A drag moved these corners or reshaped these walls and nothing else, so only the walls
+    /// around them need working out again.
+    fn moved(&mut self, corners: &[u64], walls: &[u64]) {
+        self.rev += 1;
+        self.shape_rev += 1;
+        if let Some((c, w)) = &mut self.moved {
+            c.extend(corners);
+            w.extend(walls);
+        }
+    }
+
+    /// Only what's lit up has changed, so the level doesn't need looking through again.
+    fn relight(&mut self) {
+        self.rev += 1;
+    }
+
+    /// Brings a wall into the middle of the view, the way F does in game engines.
+    fn frame(&mut self, id: u64) {
+        let (Some(w), Some((a, b))) = (self.doc.walls.get(&id), self.doc.ends(id)) else { return };
+        let middle = Vec3::new((a[0] + b[0]) as f32 / 2.0, w.height as f32 / 2.0, (a[1] + b[1]) as f32 / 2.0);
+        let size = (self.doc.length(id).max(w.height) as f32).max(1.0);
+        match self.view {
+            View::Top => {
+                self.top_center = Vec2::new(middle.x, middle.z);
+                self.top_zoom = (size * 3.0).clamp(4.0, 400.0);
+            }
+            View::Walk => {
+                let ahead = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+                self.eye = middle - ahead * (size * 1.5 + 2.0);
+            }
+        }
+        self.relight();
+    }
+
+    fn dragging(&self) -> bool {
+        !matches!(self.drag, Drag::Idle)
+    }
+
+    /// Records a finished operation as one undo step.
+    fn finish(&mut self, before: Level) {
+        if before != self.doc {
+            self.undo.push(before);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.message.clear();
+        }
+        self.keep_selection_valid();
+        self.touch();
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut Level)) {
+        let before = self.doc.clone();
+        f(&mut self.doc);
+        self.finish(before);
+    }
+
+    fn keep_selection_valid(&mut self) {
+        if self.selected.is_some_and(|id| !self.doc.walls.contains_key(&id)) {
+            self.selected = None;
+        }
+    }
+
+    fn undo(&mut self) {
+        if self.dragging() {
+            return;
+        }
+        if let Some(doc) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc, doc));
+            self.keep_selection_valid();
+            self.touch();
+        }
+    }
+
+    fn redo(&mut self) {
+        if self.dragging() {
+            return;
+        }
+        if let Some(doc) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc, doc));
+            self.keep_selection_valid();
+            self.touch();
+        }
+    }
+
+    /// Esc: puts everything back as it was before the drag.
+    fn cancel_drag(&mut self) {
+        if let Some(doc) = self.before.take() {
+            self.doc = doc;
+        }
+        self.drag = Drag::Idle;
+        self.keep_selection_valid();
+        self.touch();
+    }
+
+    fn save(&mut self) {
+        if self.dragging() {
+            return;
+        }
+        let mut doc = self.doc.clone();
+        doc.revision = self.saved.revision + 1;
+        self.message = match doc.save(&self.path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(history::rescue_path(&self.path));
+                let done = format!("Saved {}", self.path.display());
+                let message = match history::save(&self.path, &doc, &self.undo, &self.redo) {
+                    Ok(kept) if kept < self.undo.len() => format!("{} (undo goes back {} steps)", done, kept),
+                    Ok(_) => done,
+                    Err(e) => format!("{}, but its undo history couldn't be kept: {}", done, e),
+                };
+                self.doc = doc.clone();
+                self.saved = doc;
+                self.disk = Some(changed_at(&self.path));
+                message
+            }
+            Err(e) => format!("Couldn't save, nothing was lost: {}", e),
+        };
+    }
+
+    /// Hot reload: when something else saves the level file, the editor shows the new version
+    /// (as a step that can be undone). Work that isn't saved yet is never thrown away for it.
+    fn look_at_disk(&mut self) {
+        let now = changed_at(&self.path);
+        let Some(known) = self.disk else {
+            self.disk = Some(now);
+            return;
+        };
+        if known == now || self.dragging() {
+            return;
+        }
+        self.disk = Some(now);
+        let name = self.path.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+        if self.doc != self.saved {
+            self.message = format!("{} was changed outside the editor. Saving replaces it with yours", name);
+            return;
+        }
+        match Level::load(&self.path) {
+            Ok(level) if level == self.doc => {}
+            Ok(level) => {
+                self.edit(|doc| *doc = level.clone());
+                self.saved = level;
+                self.message = format!("Reloaded {}: it was changed outside the editor", name);
+            }
+            Err(why) => self.message = format!("{} was changed outside the editor and can't be opened ({}). Saving puts yours back", name, why),
+        }
+    }
+
+    /// Writes unsaved work next to the level, marked as being based on the last save.
+    fn rescue(&self) -> Result<PathBuf, String> {
+        let mut work = self.doc.clone();
+        work.revision = self.saved.revision;
+        let file = history::rescue_path(&self.path);
+        work.write(&file)?;
+        Ok(file)
+    }
+
+    fn flip(&mut self) {
+        if self.dragging() {
+            self.cancel_drag();
+        }
+        self.target = None;
+        self.view = match self.view {
+            View::Top => View::Walk,
+            View::Walk => View::Top,
+        };
+        if self.view == View::Walk && !self.eye_placed {
+            self.place_eye();
+        }
+    }
+
+    /// The first look at a level: from the front and above, so all of it is in view.
+    fn place_eye(&mut self) {
+        let (center, size) = match self.doc.bounds() {
+            Some((lo, hi)) => (
+                Vec2::new((lo[0] + hi[0]) as f32 / 2.0, (lo[1] + hi[1]) as f32 / 2.0),
+                (hi[0] - lo[0]).max(hi[1] - lo[1]) as f32,
+            ),
+            None => (self.top_center, 8.0),
+        };
+        let (up, back) = (4.0 + size * 0.7, 5.0 + size);
+        self.eye = Vec3::new(center.x, up, center.y + back);
+        self.yaw = 0.0;
+        self.pitch = -(up / back).atan();
+        self.eye_placed = true;
+    }
+
+    fn rules(&self, free: bool) -> SnapRules {
+        SnapRules { grid: self.set.grid_snap && !free, connect: self.set.connect && !free, range: self.set.join_range }
+    }
+
+    /// Where a point being placed lands: connections first, then guides, then the grid.
+    fn place(&mut self, g: P, rules: SnapRules, skip: &[u64], anchors: &[P], reach: Option<f64>) -> Snap {
+        let snap = self.doc.snap(g, rules, skip);
+        if let (Snap::Free(_), Some(reach)) = (snap, reach) {
+            if let Some(a) = self.doc.align(g, anchors, skip, rules, reach) {
+                self.guides = a.guides;
+                return Snap::Free(a.point);
+            }
+        }
+        snap
+    }
+
+    /// How far a whole wall moves, after lining up either of its ends with what's around.
+    fn line_up_move(&mut self, w: &Wall, ends: [P; 2], d: P, rules: SnapRules, reach: Option<f64>) -> P {
+        let Some(reach) = reach else { return d };
+        for end in ends {
+            let moved = [end[0] + d[0], end[1] + d[1]];
+            if let Some(a) = self.doc.align(moved, &[], &[w.a, w.b], rules, reach) {
+                self.guides = a.guides;
+                return [a.point[0] - end[0], a.point[1] - end[1]];
+            }
+        }
+        d
+    }
+
+    /// The walls that are moving along with the one being dragged.
+    fn following(&self) -> Vec<u64> {
+        let around = |id: u64| {
+            let Some(w) = self.doc.walls.get(&id) else { return vec![] };
+            let mut list = self.doc.walls_at(w.a);
+            list.extend(self.doc.walls_at(w.b));
+            list.retain(|x| *x != id);
+            list.dedup();
+            list
+        };
+        match self.drag {
+            Drag::Vertex { v, .. } => self.doc.walls_at(v),
+            Drag::Part { part: Part::Y, .. } => vec![],
+            Drag::Wall { id, .. } | Drag::Part { id, .. } | Drag::Turn { id, .. } => around(id),
+            _ => vec![],
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = settings_path() else { return };
+        let done = self.set.to_text().and_then(|text| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, text).map_err(|e| e.to_string())
+        });
+        if let Err(e) = done {
+            self.message = format!("Couldn't keep the settings: {}", e);
+        }
+    }
+
+    /// Letting go of a texture: on a wall it's applied, with Shift across the whole region.
+    fn drop_texture(&mut self, index: usize, in_view: bool, flood: bool) {
+        let Some(file) = self.library.get(index).cloned().filter(|_| in_view) else { return };
+        let name = texture::short_name(&file);
+        let Some(id) = self.hover else {
+            self.message = format!("{} wasn't used: there's no wall there", name);
+            return;
+        };
+        if let Some(why) = self.broken.get(&file) {
+            self.message = format!("Can't use {}: {}", name, why);
+            return;
+        }
+        if let Err(e) = texture::ensure(&self.path, &file) {
+            self.message = format!("Can't use {}: {}", name, e);
+            return;
+        }
+        let walls = if flood { self.doc.region(id) } else { vec![id] };
+        self.edit(|doc| doc.paint(&walls, &file));
+        self.message = match walls.len() {
+            1 => format!("{} on 1 wall", name),
+            n => format!("{} on {} walls", name, n),
+        };
+    }
+
+    /// Shows the textures folder, so pictures can be added or changed there.
+    fn open_textures(&mut self) {
+        let dir = texture::folder(&self.path);
+        let opened = std::fs::create_dir_all(&dir).and_then(|_| {
+            let program = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            std::process::Command::new(program).arg(std::path::absolute(&dir)?).spawn().map(|_| ())
+        });
+        if let Err(e) = opened {
+            self.message = format!("Couldn't open the textures folder: {}", e);
+        }
+    }
+
+    fn file_name(&self) -> String {
+        self.path.file_name().map_or("level".to_string(), |n| n.to_string_lossy().to_string())
+    }
+}
+
+/// Where the editor's own settings live, so they're the same for every level.
+/// When a file was last changed (`None` if it isn't there).
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn settings_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("EZA_EDIT_SETTINGS") {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join("Eza").join("editor-settings.json"))
+}
+
+#[derive(Component)]
+struct WallMark;
+
+/// Lines that stay visible through walls: the wall plan, handles and snap marks.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Overlay;
+
+/// Like `Overlay`, in hairlines: guides and the faint parts of the gizmo.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Thin;
+
+#[derive(Resource)]
+struct Look {
+    wall: Handle<StandardMaterial>,
+    picked: Handle<StandardMaterial>,
+    /// under the pointer, or moving along with the wall being dragged
+    lit: Handle<StandardMaterial>,
+    cube: Handle<Mesh>,
+}
+
+/// Where a texture has got to.
+enum Picture {
+    Waiting,
+    Ready { tiled: Handle<Image>, fitted: Option<Handle<Image>> },
+    Broken,
+}
+
+/// The textures that have been read, and the materials made from them. Pictures are read on a
+/// thread of their own, so a big one never holds up the window.
+#[derive(Resource)]
+struct Library {
+    pictures: HashMap<String, Picture>,
+    /// by file, whether it's fitted, and how the wall is lit
+    materials: HashMap<(String, bool, u8), Handle<StandardMaterial>>,
+    missing: Handle<Image>,
+    /// bumped when a picture arrives
+    version: u64,
+    ask: Sender<String>,
+    /// when each picture's file was last changed, as it was read
+    stamps: HashMap<String, Option<SystemTime>>,
+    answers: Mutex<Receiver<(String, Result<Decoded, String>)>>,
+}
+
+impl Library {
+    /// The material for a surface, once there's something to show.
+    fn material(&mut self, images: &mut Assets<Image>, mats: &mut Assets<StandardMaterial>, s: &Surface, look: u8) -> Option<Handle<StandardMaterial>> {
+        let key = (s.file.clone(), s.fit, look);
+        if let Some(m) = self.materials.get(&key) {
+            return Some(m.clone());
+        }
+        let image = match self.pictures.get_mut(&s.file)? {
+            Picture::Waiting => return None,
+            Picture::Broken => self.missing.clone(),
+            Picture::Ready { tiled, .. } if !s.fit => tiled.clone(),
+            Picture::Ready { fitted: Some(fitted), .. } => fitted.clone(),
+            Picture::Ready { tiled, fitted } => {
+                // walls hardly ever need a picture that stops at its edges, so it's only made if asked for
+                let mut once = images.get(tiled)?.clone();
+                if let bevy::image::ImageSampler::Descriptor(d) = &mut once.sampler {
+                    d.address_mode_u = bevy::image::ImageAddressMode::ClampToEdge;
+                    d.address_mode_v = bevy::image::ImageAddressMode::ClampToEdge;
+                }
+                fitted.insert(images.add(once)).clone()
+            }
+        };
+        let base_color = [Color::WHITE, Color::srgb(1.0, 0.93, 0.72), Color::srgb(1.0, 0.66, 0.35)][look as usize];
+        let m = mats.add(StandardMaterial { base_color, base_color_texture: Some(image), perceptual_roughness: 0.9, ..default() });
+        self.materials.insert(key, m.clone());
+        Some(m)
+    }
+}
+
+/// The row of thumbnails.
+#[derive(Component)]
+struct BrowserList;
+
+/// The picture in the browser for the texture at this place in the list.
+#[derive(Component)]
+struct Thumb(usize);
+
+/// The small picture that follows the pointer while a texture is dragged.
+#[derive(Component)]
+struct Ghost;
+
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Btn {
+    Draw,
+    Select,
+    Snap,
+    Connect,
+    Guides,
+    Grid,
+    Undo,
+    Redo,
+    Save,
+    Flip,
+    Height(i8),
+    Thickness(i8),
+    JoinRange(i8),
+    Fix(usize),
+    Delete,
+    Texture(usize),
+    Tile(i8),
+    Fit,
+    ClearTexture,
+    OpenTextures,
+}
+
+/// A piece of text worked out from the editor's state.
+#[derive(Component, Clone, Copy)]
+enum Field {
+    Length,
+    Height,
+    Thickness,
+    Start,
+    End,
+    Texture,
+    Tile,
+    FlipLabel,
+    Status,
+    Measure,
+    Cursor,
+    Walls,
+    Parts,
+    OpenEnds,
+    JoinRange,
+    Issue(usize),
+    IssueSize(usize),
+    MoreIssues,
+}
+
+/// Part of the panel that comes and goes.
+#[derive(Component, Clone, Copy)]
+enum Show {
+    Selected,
+    NothingSelected,
+    Textured,
+    Problems,
+    Issue(usize),
+    MoreIssues,
+}
+
+/// Icons from Microsoft's Fluent System Icons (MIT licence, assets/icons), as characters of its
+/// two icon fonts: (regular, filled). Regular is an icon at rest, filled is a selected one.
+mod icon {
+    pub const FOLDER: (char, char) = ('\u{f418}', '\u{f41c}');
+    pub const FOLDER_OPEN: (char, char) = ('\u{f42e}', '\u{f432}');
+    pub const CUBE: (char, char) = ('\u{f335}', '\u{f335}');
+    pub const DOCUMENT: (char, char) = ('\u{f378}', '\u{f378}');
+    pub const CHEVRON_RIGHT: char = '\u{f2b0}';
+    pub const CHEVRON_DOWN: char = '\u{f2a3}';
+}
+
+/// The fonts, built into the program so it needs nothing installed.
+#[derive(Resource, Clone)]
+struct Fonts {
+    inter: Handle<Font>,
+    mono: Handle<Font>,
+    icons: Handle<Font>,
+    icons_filled: Handle<Font>,
+}
+
+impl Fonts {
+    fn inter(&self) -> TextFont {
+        TextFont { font: self.inter.clone(), font_size: INTER_SIZE, ..default() }
+    }
+    fn mono(&self) -> TextFont {
+        TextFont { font: self.mono.clone(), font_size: MONO_SIZE, ..default() }
+    }
+    fn icon(&self, filled: bool) -> TextFont {
+        TextFont { font: if filled { self.icons_filled.clone() } else { self.icons.clone() }, font_size: ICON_SIZE, ..default() }
+    }
+}
+
+/// Something the hierarchy lists.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Item {
+    Level,
+    /// a group of joined walls, known by its lowest wall
+    Part(u64),
+    Wall(u64),
+}
+
+/// One line of the hierarchy.
+#[derive(Clone, PartialEq, Debug)]
+struct TreeLine {
+    depth: u8,
+    item: Item,
+    label: String,
+    detail: String,
+    /// whether it's open, for the ones with something inside
+    open: Option<bool>,
+}
+
+/// The hierarchy's rows, and the parts of each.
+#[derive(Component)]
+struct TreeArea;
+#[derive(Component, Clone, Copy)]
+struct TreeRow(usize);
+#[derive(Component, Clone, Copy)]
+enum TreeText {
+    Chevron(usize),
+    Icon(usize),
+    Label(usize),
+    Detail(usize),
+}
+
+/// The part of the window the level is shown in, in logical pixels.
+fn view_rect(window: &Window) -> Rect {
+    let max = Vec2::new(window.width() - PANEL_WIDTH, window.height() - STATUS_HEIGHT - BROWSER_HEIGHT);
+    let min = Vec2::new(0.0, TOOLBAR_HEIGHT);
+    Rect::from_corners(min, max.max(min + Vec2::ONE))
+}
+
+pub fn run(file: &str) -> i32 {
+    let mut path = PathBuf::from(file);
+    if path.extension().is_none() {
+        path.set_extension("level");
+    }
+    let doc = if path.exists() {
+        match Level::load(&path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                // never start over on top of a file that couldn't be read
+                eprintln!("can't open {}: {}", path.display(), e);
+                return 1;
+            }
+        }
+    } else {
+        Level::default()
+    };
+    // the level is opened as it was saved, whatever turns up beside it
+    let (mut steps, mut message) = (history::History::default(), String::new());
+    match history::load(&path, &doc) {
+        Found::Nothing => {}
+        Found::Steps(found) => steps = found,
+        Found::Unavailable(why) => message = format!("Undo history from last time isn't available: {}", why),
+    }
+    let saved = doc.clone();
+    let doc = match history::recover(&path, &saved) {
+        Rescue::Nothing => doc,
+        Rescue::Left(why) => {
+            message = why;
+            doc
+        }
+        // one undo goes back to the last save, so nothing is forced on anyone
+        Rescue::Recovered(work) => {
+            steps.undo.push(saved.clone());
+            steps.redo.clear();
+            message = "Recovered unsaved work. Undo goes back to the last save".to_string();
+            work
+        }
+    };
+    let set = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Settings::default, |t| Settings::from_text(&t));
+    let ed = Ed {
+        saved,
+        disk: None,
+        doc,
+        before: None,
+        undo: steps.undo,
+        redo: steps.redo,
+        path,
+        view: View::Top,
+        tool: Tool::Draw,
+        set,
+        selected: None,
+        hover: None,
+        tree: vec![],
+        groups: vec![],
+        tree_closed: HashSet::new(),
+        tree_pick: None,
+        tree_scroll: 0,
+        tree_area: Rect::default(),
+        tree_wheel: 0.0,
+        tree_lit: vec![],
+        part_hover: None,
+        grip_hover: None,
+        hover_for: None,
+        icon: SystemCursorIcon::Default,
+        drag: Drag::Idle,
+        target: None,
+        guides: vec![],
+        cursor: None,
+        message,
+        issues: vec![],
+        previewing: None,
+        parts: 0,
+        open_ends: 0,
+        library: vec![],
+        preview: vec![],
+        average: HashMap::new(),
+        broken: BTreeMap::new(),
+        rev: 1,
+        shape_rev: 1,
+        boxes: BTreeMap::new(),
+        moved: None,
+        top_center: Vec2::ZERO,
+        top_zoom: 24.0,
+        eye: Vec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        speed: 8.0,
+        eye_placed: false,
+        fake_pointer: None,
+    };
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
+            ..default()
+        }))
+        .init_gizmo_group::<Overlay>()
+        .init_gizmo_group::<Thin>()
+        .insert_resource(ed)
+        .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
+        .insert_resource(AmbientLight { color: Color::WHITE, brightness: 350.0 })
+        .add_systems(Startup, setup)
+        .add_systems(Update, (drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse, check_level, sync_walls, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain())
+        .run();
+    0
+}
+
+fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut gizmos: ResMut<GizmoConfigStore>,
+    mut font_assets: ResMut<Assets<Font>>,
+    mut images: ResMut<Assets<Image>>,
+    mut ed: ResMut<Ed>,
+) {
+    let mut font = |bytes: &[u8]| font_assets.add(Font::try_from_bytes(bytes.to_vec()).expect("the built-in fonts are valid"));
+    let fonts = Fonts {
+        inter: font(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+        mono: font(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+        icons: font(include_bytes!("../assets/icons/FluentSystemIcons-Regular.ttf")),
+        icons_filled: font(include_bytes!("../assets/icons/FluentSystemIcons-Filled.ttf")),
+    };
+    gizmos.config_mut::<Overlay>().0.depth_bias = -1.0;
+    gizmos.config_mut::<Overlay>().0.line_width = 2.5;
+    gizmos.config_mut::<Thin>().0.depth_bias = -1.0;
+    gizmos.config_mut::<Thin>().0.line_width = 1.0;
+    gizmos.config_mut::<DefaultGizmoConfigGroup>().0.line_width = 1.0;
+    let wall = mats.add(StandardMaterial { base_color: Color::srgb(0.78, 0.76, 0.72), perceptual_roughness: 0.9, ..default() });
+    let picked = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.62, 0.25), perceptual_roughness: 0.9, ..default() });
+    let lit = mats.add(StandardMaterial { base_color: Color::srgb(0.90, 0.84, 0.70), perceptual_roughness: 0.9, ..default() });
+    commands.insert_resource(Look { wall, picked, lit, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
+    let (ask, asked) = channel::<String>();
+    let (tell, answers) = channel();
+    let level = ed.path.clone();
+    std::thread::spawn(move || {
+        for file in asked {
+            let picture = texture::load(&level, &file);
+            if tell.send((file, picture)).is_err() {
+                break;
+            }
+        }
+    });
+    commands.insert_resource(Library {
+        pictures: HashMap::new(),
+        materials: HashMap::new(),
+        missing: images.add(missing_image()),
+        version: 1,
+        stamps: HashMap::new(),
+        ask,
+        answers: Mutex::new(answers),
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(2000.0, 2000.0))),
+        MeshMaterial3d(mats.add(StandardMaterial { base_color: Color::srgb(0.075, 0.08, 0.09), perceptual_roughness: 1.0, ..default() })),
+        Transform::from_xyz(0.0, -0.02, 0.0),
+    ));
+    commands.spawn((
+        DirectionalLight { illuminance: 8000.0, shadows_enabled: true, ..default() },
+        Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    commands.spawn(Camera3d::default());
+    // the level's camera only covers the viewport, so the panels need a camera of their own.
+    // It's on another layer so it doesn't draw the viewport's lines over them.
+    commands.spawn((Camera2d, Camera { order: 1, clear_color: ClearColorConfig::None, ..default() }, IsDefaultUiCamera, RenderLayers::layer(1)));
+    // open on the level, not on an empty corner of the world
+    if let Some((lo, hi)) = ed.doc.bounds() {
+        ed.top_center = Vec2::new((lo[0] + hi[0]) as f32 / 2.0, (lo[1] + hi[1]) as f32 / 2.0);
+        ed.top_zoom = (((hi[1] - lo[1]).max((hi[0] - lo[0]) * 9.0 / 16.0)) as f32 * 1.4).max(24.0);
+    }
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(0.0),
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                height: Val::Px(TOOLBAR_HEIGHT),
+                padding: UiRect::horizontal(Val::Px(PAD_X)),
+                border: UiRect::bottom(Val::Px(1.0)),
+                column_gap: Val::Px(2.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(BAR),
+            BorderColor(EDGE),
+        ))
+        .with_children(|p| {
+            button(p, &fonts, Btn::Draw, "Draw Wall", None);
+            button(p, &fonts, Btn::Select, "Select", None);
+            divider(p);
+            button(p, &fonts, Btn::Snap, "Snap", None);
+            button(p, &fonts, Btn::Connect, "Join", None);
+            button(p, &fonts, Btn::Guides, "Guides", None);
+            button(p, &fonts, Btn::Grid, "Grid", None);
+            divider(p);
+            button(p, &fonts, Btn::Undo, "Undo", None);
+            button(p, &fonts, Btn::Redo, "Redo", None);
+            divider(p);
+            button(p, &fonts, Btn::Save, "Save", None);
+            p.spawn(Node { flex_grow: 1.0, ..default() });
+            button(p, &fonts, Btn::Flip, "3D View", Some(Field::FlipLabel));
+        });
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(TOOLBAR_HEIGHT),
+                right: Val::Px(0.0),
+                bottom: Val::Px(STATUS_HEIGHT),
+                width: Val::Px(PANEL_WIDTH),
+                border: UiRect::left(Val::Px(1.0)),
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor(EDGE),
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Node { height: Val::Px(ROW), flex_shrink: 0.0, padding: UiRect::horizontal(Val::Px(PAD_X)), align_items: AlignItems::Center, ..default() },
+                BackgroundColor(BAR),
+            ))
+            .with_children(|h| {
+                h.spawn((Text::new("Hierarchy"), fonts.inter(), TextColor(TEXT)));
+            });
+            p.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    min_height: Val::Px(ROW * 4.0),
+                    padding: UiRect::vertical(Val::Px(PAD_Y)),
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                TreeArea,
+            ))
+            .with_children(|t| {
+                for i in 0..TREE_ROWS {
+                    t.spawn((
+                        Button,
+                        Node { height: Val::Px(ROW), flex_shrink: 0.0, align_items: AlignItems::Center, padding: UiRect::horizontal(Val::Px(PAD_X)), display: Display::None, ..default() },
+                        BackgroundColor(Color::NONE),
+                        TreeRow(i),
+                    ))
+                    .with_children(|r| {
+                        r.spawn(Node { width: Val::Px(ICON_SIZE), flex_shrink: 0.0, justify_content: JustifyContent::Center, ..default() }).with_children(|c| {
+                            c.spawn((Text::new(""), fonts.icon(false), TextColor(TEXT_DIM), TreeText::Chevron(i)));
+                        });
+                        r.spawn(Node { width: Val::Px(ICON_SIZE + 6.0), flex_shrink: 0.0, justify_content: JustifyContent::Center, ..default() }).with_children(|c| {
+                            c.spawn((Text::new(""), fonts.icon(false), TextColor(TEXT), TreeText::Icon(i)));
+                        });
+                        r.spawn(Node { flex_grow: 1.0, margin: UiRect::left(Val::Px(4.0)), overflow: Overflow::clip(), ..default() }).with_children(|c| {
+                            c.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), TextLayout::new_with_no_wrap(), TreeText::Label(i)));
+                        });
+                        r.spawn((Text::new(""), fonts.mono(), TextColor(TEXT_DIM), TextLayout::new_with_no_wrap(), TreeText::Detail(i)));
+                    });
+                }
+            });
+            p.spawn((
+                Node { height: Val::Px(ROW), flex_shrink: 0.0, padding: UiRect::horizontal(Val::Px(PAD_X)), border: UiRect::top(Val::Px(1.0)), align_items: AlignItems::Center, ..default() },
+                BackgroundColor(BAR),
+                BorderColor(EDGE),
+            ))
+            .with_children(|h| {
+                h.spawn((Text::new("Properties"), fonts.inter(), TextColor(TEXT)));
+            });
+            p.spawn(Node { flex_shrink: 0.0, padding: UiRect::axes(Val::Px(PAD_X), Val::Px(PAD_Y)), flex_direction: FlexDirection::Column, ..default() })
+                .with_children(|c| {
+                    c.spawn((Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }, Show::NothingSelected))
+                        .with_children(|r| {
+                            r.spawn((Text::new("Nothing selected"), fonts.inter(), TextColor(TEXT_DIM)));
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Selected))
+                        .with_children(|w| {
+                            section(w, &fonts, "Wall");
+                            property(w, &fonts, "Length", Field::Length, None);
+                            property(w, &fonts, "Height", Field::Height, Some((Btn::Height(-1), Btn::Height(1))));
+                            property(w, &fonts, "Thickness", Field::Thickness, Some((Btn::Thickness(-1), Btn::Thickness(1))));
+                            property(w, &fonts, "Start", Field::Start, None);
+                            property(w, &fonts, "End", Field::End, None);
+                            property(w, &fonts, "Texture", Field::Texture, None);
+                            w.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Textured)).with_children(|t| {
+                                property(t, &fonts, "Tile Size", Field::Tile, Some((Btn::Tile(-1), Btn::Tile(1))));
+                                t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
+                                    button(r, &fonts, Btn::Fit, "Fit to Wall", None);
+                                    button(r, &fonts, Btn::ClearTexture, "Remove Texture", None);
+                                });
+                            });
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::Delete, "Delete Wall", None);
+                            });
+                        });
+                    section(c, &fonts, "Level");
+                    property(c, &fonts, "Walls", Field::Walls, None);
+                    property(c, &fonts, "Parts", Field::Parts, None);
+                    property(c, &fonts, "Open Ends", Field::OpenEnds, None);
+                    property(c, &fonts, "Join Range", Field::JoinRange, Some((Btn::JoinRange(-1), Btn::JoinRange(1))));
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Problems))
+                        .with_children(|w| {
+                            section(w, &fonts, "Problems");
+                            for i in 0..ISSUE_ROWS {
+                                w.spawn((
+                                    Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), display: Display::None, ..default() },
+                                    Show::Issue(i),
+                                ))
+                                .with_children(|r| {
+                                    r.spawn(Node { width: Val::Px(LABEL_WIDTH * 2.0 - 8.0), ..default() }).with_children(|l| {
+                                        l.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), Field::Issue(i)));
+                                    });
+                                    r.spawn(Node { flex_grow: 1.0, ..default() }).with_children(|v| {
+                                        v.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), Field::IssueSize(i)));
+                                    });
+                                    button(r, &fonts, Btn::Fix(i), "Fix", None);
+                                });
+                            }
+                            w.spawn((
+                                Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), display: Display::None, ..default() },
+                                Show::MoreIssues,
+                            ))
+                            .with_children(|r| {
+                                r.spawn((Text::new(""), fonts.inter(), TextColor(TEXT_DIM), Field::MoreIssues));
+                            });
+                        });
+                });
+        });
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(STATUS_HEIGHT),
+                left: Val::Px(0.0),
+                right: Val::Px(PANEL_WIDTH),
+                height: Val::Px(BROWSER_HEIGHT),
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            BackgroundColor(PANEL),
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(PAD_X)), align_items: AlignItems::Center, ..default() },
+                BackgroundColor(BAR),
+            ))
+            .with_children(|h| {
+                h.spawn((Text::new("Textures"), fonts.inter(), TextColor(TEXT)));
+                h.spawn(Node { flex_grow: 1.0, ..default() });
+                icon_button(h, &fonts, Btn::OpenTextures, icon::FOLDER_OPEN.0, "Open Folder");
+            });
+            p.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    padding: UiRect::axes(Val::Px(PAD_X), Val::Px(PAD_Y)),
+                    column_gap: Val::Px(2.0),
+                    overflow: Overflow::scroll_x(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                BrowserList,
+            ));
+        });
+
+    commands.spawn((
+        ImageNode { color: Color::srgba(1.0, 1.0, 1.0, 0.85), ..default() },
+        Node { position_type: PositionType::Absolute, width: Val::Px(GHOST), height: Val::Px(GHOST), display: Display::None, ..default() },
+        GlobalZIndex(10),
+        Ghost,
+    ));
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(0.0),
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                height: Val::Px(STATUS_HEIGHT),
+                padding: UiRect::horizontal(Val::Px(PAD_X)),
+                column_gap: Val::Px(16.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(ACCENT),
+        ))
+        .with_children(|p| {
+            p.spawn((Text::new("Ready"), fonts.inter(), TextColor(Color::WHITE), Field::Status));
+            p.spawn(Node { flex_grow: 1.0, ..default() });
+            p.spawn((Text::new(""), fonts.mono(), TextColor(Color::WHITE), Field::Measure));
+            p.spawn((Text::new(""), fonts.mono(), TextColor(Color::WHITE), Field::Cursor));
+        });
+    commands.insert_resource(fonts);
+}
+
+/// The heading of a group of rows in the panel.
+fn section(p: &mut ChildBuilder, fonts: &Fonts, name: &str) {
+    p.spawn((
+        Node { height: Val::Px(ROW), margin: UiRect::top(Val::Px(PAD_Y)), padding: UiRect::horizontal(Val::Px(PAD_X)), align_items: AlignItems::Center, ..default() },
+        BackgroundColor(SECTION),
+    ))
+    .with_children(|h| {
+        h.spawn((Text::new(name), fonts.inter(), TextColor(Color::WHITE)));
+    });
+}
+
+/// The thin line between groups of toolbar buttons.
+fn divider(p: &mut ChildBuilder) {
+    p.spawn((
+        Node { width: Val::Px(1.0), height: Val::Px(16.0), margin: UiRect::horizontal(Val::Px(5.0)), ..default() },
+        BackgroundColor(DIVIDER),
+    ));
+}
+
+/// A flat button: no outline, and no background until it's on or under the pointer.
+fn button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, label: &str, field: Option<Field>) {
+    p.spawn((
+        Button,
+        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), align_items: AlignItems::Center, ..default() },
+        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        BackgroundColor(Color::NONE),
+        btn,
+    ))
+    .with_children(|b| {
+        let mut text = b.spawn((Text::new(label), fonts.inter(), TextColor(TEXT)));
+        if let Some(field) = field {
+            text.insert(field);
+        }
+    });
+}
+
+/// A button with an icon before its words.
+fn icon_button(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, glyph: char, label: &str) {
+    p.spawn((
+        Button,
+        Node { height: Val::Px(ROW), padding: UiRect::horizontal(Val::Px(8.0)), column_gap: Val::Px(5.0), align_items: AlignItems::Center, ..default() },
+        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        BackgroundColor(Color::NONE),
+        btn,
+    ))
+    .with_children(|b| {
+        b.spawn((Text::new(glyph.to_string()), fonts.icon(false), TextColor(TEXT)));
+        b.spawn((Text::new(label), fonts.inter(), TextColor(TEXT)));
+    });
+}
+
+/// One row of the property grid: a name, a value, and optionally - and + buttons.
+fn property(p: &mut ChildBuilder, fonts: &Fonts, name: &str, field: Field, steps: Option<(Btn, Btn)>) {
+    p.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), ..default() })
+        .with_children(|r| {
+            r.spawn(Node { width: Val::Px(LABEL_WIDTH), ..default() }).with_children(|l| {
+                l.spawn((Text::new(name), fonts.inter(), TextColor(TEXT)));
+            });
+            r.spawn(Node { flex_grow: 1.0, ..default() }).with_children(|v| {
+                v.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), field));
+            });
+            if let Some((less, more)) = steps {
+                stepper(r, fonts, less, "\u{2212}");
+                stepper(r, fonts, more, "+");
+            }
+        });
+}
+
+fn stepper(p: &mut ChildBuilder, fonts: &Fonts, btn: Btn, label: &str) {
+    p.spawn((
+        Button,
+        Node { width: Val::Px(18.0), height: Val::Px(18.0), margin: UiRect::left(Val::Px(2.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+        BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+        BackgroundColor(CONTROL),
+        btn,
+    ))
+    .with_children(|b| {
+        b.spawn((Text::new(label), fonts.inter(), TextColor(TEXT)));
+    });
+}
+
+fn change_selected(ed: &mut Ed, f: impl FnOnce(&mut Wall)) {
+    let Some(id) = ed.selected else { return };
+    ed.edit(|doc| {
+        if let Some(w) = doc.walls.get_mut(&id) {
+            f(w);
+        }
+    });
+}
+
+fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Interaction>>, all: Query<(&Interaction, &Btn)>) {
+    let ed = &mut *ed;
+    let settings = ed.set;
+    ed.previewing = all.iter().find_map(|(i, b)| match b {
+        Btn::Fix(n) if *i != Interaction::None => Some(*n),
+        _ => None,
+    });
+    for (i, btn) in &pressed {
+        if *i != Interaction::Pressed {
+            continue;
+        }
+        match *btn {
+            Btn::Draw => ed.tool = Tool::Draw,
+            Btn::Select => ed.tool = Tool::Select,
+            Btn::Snap => ed.set.grid_snap = !ed.set.grid_snap,
+            Btn::Connect => ed.set.connect = !ed.set.connect,
+            Btn::Guides => ed.set.guides = !ed.set.guides,
+            Btn::Grid => ed.set.show_grid = !ed.set.show_grid,
+            Btn::Undo => ed.undo(),
+            Btn::Redo => ed.redo(),
+            Btn::Save => ed.save(),
+            Btn::Flip => ed.flip(),
+            Btn::Height(d) => change_selected(ed, |w| w.height = (w.height + d as f64 * HEIGHT_STEP).max(MIN_HEIGHT)),
+            Btn::Thickness(d) => change_selected(ed, |w| w.thickness = (w.thickness + d as f64 * THICKNESS_STEP).max(MIN_THICKNESS)),
+            Btn::JoinRange(d) => {
+                let range = ed.set.join_range + d as f64 * JOIN_STEP;
+                ed.set.join_range = ((range / JOIN_STEP).round() * JOIN_STEP).clamp(MIN_JOIN, MAX_JOIN);
+            }
+            Btn::Fix(n) => {
+                if let Some(issue) = ed.issues.get(n).cloned() {
+                    ed.edit(|doc| doc.repair(&issue.fix));
+                }
+            }
+            Btn::Delete => {
+                if let Some(id) = ed.selected {
+                    ed.edit(|doc| doc.delete_wall(id));
+                }
+            }
+            Btn::Texture(index) => {
+                if !ed.dragging() {
+                    ed.drag = Drag::Texture { index };
+                    ed.target = None;
+                    ed.message.clear();
+                    ed.touch();
+                }
+            }
+            Btn::Tile(d) => change_selected(ed, |w| {
+                if let Some(s) = &mut w.surface {
+                    s.tile = (s.tile + d as f64 * TILE_STEP).clamp(MIN_TILE, MAX_TILE);
+                }
+            }),
+            Btn::Fit => change_selected(ed, |w| {
+                if let Some(s) = &mut w.surface {
+                    s.fit = !s.fit;
+                }
+            }),
+            Btn::ClearTexture => change_selected(ed, |w| w.surface = None),
+            Btn::OpenTextures => ed.open_textures(),
+        }
+    }
+    if ed.set != settings {
+        ed.save_settings();
+    }
+}
+
+fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
+    let ed = &mut *ed;
+    let ctrl = input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if input.just_pressed(KeyCode::Tab) {
+        ed.flip();
+    }
+    if ctrl && input.just_pressed(KeyCode::KeyS) {
+        ed.save();
+    }
+    if ctrl && input.just_pressed(KeyCode::KeyZ) {
+        if shift {
+            ed.redo();
+        } else {
+            ed.undo();
+        }
+    }
+    if ctrl && input.just_pressed(KeyCode::KeyY) {
+        ed.redo();
+    }
+    if input.just_pressed(KeyCode::KeyF) && !ctrl {
+        if let Some(id) = ed.selected {
+            ed.frame(id);
+        }
+    }
+    if input.just_pressed(KeyCode::Escape) {
+        if ed.dragging() {
+            ed.cancel_drag();
+        } else {
+            ed.selected = None;
+            ed.touch();
+        }
+    }
+    if input.any_just_pressed([KeyCode::Delete, KeyCode::Backspace]) && !ed.dragging() {
+        if let Some(id) = ed.selected {
+            ed.edit(|doc| doc.delete_wall(id));
+        }
+    }
+}
+
+/// Moving around: never touches the level.
+fn navigate(
+    mut ed: ResMut<Ed>,
+    input: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut motion: EventReader<MouseMotion>,
+    mut wheel: EventReader<MouseWheel>,
+    time: Res<Time>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut thumbnails: Query<&mut ScrollPosition, With<BrowserList>>,
+) {
+    let ed = &mut *ed;
+    let moved: Vec2 = motion.read().map(|m| m.delta).sum();
+    let mut scroll: f32 = wheel.read().map(|w| w.y.signum()).sum();
+    let Ok(window) = windows.get_single() else { return };
+    // over the texture browser, the wheel goes through the thumbnails
+    let top_of_browser = window.height() - STATUS_HEIGHT - BROWSER_HEIGHT;
+    if window.cursor_position().is_some_and(|c| c.y >= top_of_browser && c.x < window.width() - PANEL_WIDTH) {
+        for mut list in &mut thumbnails {
+            list.offset_x -= scroll * THUMB_WIDTH;
+        }
+        scroll = 0.0;
+    }
+    if let Some(c) = window.cursor_position().filter(|c| c.x >= window.width() - PANEL_WIDTH) {
+        if ed.tree_area.contains(c) {
+            ed.tree_wheel += scroll;
+        }
+        scroll = 0.0;
+    }
+    match ed.view {
+        View::Top => {
+            let view = view_rect(window);
+            let per_pixel = ed.top_zoom / view.height();
+            if buttons.any_pressed([MouseButton::Right, MouseButton::Middle]) {
+                ed.top_center -= moved * per_pixel;
+            }
+            if scroll != 0.0 {
+                let zoom = (ed.top_zoom * 0.88f32.powf(scroll)).clamp(4.0, 400.0);
+                // the spot under the pointer stays under the pointer
+                if let Some(c) = window.cursor_position() {
+                    let from_middle = (c - view.center()) * per_pixel;
+                    ed.top_center += from_middle * (1.0 - zoom / ed.top_zoom);
+                }
+                ed.top_zoom = zoom;
+            }
+        }
+        View::Walk => {
+            if buttons.pressed(MouseButton::Right) {
+                ed.yaw -= moved.x * 0.0035;
+                ed.pitch = (ed.pitch - moved.y * 0.0035).clamp(-1.54, 1.54);
+            }
+            if scroll != 0.0 {
+                ed.speed = (ed.speed * 1.2f32.powf(scroll)).clamp(1.0, 80.0);
+                ed.message = format!("Move speed {:.0}", ed.speed);
+            }
+            // Ctrl+S is saving, not walking backwards
+            if !input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
+                let turn = Quat::from_euler(EulerRot::YXZ, ed.yaw, ed.pitch, 0.0);
+                let mut go = Vec3::ZERO;
+                for (key, dir) in [(KeyCode::KeyW, Vec3::NEG_Z), (KeyCode::KeyS, Vec3::Z), (KeyCode::KeyA, Vec3::NEG_X), (KeyCode::KeyD, Vec3::X)] {
+                    if input.pressed(key) {
+                        go += turn * dir;
+                    }
+                }
+                ed.eye += go.normalize_or_zero() * ed.speed * time.delta_secs();
+            }
+        }
+    }
+}
+
+/// A selected wall's handles and where they are.
+fn grips(doc: &Level, id: u64) -> Vec<(Grip, Vec3)> {
+    let (Some(w), Some((a, b))) = (doc.walls.get(&id), doc.ends(id)) else { return vec![] };
+    let len = doc.length(id).max(1e-9);
+    let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let out = w.thickness / 2.0 + SIDE_GAP;
+    let side = [mid[0] - (b[1] - a[1]) / len * out, mid[1] + (b[0] - a[0]) / len * out];
+    let at = |p: P, y: f64| Vec3::new(p[0] as f32, y as f32, p[1] as f32);
+    vec![(Grip::EndA, at(a, 0.02)), (Grip::EndB, at(b, 0.02)), (Grip::Side, at(side, 0.02))]
+}
+
+/// Where a selected wall's gizmo sits, and its unit of size.
+fn gizmo_at(doc: &Level, id: u64, eye: Vec3) -> Option<(Vec3, f32)> {
+    let (w, (a, b)) = (doc.walls.get(&id)?, doc.ends(id)?);
+    let center = Vec3::new((a[0] + b[0]) as f32 / 2.0, w.height as f32 / 2.0, (a[1] + b[1]) as f32 / 2.0);
+    Some((center, center.distance(eye) * GIZMO_SCALE))
+}
+
+/// The middle of one of the gizmo's small squares.
+fn plane_center(part: Part, center: Vec3, size: f32) -> Vec3 {
+    center + part.mask() * PLANE_AT * size
+}
+
+fn ring_point(center: Vec3, size: f32, angle: f32) -> Vec3 {
+    center + Vec3::new(angle.cos(), 0.0, angle.sin()) * RING_RADIUS * size
+}
+
+fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let d = b - a;
+    let t = ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    p.distance(a + d * t)
+}
+
+/// The piece of the gizmo under the pointer. Small squares win, then arrows, then the ring.
+fn part_under(cam: &Camera, cam_at: &GlobalTransform, center: Vec3, size: f32, c: Vec2) -> Option<Part> {
+    let on_screen = |p: Vec3| cam.world_to_viewport(cam_at, p).ok();
+    for part in [Part::PlaneXZ, Part::PlaneXY, Part::PlaneZY] {
+        if on_screen(plane_center(part, center, size)).is_some_and(|p| p.distance(c) <= PART_REACH + 3.0) {
+            return Some(part);
+        }
+    }
+    for part in [Part::X, Part::Y, Part::Z] {
+        let (from, to) = (on_screen(center + part.mask() * size * 0.3), on_screen(center + part.mask() * size * ARROW_LENGTH));
+        if from.zip(to).is_some_and(|(a, b)| segment_distance(c, a, b) <= PART_REACH) {
+            return Some(part);
+        }
+    }
+    const STEPS: usize = 64;
+    let ring: Vec<Vec2> = (0..=STEPS).filter_map(|i| on_screen(ring_point(center, size, i as f32 / STEPS as f32 * std::f32::consts::TAU))).collect();
+    ring.windows(2).any(|s| segment_distance(c, s[0], s[1]) <= PART_REACH).then_some(Part::Turn)
+}
+
+/// The world point a piece of the gizmo is being dragged to: the nearest point on its line, or
+/// where the pointer meets its flat surface.
+fn part_point(part: Part, center: Vec3, ray: Ray3d) -> Option<Vec3> {
+    let (from, dir) = (ray.origin, *ray.direction);
+    if matches!(part, Part::X | Part::Y | Part::Z) {
+        let axis = part.mask();
+        let (along, to_line) = (axis.dot(dir), center - from);
+        let denominator = 1.0 - along * along;
+        // looking straight down the arrow, the pointer can't say how far along it is
+        if denominator < 1e-3 {
+            return None;
+        }
+        let t = (along * dir.dot(to_line) - axis.dot(to_line)) / denominator;
+        return Some(center + axis * t);
+    }
+    let normal = Vec3::ONE - part.mask();
+    let facing = dir.dot(normal);
+    let t = (center - from).dot(normal) / facing;
+    (facing.abs() > 1e-3 && t > 0.0).then(|| from + dir * t)
+}
+
+fn angle_around(center: Vec3, p: Vec3) -> f32 {
+    (p.z - center.z).atan2(p.x - center.x)
+}
+
+fn distance_to_line(p: P, a: P, b: P) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len = d[0].hypot(d[1]).max(1e-9);
+    ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() / len
+}
+
+fn step(x: f64, by: f64) -> f64 {
+    (x / by).round() * by
+}
+
+/// Everything the left mouse button does in the viewport. The order is the input priority:
+/// the camera, then handles, then walls, then empty ground.
+fn mouse(
+    mut ed: ResMut<Ed>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    input: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) {
+    let ed = &mut *ed;
+    let (Ok(window), Ok((cam, cam_at))) = (windows.get_single(), cams.get_single()) else { return };
+    let view = view_rect(window);
+    let free = input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let rules = ed.rules(free);
+    // the pointer as the camera sees it: measured from the viewport's corner
+    let pointer = ed.fake_pointer.or(window.cursor_position().map(|c| c - view.min));
+    let in_view = pointer.is_some_and(|c| Rect::from_corners(Vec2::ZERO, view.size()).contains(c));
+    let per_pixel = ed.top_zoom / view.height();
+    let ray = pointer.and_then(|c| cam.viewport_to_world(cam_at, c).ok());
+    let ground = ray.and_then(|r| {
+        let t = -r.origin.y / r.direction.y;
+        (r.direction.y.abs() > 1e-5 && t > 0.0).then(|| {
+            let p = r.origin + *r.direction * t;
+            [p.x as f64, p.z as f64]
+        })
+    });
+    ed.cursor = ground;
+    ed.guides.clear();
+    let reach = (ed.set.guides && !free).then_some(match ed.view {
+        View::Top => ((GUIDE_PIXELS * per_pixel) as f64).min(GUIDE_MAX),
+        View::Walk => GUIDE_3D,
+    });
+
+    // a drag in progress
+    match ed.drag {
+        Drag::Idle => {}
+        Drag::Draw { start } => {
+            if let Some(g) = ground {
+                let from = ed.doc.point_of(start);
+                ed.target = Some(ed.place(g, rules, &[], &[from], reach));
+            }
+        }
+        Drag::Vertex { v, .. } => {
+            if let Some(g) = ground {
+                let others: Vec<P> = ed
+                    .doc
+                    .walls_at(v)
+                    .iter()
+                    .filter_map(|id| ed.doc.walls.get(id))
+                    .filter_map(|w| ed.doc.verts.get(if w.a == v { &w.b } else { &w.a }).copied())
+                    .collect();
+                let snap = ed.place(g, rules, &[v], &others, reach);
+                let p = ed.doc.point_of(snap);
+                ed.doc.move_vertex(v, p);
+                ed.drag = Drag::Vertex { v, snap };
+                ed.target = Some(snap);
+                ed.moved(&[v], &[]);
+            }
+        }
+        Drag::Wall { id, grab, a, b } => {
+            if let (Some(g), Some(w)) = (ground, ed.doc.walls.get(&id).cloned()) {
+                let mut d = [g[0] - grab[0], g[1] - grab[1]];
+                if rules.grid {
+                    d = [(a[0] + d[0]).round() - a[0], (a[1] + d[1]).round() - a[1]];
+                }
+                let d = ed.line_up_move(&w, [a, b], d, rules, reach);
+                ed.doc.move_vertex(w.a, [a[0] + d[0], a[1] + d[1]]);
+                ed.doc.move_vertex(w.b, [b[0] + d[0], b[1] + d[1]]);
+                ed.moved(&[w.a, w.b], &[]);
+            }
+        }
+        Drag::Part { id, part, center, grab, a, b, height } => {
+            let now = ray.and_then(|r| part_point(part, center, r));
+            if let (Some(now), Some(w)) = (now, ed.doc.walls.get(&id).cloned()) {
+                let (mask, moved) = (part.mask(), now - grab);
+                let along = |i: usize, by: f32| {
+                    let by = by as f64;
+                    let end = if i == 0 { a[0] } else { a[1] };
+                    if rules.grid { (end + by).round() - end } else { by }
+                };
+                let d = [if mask.x != 0.0 { along(0, moved.x) } else { 0.0 }, if mask.z != 0.0 { along(1, moved.z) } else { 0.0 }];
+                let d = if part == Part::PlaneXZ { ed.line_up_move(&w, [a, b], d, rules, reach) } else { d };
+                ed.doc.move_vertex(w.a, [a[0] + d[0], a[1] + d[1]]);
+                ed.doc.move_vertex(w.b, [b[0] + d[0], b[1] + d[1]]);
+                if mask.y != 0.0 {
+                    let h = height + moved.y as f64;
+                    let h = if free { h } else { step(h, HEIGHT_STEP) };
+                    if let Some(w) = ed.doc.walls.get_mut(&id) {
+                        w.height = h.max(MIN_HEIGHT);
+                    }
+                }
+                ed.moved(&[w.a, w.b], &[id]);
+            }
+        }
+        Drag::Turn { id, center, grab, a, b, .. } => {
+            let now = ray.and_then(|r| part_point(Part::Turn, center, r));
+            if let (Some(now), Some(w)) = (now, ed.doc.walls.get(&id).cloned()) {
+                let degrees = (angle_around(center, now) - grab).to_degrees() as f64;
+                let degrees = if rules.grid { step(degrees, TURN_STEP) } else { degrees };
+                let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                ed.doc.move_vertex(w.a, turned(a, mid, degrees));
+                ed.doc.move_vertex(w.b, turned(b, mid, degrees));
+                ed.drag = Drag::Turn { id, center, grab, a, b, degrees };
+                ed.moved(&[w.a, w.b], &[]);
+            }
+        }
+        Drag::Thickness { id } => {
+            if let (Some(g), Some((a, b))) = (ground, ed.doc.ends(id)) {
+                let t = (distance_to_line(g, a, b) - SIDE_GAP) * 2.0;
+                let t = if free { t } else { step(t, THICKNESS_STEP) };
+                if let Some(w) = ed.doc.walls.get_mut(&id) {
+                    w.thickness = t.max(MIN_THICKNESS);
+                }
+                ed.moved(&[], &[id]);
+            }
+        }
+        Drag::Texture { .. } => {}
+    }
+
+    // letting go finishes the operation as one undo step
+    if buttons.just_released(MouseButton::Left) && ed.dragging() {
+        let drag = std::mem::replace(&mut ed.drag, Drag::Idle);
+        match drag {
+            Drag::Draw { start } => {
+                if let Some(end) = ed.target {
+                    let added = ed.doc.add_wall(start, end, DEFAULT_HEIGHT, DEFAULT_THICKNESS);
+                    // a click that drew nothing can still pick a wall
+                    if added.is_none() {
+                        if let Some(g) = ground {
+                            ed.selected = ed.doc.pick_ground(g, (PICK_REACH * per_pixel) as f64);
+                        }
+                    }
+                }
+            }
+            Drag::Vertex { v, snap } => ed.doc.attach(v, snap),
+            Drag::Texture { index } => ed.drop_texture(index, in_view, input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
+            _ => {}
+        }
+        ed.target = None;
+        if let Some(before) = ed.before.take() {
+            ed.finish(before);
+        }
+    }
+
+    if !ed.dragging() {
+        ed.target = match (ed.view, ed.tool, ground) {
+            (View::Top, Tool::Draw, Some(g)) if in_view => Some(ed.place(g, rules, &[], &[], reach)),
+            _ => None,
+        };
+    }
+
+    // what's under the pointer, worked out only when that could have changed
+    let painting = matches!(ed.drag, Drag::Texture { .. });
+    let looking = in_view && (painting || !ed.dragging()) && !buttons.pressed(MouseButton::Right);
+    let spot = pointer.filter(|_| looking).map(|c| (c, ed.rev, cam_at.translation(), ed.top_zoom));
+    // a click always goes by what's under the pointer right now
+    if spot != ed.hover_for || buttons.just_pressed(MouseButton::Left) {
+        ed.hover_for = spot;
+        let (mut part, mut grip, mut wall) = (None, None, None);
+        if let Some((c, ..)) = spot {
+            let handles = ed.selected.filter(|_| !painting);
+            let gizmo = handles.filter(|_| ed.view == View::Walk).and_then(|id| gizmo_at(&ed.doc, id, ed.eye));
+            part = gizmo.and_then(|(center, size)| part_under(cam, cam_at, center, size, c));
+            grip = handles.filter(|_| part.is_none()).and_then(|id| {
+                grips(&ed.doc, id)
+                    .into_iter()
+                    .filter_map(|(g, at)| Some((g, cam.world_to_viewport(cam_at, at).ok()?.distance(c))))
+                    .filter(|x| x.1 <= GRIP_REACH)
+                    .min_by(|x, y| x.1.total_cmp(&y.1))
+                    .map(|x| x.0)
+            });
+            if part.is_none() && grip.is_none() {
+                wall = match ed.view {
+                    View::Top if ed.tool == Tool::Draw && !painting => None,
+                    View::Top => ground.and_then(|g| ed.doc.pick_ground(g, (PICK_REACH * per_pixel) as f64)),
+                    View::Walk => ray.and_then(|r| {
+                        let (o, d) = (r.origin, *r.direction);
+                        Level::ray_into(&ed.boxes, [o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64]).map(|x| x.0)
+                    }),
+                };
+            }
+        }
+        (ed.part_hover, ed.grip_hover) = (part, grip);
+        if ed.hover != wall {
+            ed.hover = wall;
+            ed.relight();
+            ed.hover_for = spot.map(|(c, _, at, zoom)| (c, ed.rev, at, zoom));
+        }
+    }
+    // while a texture is held, the walls it would land on show it
+    let preview = match ed.hover.filter(|_| painting) {
+        Some(id) if input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) => ed.doc.region(id),
+        Some(id) => vec![id],
+        None => vec![],
+    };
+    if preview != ed.preview {
+        ed.preview = preview;
+        ed.relight();
+    }
+    ed.icon = if painting && in_view && ed.hover.is_none() {
+        SystemCursorIcon::NotAllowed
+    } else if ed.dragging() {
+        SystemCursorIcon::Grabbing
+    } else if !in_view {
+        SystemCursorIcon::Default
+    } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
+        SystemCursorIcon::Grab
+    } else if ed.view == View::Top && ed.tool == Tool::Draw {
+        SystemCursorIcon::Crosshair
+    } else if ed.hover.is_some() {
+        SystemCursorIcon::Move
+    } else {
+        SystemCursorIcon::Default
+    };
+
+    if !buttons.just_pressed(MouseButton::Left) || !in_view || buttons.pressed(MouseButton::Right) || ed.dragging() {
+        return;
+    }
+
+    if let (Some(part), Some(id), Some(r)) = (ed.part_hover, ed.selected, ray) {
+        let (Some((center, _)), Some((a, b)), Some(w)) = (gizmo_at(&ed.doc, id, ed.eye), ed.doc.ends(id), ed.doc.walls.get(&id)) else { return };
+        let height = w.height;
+        let Some(grab) = part_point(part, center, r) else { return };
+        ed.before = Some(ed.doc.clone());
+        ed.drag = match part {
+            Part::Turn => Drag::Turn { id, center, grab: angle_around(center, grab), a, b, degrees: 0.0 },
+            _ => Drag::Part { id, part, center, grab, a, b, height },
+        };
+        ed.touch();
+        return;
+    }
+
+    if let (Some(grip), Some(id)) = (ed.grip_hover, ed.selected) {
+        let Some(w) = ed.doc.walls.get(&id).cloned() else { return };
+        let end = |v: u64| Drag::Vertex { v, snap: Snap::Vertex(v) };
+        ed.before = Some(ed.doc.clone());
+        ed.drag = match grip {
+            Grip::EndA => end(w.a),
+            Grip::EndB => end(w.b),
+            Grip::Side => Drag::Thickness { id },
+        };
+        ed.touch();
+        return;
+    }
+
+    if ed.view == View::Top && ed.tool == Tool::Draw {
+        if let Some(g) = ground {
+            ed.before = Some(ed.doc.clone());
+            ed.selected = None;
+            let start = ed.place(g, rules, &[], &[], reach);
+            ed.target = Some(start);
+            ed.drag = Drag::Draw { start };
+            ed.touch();
+        }
+        return;
+    }
+
+    let hit = ed.hover;
+    ed.selected = hit;
+    ed.touch();
+    if let (Some(id), Some(g)) = (hit, ground) {
+        if let Some((a, b)) = ed.doc.ends(id) {
+            ed.before = Some(ed.doc.clone());
+            ed.drag = Drag::Wall { id, grab: g, a, b };
+        }
+    }
+}
+
+/// Keeps the list of problems up to date. It waits for a drag to end, so a wall passing through
+/// another on its way somewhere isn't called a mistake.
+fn check_level(mut ed: ResMut<Ed>, mut seen: Local<Option<(u64, f64, usize)>>) {
+    let now = (ed.shape_rev, ed.set.join_range, ed.broken.len());
+    if ed.dragging() || *seen == Some(now) {
+        return;
+    }
+    let range = now.1;
+    ed.issues = ed.doc.check(range);
+    for file in ed.doc.textures() {
+        let Some(why) = ed.broken.get(&file) else { continue };
+        let what = if why == THE_FILE_IS_GONE { "Missing" } else { "Bad" };
+        let name: String = texture::short_name(&file).chars().take(12).collect();
+        let on = ed.doc.walls.iter().find(|(_, w)| w.surface.as_ref().is_some_and(|s| s.file == file));
+        let Some((a, b)) = on.and_then(|(id, _)| ed.doc.ends(*id)) else { continue };
+        let at = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let issue = Issue { what: format!("{} {}", what, name), size: None, at, to: None, fix: Fix::ClearTexture(file) };
+        ed.issues.push(issue);
+    }
+    ed.parts = ed.doc.parts();
+    ed.open_ends = ed.doc.open_ends();
+    *seen = Some(now);
+}
+
+/// Keeps the texture browser's list up to date, brings in pictures dropped on the window, and
+/// collects the pictures that have finished being read.
+fn load_textures(
+    mut ed: ResMut<Ed>,
+    mut library: ResMut<Library>,
+    mut images: ResMut<Assets<Image>>,
+    mut dropped: EventReader<FileDragAndDrop>,
+    time: Res<Time>,
+    mut waited: Local<f32>,
+    mut seen: Local<u64>,
+) {
+    let (ed, library) = (&mut *ed, &mut *library);
+    *waited += time.delta_secs();
+    let mut look_again = ed.library.is_empty() || *waited >= RESCAN;
+    for event in dropped.read() {
+        let FileDragAndDrop::DroppedFile { path_buf, .. } = event else { continue };
+        let name = path_buf.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+        ed.message = match texture::import(path_buf, &ed.path) {
+            Ok(_) => format!("Imported {}", name),
+            Err(why) => format!("Couldn't import {}: {}", name, why),
+        };
+        look_again = true;
+    }
+    // the list stays put while a place in it is being dragged
+    if look_again && !ed.dragging() {
+        *waited = 0.0;
+        let list = texture::scan(&ed.path);
+        if list != ed.library {
+            ed.library = list;
+        }
+        // a texture that was missing may have turned up
+        let path = &ed.path;
+        let back: Vec<String> = ed.broken.iter().filter(|(file, why)| *why == THE_FILE_IS_GONE && texture::full_path(path, file).exists()).map(|x| x.0.clone()).collect();
+        // and pictures that were saved again are read again (hot reload)
+        let changed = library.stamps.iter().filter(|(file, at)| **at != changed_at(&texture::full_path(path, file))).map(|x| x.0.clone());
+        let back: Vec<String> = back.into_iter().chain(changed).collect();
+        for file in back {
+            ed.broken.remove(&file);
+            library.pictures.remove(&file);
+            library.stamps.remove(&file);
+            library.materials.retain(|key, _| key.0 != file);
+        }
+        ed.look_at_disk();
+    }
+    if look_again || *seen != ed.rev {
+        *seen = ed.rev;
+        // what's on the walls comes first
+        for file in ed.doc.textures().iter().chain(&ed.library) {
+            if !library.pictures.contains_key(file) {
+                library.stamps.insert(file.clone(), changed_at(&texture::full_path(&ed.path, file)));
+                library.pictures.insert(file.clone(), Picture::Waiting);
+                let _ = library.ask.send(file.clone());
+            }
+        }
+    }
+    let Ok(answers) = library.answers.lock() else { return };
+    let arrived: Vec<_> = answers.try_iter().collect();
+    drop(answers);
+    for (file, picture) in arrived {
+        let now = match picture {
+            Ok(d) => {
+                ed.average.insert(file.clone(), d.average);
+                Picture::Ready { tiled: images.add(surface_image(&d, false)), fitted: None }
+            }
+            Err(why) => {
+                ed.broken.insert(file.clone(), why);
+                Picture::Broken
+            }
+        };
+        library.pictures.insert(file, now);
+        library.version += 1;
+        ed.touch();
+    }
+}
+
+/// The hierarchy's lines: the level, a folder for each group of joined walls, and their walls.
+fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
+    let open = |item: Item| !ed.tree_closed.contains(&item);
+    let name = ed.path.file_name().map_or("Level".to_string(), |n| n.to_string_lossy().to_string());
+    let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: (!ed.groups.is_empty()).then(|| open(Item::Level)) }];
+    if !open(Item::Level) {
+        return out;
+    }
+    for (n, walls) in ed.groups.iter().enumerate() {
+        let item = Item::Part(walls[0]);
+        out.push(TreeLine { depth: 1, item, label: format!("Part {}", n + 1), detail: walls.len().to_string(), open: Some(open(item)) });
+        if open(item) {
+            for id in walls {
+                let detail = ed.doc.walls.get(id).and_then(|w| w.surface.as_ref()).map_or(String::new(), |s| texture::short_name(&s.file));
+                out.push(TreeLine { depth: 2, item: Item::Wall(*id), label: format!("Wall {}", id), detail, open: None });
+            }
+        }
+    }
+    out
+}
+
+/// The walls an item in the hierarchy stands for.
+fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
+    match item {
+        Item::Level => vec![],
+        Item::Wall(id) => vec![id],
+        Item::Part(first) => ed.groups.iter().find(|g| g[0] == first).cloned().unwrap_or_default(),
+    }
+}
+
+/// The hierarchy on the right: everything in the level as a tree, kept in step with both views.
+/// Clicking a wall selects it, clicking a folder opens or closes it, double-clicking a wall
+/// brings it into view, and pointing at a line lights up its walls.
+#[allow(clippy::too_many_arguments)]
+fn hierarchy(
+    mut ed: ResMut<Ed>,
+    fonts: Res<Fonts>,
+    time: Res<Time>,
+    area: Query<(&ComputedNode, &GlobalTransform), With<TreeArea>>,
+    mut rows: Query<(&TreeRow, &Interaction, &mut Node, &mut BackgroundColor)>,
+    pressed: Query<(&TreeRow, &Interaction), Changed<Interaction>>,
+    mut texts: Query<(&TreeText, &mut Text, &mut TextFont, &mut TextColor)>,
+    mut built: Local<Option<(u64, u64)>>,
+    mut opened: Local<u64>,
+    mut shown: Local<Vec<String>>,
+    mut followed: Local<Option<u64>>,
+    mut last_click: Local<(f32, Option<Item>)>,
+) {
+    let ed = &mut *ed;
+    let Ok((node, at)) = area.get_single() else { return };
+    let scale = node.inverse_scale_factor();
+    ed.tree_area = Rect::from_center_size(at.translation().truncate() * scale, node.size() * scale);
+    let fits = (((ed.tree_area.height() - PAD_Y * 2.0) / ROW).floor().max(1.0) as usize).min(TREE_ROWS);
+    let rebuild = |ed: &mut Ed, built: &mut Option<(u64, u64)>, opened: u64| {
+        // not while a drag reshapes the level every frame: the tree follows when it's let go
+        if *built != Some((ed.shape_rev, opened)) && (!ed.dragging() || built.is_none()) {
+            if built.is_none_or(|b| b.0 != ed.shape_rev) {
+                ed.groups = ed.doc.groups();
+            }
+            ed.tree = tree_lines(ed);
+            *built = Some((ed.shape_rev, opened));
+            if ed.tree_pick.is_some_and(|item| !ed.tree.iter().any(|l| l.item == item)) {
+                ed.tree_pick = None;
+            }
+        }
+    };
+    rebuild(ed, &mut built, *opened);
+
+    // a wall picked in a view opens its folder and comes into sight
+    if ed.selected != *followed {
+        *followed = ed.selected;
+        if let Some(id) = ed.selected {
+            ed.tree_pick = None;
+            let part = ed.groups.iter().find(|g| g.binary_search(&id).is_ok()).map(|g| Item::Part(g[0]));
+            let mut changed = ed.tree_closed.remove(&Item::Level);
+            if let Some(part) = part {
+                changed |= ed.tree_closed.remove(&part);
+            }
+            if changed {
+                *opened += 1;
+                rebuild(ed, &mut built, *opened);
+            }
+            if let Some(n) = ed.tree.iter().position(|l| l.item == Item::Wall(id)) {
+                if n < ed.tree_scroll {
+                    ed.tree_scroll = n;
+                } else if n >= ed.tree_scroll + fits {
+                    ed.tree_scroll = n + 1 - fits;
+                }
+            }
+        }
+    }
+
+    // clicks
+    for (row, interaction) in &pressed {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        let Some(line) = ed.tree.get(ed.tree_scroll + row.0).cloned() else { continue };
+        let now = time.elapsed_secs();
+        let double = last_click.1 == Some(line.item) && now - last_click.0 < DOUBLE_CLICK;
+        *last_click = (now, Some(line.item));
+        match line.item {
+            Item::Wall(id) => {
+                ed.selected = Some(id);
+                *followed = ed.selected;
+                ed.tree_pick = None;
+                ed.tool = Tool::Select;
+                if double {
+                    ed.frame(id);
+                }
+            }
+            item => {
+                if !ed.tree_closed.remove(&item) {
+                    ed.tree_closed.insert(item);
+                }
+                *opened += 1;
+                ed.tree_pick = Some(item);
+                ed.selected = None;
+                *followed = None;
+            }
+        }
+        ed.relight();
+    }
+    rebuild(ed, &mut built, *opened);
+
+    // the wheel
+    let most = ed.tree.len().saturating_sub(fits);
+    if ed.tree_wheel != 0.0 {
+        ed.tree_scroll = (ed.tree_scroll as f32 - ed.tree_wheel * 3.0).max(0.0) as usize;
+        ed.tree_wheel = 0.0;
+    }
+    ed.tree_scroll = ed.tree_scroll.min(most);
+
+    // what lights up in the views: the line pointed at, or else the folder picked
+    let pointed = rows.iter().find(|r| *r.1 != Interaction::None).and_then(|r| ed.tree.get(ed.tree_scroll + r.0 .0)).map(|l| l.item);
+    let mut lit = pointed.or(ed.tree_pick).map_or(vec![], |item| walls_of(ed, item));
+    lit.sort_unstable();
+    if lit != ed.tree_lit {
+        ed.tree_lit = lit;
+        ed.relight();
+    }
+
+    // the rows on screen
+    let picked = |item: Item| match item {
+        Item::Wall(id) => ed.selected == Some(id),
+        other => ed.tree_pick == Some(other),
+    };
+    shown.resize(TREE_ROWS, String::new());
+    let mut changed = vec![false; TREE_ROWS];
+    for (row, interaction, mut node, mut background) in &mut rows {
+        let line = (row.0 < fits).then(|| ed.tree.get(ed.tree_scroll + row.0)).flatten();
+        let color = match line {
+            Some(l) if picked(l.item) => ACCENT,
+            Some(_) if *interaction != Interaction::None => HOVER,
+            _ => Color::NONE,
+        };
+        if background.0 != color {
+            background.0 = color;
+        }
+        let look = line.map_or(String::new(), |l| format!("{:?} {}", l, picked(l.item)));
+        if shown[row.0] != look {
+            shown[row.0] = look;
+            changed[row.0] = true;
+            node.display = if line.is_some() { Display::Flex } else { Display::None };
+            if let Some(l) = line {
+                node.padding.left = Val::Px(PAD_X + l.depth as f32 * INDENT);
+            }
+        }
+    }
+    if !changed.contains(&true) {
+        return;
+    }
+    for (part, mut text, mut font, mut color) in &mut texts {
+        let slot = match part {
+            TreeText::Chevron(i) | TreeText::Icon(i) | TreeText::Label(i) | TreeText::Detail(i) => *i,
+        };
+        if !changed[slot] {
+            continue;
+        }
+        let Some(line) = ed.tree.get(ed.tree_scroll + slot) else { continue };
+        let on = picked(line.item);
+        let ink = if on { Color::WHITE } else { TEXT };
+        let (words, ink) = match part {
+            TreeText::Chevron(_) => (
+                match line.open {
+                    Some(true) => icon::CHEVRON_DOWN.to_string(),
+                    Some(false) => icon::CHEVRON_RIGHT.to_string(),
+                    None => String::new(),
+                },
+                if on { Color::WHITE } else { TEXT_DIM },
+            ),
+            TreeText::Icon(_) => {
+                let (regular, filled) = match line.item {
+                    Item::Level => icon::DOCUMENT,
+                    Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
+                    Item::Part(_) => icon::FOLDER,
+                    Item::Wall(_) => icon::CUBE,
+                };
+                *font = fonts.icon(on);
+                ((if on { filled } else { regular }).to_string(), ink)
+            }
+            TreeText::Label(_) => (line.label.clone(), ink),
+            TreeText::Detail(_) => (line.detail.clone(), if on { Color::WHITE } else { TEXT_DIM }),
+        };
+        if text.0 != words {
+            text.0 = words;
+        }
+        color.0 = ink;
+    }
+}
+
+/// A wall's own cube with its texture laid out on it.
+fn laid_out(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, b: &WallBox, tile: f64, fit: bool) -> Handle<Mesh> {
+    let handle = own.get_or_insert_with(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
+    if let Some(mesh) = meshes.get_mut(&*handle) {
+        set_box_uvs(mesh, b, tile, fit);
+    }
+    handle.clone()
+}
+
+/// What's on screen for a wall.
+struct Shown {
+    entity: Entity,
+    at: WallBox,
+    /// how the texture lies on it, if it has one
+    layout: Option<(f64, bool)>,
+    material: Handle<StandardMaterial>,
+    /// its own cube, if it has a texture
+    mesh: Option<Handle<Mesh>>,
+    /// what it's showing, to tell at a glance that nothing has changed
+    look: u8,
+    surface: Option<Surface>,
+    /// which pictures had arrived when it was last looked at
+    version: u64,
+}
+
+/// Brings the 3D walls in line with the document, touching only what changed. Swapping one
+/// texture for another only swaps the material; the wall's shape is left alone.
+#[allow(clippy::too_many_arguments)]
+fn sync_walls(
+    mut ed: ResMut<Ed>,
+    look: Res<Look>,
+    mut library: ResMut<Library>,
+    mut images: ResMut<Assets<Image>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut commands: Commands,
+    mut made: Local<HashMap<u64, Shown>>,
+    mut lit: Local<Vec<u64>>,
+    mut seen: Local<(u64, u64)>,
+    mut walls: Query<(&mut Transform, &mut MeshMaterial3d<StandardMaterial>, &mut Mesh3d), With<WallMark>>,
+) {
+    if seen.0 == ed.rev {
+        return;
+    }
+    let ed = &mut *ed;
+    let reshaped = seen.1 != ed.shape_rev;
+    *seen = (ed.rev, ed.shape_rev);
+    let following = ed.following();
+    let lit_now: Vec<u64> = ed.selected.iter().chain(&ed.hover).chain(&following).chain(&ed.preview).chain(&ed.tree_lit).copied().collect();
+    // when only the lighting changed, only the walls it changed on need looking at
+    let mut to_check: Vec<u64> = lit_now.iter().chain(lit.iter()).copied().collect();
+    match ed.moved.replace((vec![], vec![])) {
+        _ if !reshaped => {}
+        // a drag only reshapes the walls at the corners it moved, and their neighbours, whose
+        // ends may now reach into the corner or not
+        Some((corners, walls)) => {
+            let near = ed.doc.reshaped_by(&corners, &walls);
+            for id in &near {
+                match ed.doc.wall_box(*id) {
+                    Some(b) => ed.boxes.insert(*id, b),
+                    None => ed.boxes.remove(id),
+                };
+            }
+            to_check.extend(near);
+        }
+        None => {
+            ed.boxes = ed.doc.boxes();
+            made.retain(|id, shown| {
+                let keep = ed.doc.walls.contains_key(id);
+                if !keep {
+                    commands.entity(shown.entity).despawn();
+                }
+                keep
+            });
+            to_check = ed.doc.walls.keys().copied().collect();
+        }
+    }
+    *lit = lit_now;
+    let held = match ed.drag {
+        Drag::Texture { index } => ed.library.get(index),
+        _ => None,
+    };
+    for id in &to_check {
+        let (Some(wall), Some(b)) = (ed.doc.walls.get(id), ed.boxes.get(id).copied()) else { continue };
+        let previewed = ed.preview.binary_search(id).is_ok();
+        let look_now: u8 = if ed.selected == Some(*id) && !previewed {
+            2
+        } else if ed.hover == Some(*id) || following.contains(id) || previewed || ed.tree_lit.binary_search(id).is_ok() {
+            1
+        } else {
+            0
+        };
+        // a texture being held shows on the walls it would land on, before it's let go
+        let held_here = held.filter(|_| previewed).map(|file| {
+            let (tile, fit) = wall.surface.as_ref().map_or((DEFAULT_TILE, false), |s| (s.tile, s.fit));
+            Surface { file: file.clone(), tile, fit }
+        });
+        let surface = held_here.as_ref().or(wall.surface.as_ref());
+        if let Some(shown) = made.get(id) {
+            if shown.at == b && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface {
+                continue;
+            }
+        }
+        let plain = [&look.wall, &look.lit, &look.picked][look_now as usize];
+        let material = surface.and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
+        let layout = surface.map(|s| (s.tile, s.fit));
+        let at = Transform {
+            translation: Vec3::new(b.center[0] as f32, b.center[1] as f32, b.center[2] as f32),
+            rotation: Quat::from_rotation_y((b.yaw as f32).to_radians()),
+            scale: Vec3::new(b.size[0] as f32, b.size[1] as f32, b.size[2] as f32),
+        };
+        match made.get_mut(id) {
+            Some(shown) => {
+                let Ok((mut tf, mut m, mut mesh)) = walls.get_mut(shown.entity) else { continue };
+                if shown.at != b || shown.layout != layout {
+                    *tf = at;
+                    mesh.0 = match layout {
+                        Some((tile, fit)) => laid_out(&mut meshes, &mut shown.mesh, &b, tile, fit),
+                        None => {
+                            shown.mesh = None;
+                            look.cube.clone()
+                        }
+                    };
+                    shown.at = b;
+                    shown.layout = layout;
+                }
+                if shown.material != material {
+                    m.0 = material.clone();
+                    shown.material = material;
+                }
+                shown.look = look_now;
+                shown.surface = surface.cloned();
+                shown.version = library.version;
+            }
+            None => {
+                let mut own = None;
+                let mesh = layout.map_or(look.cube.clone(), |(tile, fit)| laid_out(&mut meshes, &mut own, &b, tile, fit));
+                let entity = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), at, WallMark)).id();
+                made.insert(*id, Shown { entity, at: b, layout, material, mesh: own, look: look_now, surface: surface.cloned(), version: library.version });
+            }
+        }
+    }
+}
+
+/// Points the one camera. This is the whole flip between 2D and 3D.
+fn apply_view(
+    ed: Res<Ed>,
+    mut cams: Query<(&mut Camera, &mut Transform, &mut Projection), With<Camera3d>>,
+    mut suns: Query<&mut DirectionalLight>,
+    mut shown: Local<Option<(View, f32)>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+) {
+    let Ok((mut cam, mut tf, mut projection)) = cams.get_single_mut() else { return };
+    if let Ok(window) = windows.get_single() {
+        let view = view_rect(window);
+        let scale = window.scale_factor();
+        let (at, size) = ((view.min * scale).as_uvec2(), (view.size() * scale).as_uvec2().max(UVec2::ONE));
+        if cam.viewport.as_ref().is_none_or(|v| v.physical_position != at || v.physical_size != size) {
+            cam.viewport = Some(Viewport { physical_position: at, physical_size: size, ..default() });
+        }
+    }
+    *tf = match ed.view {
+        View::Top => Transform::from_xyz(ed.top_center.x, 200.0, ed.top_center.y).looking_at(Vec3::new(ed.top_center.x, 0.0, ed.top_center.y), Vec3::NEG_Z),
+        View::Walk => Transform { translation: ed.eye, rotation: Quat::from_euler(EulerRot::YXZ, ed.yaw, ed.pitch, 0.0), ..default() },
+    };
+    if *shown == Some((ed.view, ed.top_zoom)) {
+        return;
+    }
+    *shown = Some((ed.view, ed.top_zoom));
+    *projection = match ed.view {
+        View::Top => Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical { viewport_height: ed.top_zoom },
+            ..OrthographicProjection::default_3d()
+        }),
+        View::Walk => Projection::Perspective(PerspectiveProjection::default()),
+    };
+    for mut sun in &mut suns {
+        sun.shadows_enabled = ed.view == View::Walk;
+    }
+}
+
+fn mark(g: &mut Gizmos<Overlay>, at: Vec3, r: f32, color: Color) {
+    let (x, z) = (Vec3::X * r, Vec3::Z * r);
+    for (a, b) in [(x, z), (z, -x), (-x, -z), (-z, x)] {
+        g.line(at + a, at + b, color);
+    }
+}
+
+/// A solid-looking cone: from close up, enough lines are as good as a surface.
+fn cone(g: &mut Gizmos<Overlay>, tip: Vec3, dir: Vec3, length: f32, radius: f32, color: Color) {
+    let (u, v) = dir.any_orthonormal_pair();
+    const LINES: usize = 40;
+    for i in 0..LINES {
+        let (sin, cos) = (i as f32 / LINES as f32 * std::f32::consts::TAU).sin_cos();
+        g.line(tip - dir * length + (u * cos + v * sin) * radius, tip, color);
+    }
+}
+
+/// A filled square, the same way.
+fn square(g: &mut Gizmos<Overlay>, at: Vec3, u: Vec3, v: Vec3, half: f32, color: Color) {
+    const LINES: i32 = 8;
+    for i in -LINES..=LINES {
+        let across = v * half * i as f32 / LINES as f32;
+        g.line(at - u * half + across, at + u * half + across, color);
+    }
+}
+
+/// The wall gizmo: arrows, small squares for moving on two axes, and the ring for turning.
+/// While a piece is held, only that piece shows, so it's clear what's changing.
+fn draw_gizmo(g: &mut Gizmos<Overlay>, thin: &mut Gizmos<Thin>, center: Vec3, size: f32, eye: Vec3, hot: Option<Part>, held: bool) {
+    let shown = |part: Part| !held || hot == Some(part);
+    let tint = |part: Part| if hot == Some(part) { ACTIVE } else { part.color() };
+    let to_eye = (eye - center).normalize_or_zero();
+    for part in [Part::X, Part::Y, Part::Z].into_iter().filter(|p| shown(*p)) {
+        let (dir, color) = (part.mask(), tint(part));
+        let tip = center + dir * size * ARROW_LENGTH;
+        g.line(center, tip - dir * size * CONE_LENGTH, color);
+        cone(g, tip, dir, size * CONE_LENGTH, size * CONE_RADIUS, color);
+    }
+    for (part, u, v) in [(Part::PlaneXZ, Vec3::X, Vec3::Z), (Part::PlaneXY, Vec3::X, Vec3::Y), (Part::PlaneZY, Vec3::Z, Vec3::Y)] {
+        if shown(part) {
+            square(g, plane_center(part, center, size), u, v, size * PLANE_HALF, tint(part));
+        }
+    }
+    if shown(Part::Turn) {
+        const STEPS: usize = 96;
+        let color = tint(Part::Turn);
+        for i in 0..STEPS {
+            let angle = |n: usize| n as f32 / STEPS as f32 * std::f32::consts::TAU;
+            let (a, b) = (ring_point(center, size, angle(i)), ring_point(center, size, angle(i + 1)));
+            // the half of the ring behind the sphere fades away
+            if (a - center).dot(to_eye) >= 0.0 {
+                g.line(a, b, color);
+            } else {
+                thin.line(a, b, color.with_alpha(0.3));
+            }
+        }
+    }
+    if !held {
+        let (u, v) = to_eye.any_orthonormal_pair();
+        const STEPS: usize = 64;
+        for i in 0..STEPS {
+            let point = |n: usize| {
+                let (sin, cos) = (n as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+                center + (u * cos + v * sin) * RING_RADIUS * size
+            };
+            thin.line(point(i), point(i + 1), Color::WHITE.with_alpha(0.35));
+        }
+    }
+}
+
+fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmos<Thin>, windows: Query<&Window, With<PrimaryWindow>>) {
+    let at = |p: P| Vec3::new(p[0] as f32, 0.01, p[1] as f32);
+    let size = if ed.view == View::Top { ed.top_zoom * 0.006 } else { 0.08 };
+    if ed.view == View::Top {
+        let Ok(window) = windows.get_single() else { return };
+        let view = view_rect(window);
+        let center = ed.top_center;
+        let reach = ed.top_zoom * view.width() / view.height() / 2.0 + 2.0;
+        if ed.set.show_grid {
+            // far out, the one-meter lines would only be noise
+            let every = if reach > 70.0 { 5 } else { 1 };
+            let (cx, cz, r) = (center.x.round() as i32, center.y.round() as i32, reach.ceil() as i32);
+            let tone = |i: i32| if i % 5 == 0 { Color::srgb(0.25, 0.25, 0.28) } else { Color::srgb(0.16, 0.16, 0.18) };
+            for i in (-r..=r).filter(|i| (cx + i) % every == 0) {
+                let x = (cx + i) as f32;
+                grid.line(Vec3::new(x, 0.0, center.y - reach), Vec3::new(x, 0.0, center.y + reach), tone(cx + i));
+            }
+            for i in (-r..=r).filter(|i| (cz + i) % every == 0) {
+                let z = (cz + i) as f32;
+                grid.line(Vec3::new(center.x - reach, 0.0, z), Vec3::new(center.x + reach, 0.0, z), tone(cz + i));
+            }
+        }
+        let following = ed.following();
+        for id in ed.doc.walls.keys() {
+            if let Some((a, b)) = ed.doc.ends(*id) {
+                let color = if ed.selected == Some(*id) {
+                    PICKED
+                } else if following.contains(id) || ed.preview.binary_search(id).is_ok() {
+                    SNAP_WALL
+                } else if ed.hover == Some(*id) || ed.tree_lit.binary_search(id).is_ok() {
+                    HOVERED_LINE
+                } else {
+                    // tinted by its texture, so a textured plan can be read at a glance
+                    let texture = ed.doc.walls[id].surface.as_ref().and_then(|s| ed.average.get(&s.file));
+                    texture.map_or(WALL_LINE, |c| Color::srgb(0.35 + c[0] * 0.65, 0.35 + c[1] * 0.65, 0.35 + c[2] * 0.65))
+                };
+                top.line(at(a), at(b), color);
+            }
+        }
+        for p in ed.doc.verts.values() {
+            mark(&mut top, at(*p), size, WALL_LINE);
+        }
+        if !ed.dragging() {
+            for issue in &ed.issues {
+                mark(&mut top, at(issue.at), size * 2.0, PROBLEM);
+            }
+        }
+    }
+
+    // what a fix would do, while the pointer is on its button
+    if let Some(issue) = ed.previewing.and_then(|i| ed.issues.get(i)) {
+        let r = if ed.view == View::Top { size * 3.5 } else { 0.3 };
+        mark(&mut top, at(issue.at), r, ACTIVE);
+        if let Some(to) = issue.to {
+            top.line(at(issue.at), at(to), ACTIVE);
+            mark(&mut top, at(to), r * 0.6, ACTIVE);
+        }
+    }
+
+    for guide in &ed.guides {
+        let (from, to) = (at(guide.from), at(guide.to));
+        let dir = (to - from).normalize_or_zero();
+        thin.line(from - dir * GUIDE_TAIL, to + dir * GUIDE_TAIL, GUIDE);
+        if let Some((a, b)) = guide.wall.and_then(|id| ed.doc.ends(id)) {
+            top.line(at(a), at(b), GUIDE);
+        }
+    }
+
+    if let Drag::Draw { start } = ed.drag {
+        if let Some(end) = ed.target {
+            top.line(at(ed.doc.point_of(start)), at(ed.doc.point_of(end)), PICKED);
+        }
+    }
+    if let Some(t) = ed.target {
+        let color = if matches!(t, Snap::Free(_)) { Color::srgb(0.6, 0.65, 0.75) } else if matches!(t, Snap::Vertex(_)) { SNAP_VERTEX } else { SNAP_WALL };
+        mark(&mut top, at(ed.doc.point_of(t)), size * 2.5, color);
+    }
+    if let Some(id) = ed.selected {
+        if ed.view == View::Top {
+            for (grip, p) in grips(&ed.doc, id) {
+                mark(&mut top, p, ed.top_zoom * 0.012, if ed.grip_hover == Some(grip) { ACTIVE } else { PICKED });
+            }
+            return;
+        }
+        let (hot, held) = match ed.drag {
+            Drag::Part { part, .. } => (Some(part), true),
+            Drag::Turn { .. } => (Some(Part::Turn), true),
+            Drag::Idle => (ed.part_hover, false),
+            _ => (None, true),
+        };
+        if let Some((center, unit)) = gizmo_at(&ed.doc, id, ed.eye) {
+            if hot.is_some() || !held {
+                draw_gizmo(&mut top, &mut thin, center, unit, ed.eye, hot, held);
+            }
+        }
+        if !held || hot.is_none() {
+            for (grip, p) in grips(&ed.doc, id) {
+                let (u, v) = (ed.eye - p).normalize_or_zero().any_orthonormal_pair();
+                let color = if ed.grip_hover == Some(grip) { ACTIVE } else { Color::WHITE };
+                square(&mut top, p, u, v, p.distance(ed.eye) * 0.008, color);
+            }
+        }
+    }
+}
+
+/// What the status bar says the editor is doing.
+fn status(ed: &Ed) -> String {
+    if !ed.message.is_empty() {
+        return ed.message.clone();
+    }
+    let joining = match ed.target {
+        Some(Snap::Vertex(_)) => " - joins the corner",
+        Some(Snap::OnWall(..)) => " - joins the wall",
+        _ => match ed.guides.first().map(|g| g.kind) {
+            Some(GuideKind::Parallel) => " - parallel",
+            Some(GuideKind::Right) => " - at 90\u{b0}",
+            Some(GuideKind::Line) => " - lined up",
+            None => "",
+        },
+    };
+    let followers = ed.following().len().saturating_sub(if matches!(ed.drag, Drag::Vertex { .. }) { 1 } else { 0 });
+    let following = match followers {
+        0 => String::new(),
+        1 => " - 1 wall follows".to_string(),
+        n => format!(" - {} walls follow", n),
+    };
+    match ed.drag {
+        Drag::Idle => format!("Ready{}", joining),
+        Drag::Draw { .. } => format!("Drawing wall{}", joining),
+        Drag::Vertex { .. } => format!("Moving corner{}{}", joining, following),
+        Drag::Wall { .. } => format!("Moving wall{}{}", joining, following),
+        Drag::Part { part: Part::Y, .. } => "Changing height".to_string(),
+        Drag::Part { part: Part::PlaneXY | Part::PlaneZY, .. } => format!("Moving wall and changing height{}", following),
+        Drag::Part { .. } => format!("Moving wall{}{}", joining, following),
+        Drag::Turn { .. } => format!("Turning wall{}", following),
+        Drag::Thickness { .. } => "Changing thickness".to_string(),
+        Drag::Texture { .. } => match ed.preview.len() {
+            0 => "Not over a wall".to_string(),
+            1 => "Texture this wall".to_string(),
+            n => format!("Texture {} walls", n),
+        },
+    }
+}
+
+/// The number that matters for the drag in progress.
+fn measure(ed: &Ed) -> String {
+    let middle = |id: u64| ed.doc.ends(id).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    let at = |p: P| format!("x {:.2}  z {:.2}", p[0], p[1]);
+    let height = |id: u64| ed.doc.walls.get(&id).map_or(0.0, |w| w.height);
+    match ed.drag {
+        Drag::Draw { start } => ed.target.map_or(String::new(), |end| {
+            let (a, b) = (ed.doc.point_of(start), ed.doc.point_of(end));
+            format!("{:.2} m", (a[0] - b[0]).hypot(a[1] - b[1]))
+        }),
+        Drag::Vertex { v, .. } => ed.doc.verts.get(&v).map_or(String::new(), |p| at(*p)),
+        Drag::Wall { id, .. } => middle(id).map_or(String::new(), at),
+        Drag::Part { id, part: Part::Y, .. } => format!("{:.2} m", height(id)),
+        Drag::Part { id, part: Part::PlaneXY | Part::PlaneZY, .. } => format!("{}  height {:.2}", middle(id).map_or(String::new(), at), height(id)),
+        Drag::Part { id, .. } => middle(id).map_or(String::new(), at),
+        Drag::Turn { degrees, .. } => format!("{:.1}\u{b0}", degrees),
+        Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
+        Drag::Idle | Drag::Texture { .. } => String::new(),
+    }
+}
+
+fn show_text(
+    ed: Res<Ed>,
+    mut commands: Commands,
+    mut icon: Local<Option<SystemCursorIcon>>,
+    mut unsaved: Local<(u64, bool)>,
+    mut fields: Query<(&Field, &mut Text)>,
+    mut sections: Query<(&Show, &mut Node)>,
+    mut controls: Query<(&Btn, &Children, &Interaction, &mut BackgroundColor)>,
+    mut labels: Query<&mut TextColor>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+) {
+    let wall = ed.selected.and_then(|id| Some((id, ed.doc.walls.get(&id)?, ed.doc.ends(id)?)));
+    let point = |p: P| format!("{:.2}, {:.2}", p[0], p[1]);
+    for (field, mut text) in &mut fields {
+        let value = match (*field, wall) {
+            (Field::Length, Some((id, ..))) => format!("{:.2} m", ed.doc.length(id)),
+            (Field::Height, Some((_, w, _))) => format!("{:.2} m", w.height),
+            (Field::Thickness, Some((_, w, _))) => format!("{:.2} m", w.thickness),
+            (Field::Start, Some((.., ends))) => point(ends.0),
+            (Field::End, Some((.., ends))) => point(ends.1),
+            (Field::Texture, Some((_, w, _))) => match &w.surface {
+                Some(s) if ed.broken.contains_key(&s.file) => format!("{} (can't show)", texture::short_name(&s.file)),
+                Some(s) => texture::short_name(&s.file),
+                None => "None".to_string(),
+            },
+            (Field::Tile, Some((_, w, _))) => w.surface.as_ref().map_or(String::new(), |s| format!("{:.2} m", s.tile)),
+            (Field::Length | Field::Height | Field::Thickness | Field::Start | Field::End | Field::Texture | Field::Tile, None) => continue,
+            (Field::FlipLabel, _) => if ed.view == View::Top { "3D View" } else { "2D View" }.to_string(),
+            (Field::Status, _) => status(&ed),
+            (Field::Measure, _) => measure(&ed),
+            (Field::Walls, _) => ed.doc.walls.len().to_string(),
+            (Field::Parts, _) => ed.parts.to_string(),
+            (Field::OpenEnds, _) => ed.open_ends.to_string(),
+            (Field::JoinRange, _) => format!("{:.2} m", ed.set.join_range),
+            (Field::Issue(i), _) => ed.issues.get(i).map_or(String::new(), |x| x.what.clone()),
+            (Field::IssueSize(i), _) => ed.issues.get(i).and_then(|x| x.size).map_or(String::new(), |d| format!("{:.2} m", d)),
+            (Field::MoreIssues, _) => format!("{} more", ed.issues.len().saturating_sub(ISSUE_ROWS)),
+            (Field::Cursor, _) => {
+                let name = if ed.view == View::Top { "2D" } else { "3D" };
+                match ed.cursor {
+                    Some(p) => format!("x {:>7.2}  z {:>7.2}  {}", p[0], p[1], name),
+                    None => name.to_string(),
+                }
+            }
+        };
+        if text.0 != value {
+            text.0 = value;
+        }
+    }
+
+    for (when, mut node) in &mut sections {
+        let on = match *when {
+            Show::Selected => wall.is_some(),
+            Show::NothingSelected => wall.is_none(),
+            Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
+            Show::Problems => !ed.issues.is_empty(),
+            Show::Issue(i) => i < ed.issues.len(),
+            Show::MoreIssues => ed.issues.len() > ISSUE_ROWS,
+        };
+        let want = if on { Display::Flex } else { Display::None };
+        if node.display != want {
+            node.display = want;
+        }
+    }
+
+    // saving changes the answer without changing the level, so that's looked for as well
+    let saves = ed.saved.revision;
+    if unsaved.0 != ed.shape_rev + (saves << 40) {
+        *unsaved = (ed.shape_rev + (saves << 40), ed.doc != ed.saved);
+    }
+    let unsaved = unsaved.1;
+    for (btn, children, interaction, mut bg) in &mut controls {
+        let on = match btn {
+            Btn::Draw => ed.tool == Tool::Draw,
+            Btn::Select => ed.tool == Tool::Select,
+            Btn::Snap => ed.set.grid_snap,
+            Btn::Connect => ed.set.connect,
+            Btn::Guides => ed.set.guides,
+            Btn::Grid => ed.set.show_grid,
+            Btn::Flip => true,
+            Btn::Fit => wall.and_then(|(_, w, _)| w.surface.as_ref()).is_some_and(|s| s.fit),
+            Btn::Texture(i) => matches!(ed.drag, Drag::Texture { index } if index == *i),
+            _ => false,
+        };
+        let enabled = match btn {
+            Btn::Undo => !ed.undo.is_empty(),
+            Btn::Redo => !ed.redo.is_empty(),
+            Btn::Save => unsaved,
+            _ => true,
+        };
+        let hovered = enabled && *interaction != Interaction::None;
+        let color = match (on, hovered, btn) {
+            (true, true, _) => ACCENT_HOVER,
+            (true, false, _) => ACCENT,
+            (false, true, _) => HOVER,
+            (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
+            (false, false, _) => Color::NONE,
+        };
+        if bg.0 != color {
+            bg.0 = color;
+        }
+        for child in children {
+            if let Ok(mut label) = labels.get_mut(*child) {
+                let unusable = matches!(btn, Btn::Texture(i) if ed.library.get(*i).is_some_and(|f| ed.broken.contains_key(f)));
+                let want = if unusable {
+                    PROBLEM
+                } else if enabled {
+                    TEXT
+                } else {
+                    TEXT_DIM
+                };
+                if label.0 != want {
+                    label.0 = want;
+                }
+            }
+        }
+    }
+
+    if let Ok((entity, mut window)) = windows.get_single_mut() {
+        if *icon != Some(ed.icon) {
+            *icon = Some(ed.icon);
+            commands.entity(entity).insert(CursorIcon::System(ed.icon));
+        }
+        let title = format!("Eza Level Editor - {}{}", ed.file_name(), if unsaved { " *" } else { "" });
+        if window.title != title {
+            window.title = title;
+        }
+    }
+}
+
+/// Keeps the row of thumbnails, and the picture following the pointer, up to date.
+#[allow(clippy::too_many_arguments)]
+fn browser(
+    ed: Res<Ed>,
+    library: Res<Library>,
+    fonts: Res<Fonts>,
+    mut commands: Commands,
+    list: Query<Entity, With<BrowserList>>,
+    mut thumbs: Query<(&Thumb, &mut ImageNode), Without<Ghost>>,
+    mut ghost: Query<(&mut Node, &mut ImageNode), With<Ghost>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut shown: Local<Vec<String>>,
+    mut seen: Local<u64>,
+) {
+    let picture_of = |file: Option<&String>| match file.and_then(|f| library.pictures.get(f)) {
+        Some(Picture::Ready { tiled, .. }) => Some(tiled.clone()),
+        Some(Picture::Broken) => Some(library.missing.clone()),
+        _ => None,
+    };
+    if *shown != ed.library {
+        *shown = ed.library.clone();
+        *seen = 0;
+        let Ok(row) = list.get_single() else { return };
+        commands.entity(row).despawn_descendants().with_children(|p| {
+            for (i, file) in shown.iter().enumerate() {
+                p.spawn((
+                    Button,
+                    Node { width: Val::Px(THUMB_WIDTH), flex_shrink: 0.0, flex_direction: FlexDirection::Column, align_items: AlignItems::Center, padding: UiRect::top(Val::Px(PAD_Y)), ..default() },
+                    BorderRadius::all(Val::Px(BUTTON_RADIUS)),
+                    BackgroundColor(Color::NONE),
+                    Btn::Texture(i),
+                ))
+                .with_children(|t| {
+                    t.spawn((ImageNode { color: CONTROL, ..default() }, Node { width: Val::Px(THUMB), height: Val::Px(THUMB), ..default() }, Thumb(i)));
+                    let name: String = texture::short_name(file).chars().take(11).collect();
+                    t.spawn((Text::new(name), fonts.inter(), TextColor(TEXT), TextLayout::new_with_no_wrap()));
+                });
+            }
+        });
+        return;
+    }
+    if *seen != library.version {
+        *seen = library.version;
+        for (thumb, mut image) in &mut thumbs {
+            if let Some(picture) = picture_of(ed.library.get(thumb.0)) {
+                image.image = picture;
+                image.color = Color::WHITE;
+            }
+        }
+    }
+    let Ok((mut node, mut image)) = ghost.get_single_mut() else { return };
+    let held = match ed.drag {
+        Drag::Texture { index } => picture_of(ed.library.get(index)),
+        _ => None,
+    };
+    let Ok(window) = windows.get_single() else { return };
+    let pointer = ed.fake_pointer.map(|c| c + view_rect(window).min).or(window.cursor_position());
+    match held.zip(pointer) {
+        Some((picture, at)) => {
+            if image.image != picture {
+                image.image = picture;
+            }
+            node.left = Val::Px(at.x - GHOST / 2.0);
+            node.top = Val::Px(at.y - GHOST / 2.0);
+            node.display = Display::Flex;
+        }
+        None if node.display != Display::None => node.display = Display::None,
+        None => {}
+    }
+}
+
+/// Every so often, unsaved work goes in a file next to the level, so even a crash or a power cut
+/// costs at most the last half a minute. Opening the level brings it back.
+fn autosave(mut ed: ResMut<Ed>, time: Res<Time>, mut waited: Local<f32>, mut kept: Local<Option<Level>>) {
+    *waited += time.delta_secs();
+    // a drag in progress isn't finished work
+    if *waited < AUTOSAVE || ed.dragging() {
+        return;
+    }
+    *waited = 0.0;
+    if ed.doc == ed.saved {
+        // undone back to the last save, so there's nothing left to bring back
+        if kept.take().is_some() {
+            let _ = std::fs::remove_file(history::rescue_path(&ed.path));
+        }
+    } else if kept.as_ref() != Some(&ed.doc) {
+        match ed.rescue() {
+            Ok(_) => *kept = Some(ed.doc.clone()),
+            Err(e) => ed.message = format!("Couldn't autosave: {}", e),
+        }
+    }
+}
+
+/// Closing the window never loses work: anything unsaved goes in a file next to the level.
+fn keep_unsaved_work(ed: Res<Ed>, mut closing: EventReader<WindowCloseRequested>) {
+    if closing.read().next().is_none() {
+        return;
+    }
+    if ed.doc == ed.saved {
+        // whatever was kept earlier has been saved or undone since
+        let _ = std::fs::remove_file(history::rescue_path(&ed.path));
+        return;
+    }
+    match ed.rescue() {
+        Ok(file) => println!("You had unsaved changes. They're in {}", file.display()),
+        Err(e) => eprintln!("couldn't keep your unsaved changes: {}", e),
+    }
+}
+
+/// `EZA_EDIT_SHOTS=folder`: takes pictures of both views, then flips over and over and compares
+/// the frames straight after a flip with ordinary ones. How the editor gets checked with nobody
+/// at the mouse.
+fn shots(
+    mut commands: Commands,
+    mut ed: ResMut<Ed>,
+    mut frames: Local<u32>,
+    mut times: Local<(Vec<f32>, Vec<f32>)>,
+    time: Res<Time>,
+    mut exit: EventWriter<AppExit>,
+) {
+    use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+    let Ok(dir) = std::env::var("EZA_EDIT_SHOTS") else { return };
+    *frames += 1;
+    let picture = |commands: &mut Commands, name: &str| {
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+    };
+    const FIRST_FLIP: u32 = 130;
+    const LAST_FRAME: u32 = 730;
+    let n = *frames;
+    if n > FIRST_FLIP {
+        // the renderer runs a frame behind, so the two frames after a flip are the ones it can slow
+        let ms = time.delta_secs() * 1000.0;
+        if matches!((n - FIRST_FLIP) % 20, 1 | 2) {
+            times.1.push(ms);
+        } else {
+            times.0.push(ms);
+        }
+    }
+    match n {
+        60 => picture(&mut commands, "2d.png"),
+        80 => {
+            ed.selected = ed.doc.walls.keys().next().copied();
+            ed.touch();
+            ed.flip();
+        }
+        110 => picture(&mut commands, "3d.png"),
+        LAST_FRAME => {
+            let middle = |v: &mut Vec<f32>| {
+                v.sort_by(f32::total_cmp);
+                v[v.len() / 2]
+            };
+            let worst = times.1.iter().copied().fold(0.0, f32::max);
+            let (normal, flip) = (middle(&mut times.0), middle(&mut times.1));
+            println!("frames in ms: ordinary {:.2}, after a flip {:.2}, worst after a flip {:.2} ({} flip frames)", normal, flip, worst, times.1.len());
+            exit.send(AppExit::Success);
+        }
+        _ if n >= FIRST_FLIP && (n - FIRST_FLIP) % 20 == 0 => ed.flip(),
+        _ => {}
+    }
+}
+
+/// `EZA_EDIT_BENCH=1`: works the editor on whatever level it opened and prints how long frames
+/// and the big jobs take. How the editor gets measured on levels too big to draw by hand.
+fn bench(
+    mut ed: ResMut<Ed>,
+    time: Res<Time>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut frame: Local<u32>,
+    mut times: Local<Vec<f32>>,
+) {
+    if std::env::var("EZA_EDIT_BENCH").is_err() {
+        return;
+    }
+    let Ok(window) = windows.get_single() else { return };
+    const PHASES: [&str; 8] = ["2D idle", "2D hover", "2D draw tool", "2D drag corner", "3D idle", "3D hover", "3D drag wall", "flip"];
+    const WARM: u32 = 120;
+    const LENGTH: u32 = 150;
+    let ed = &mut *ed;
+    *frame += 1;
+    if *frame == 1 {
+        println!("first frame at {:.0} ms", time.elapsed_secs() * 1000.0);
+    }
+    if *frame == 2 {
+        let timed = |name: &str, job: &mut dyn FnMut()| {
+            let from = std::time::Instant::now();
+            job();
+            println!("{:<16} {:>10.2} ms", name, from.elapsed().as_secs_f64() * 1000.0);
+        };
+        let range = ed.set.join_range;
+        let doc = &ed.doc;
+        timed("copy level", &mut || {
+            std::hint::black_box(doc.clone());
+        });
+        timed("all wall boxes", &mut || {
+            std::hint::black_box(doc.boxes());
+        });
+        timed("problem check", &mut || {
+            std::hint::black_box(doc.check(range));
+        });
+        timed("parts", &mut || {
+            std::hint::black_box(doc.parts());
+        });
+        timed("open ends", &mut || {
+            std::hint::black_box(doc.open_ends());
+        });
+        timed("write text", &mut || {
+            let _ = std::hint::black_box(doc.to_text());
+        });
+        timed("damage check", &mut || {
+            std::hint::black_box(doc.problems());
+        });
+        timed("snap", &mut || {
+            std::hint::black_box(doc.snap([9.3, 9.2], SnapRules { grid: true, connect: true, range }, &[]));
+        });
+        timed("line up", &mut || {
+            std::hint::black_box(doc.align([9.3, 9.2], &[[8.0, 8.0]], &[], SnapRules { grid: false, connect: true, range }, 0.2));
+        });
+        timed("pick by ray", &mut || {
+            std::hint::black_box(doc.pick_ray([9.0, 30.0, 9.0], [0.0, -1.0, 0.0]));
+        });
+        timed("save", &mut || {
+            let _ = std::hint::black_box(doc.save(&std::env::temp_dir().join("eza_bench.level")));
+        });
+    }
+    if *frame < WARM {
+        return;
+    }
+    let (phase, step) = (((*frame - WARM) / LENGTH) as usize, (*frame - WARM) % LENGTH);
+    let Some(name) = PHASES.get(phase) else {
+        ed.selected = None;
+        ed.cancel_drag();
+        ed.save_settings();
+        std::process::exit(0);
+    };
+    if step == 0 {
+        ed.tool = Tool::Select;
+        ed.selected = None;
+        ed.fake_pointer = None;
+        match phase {
+            2 => ed.tool = Tool::Draw,
+            3 => {
+                if let Some((v, _)) = ed.doc.verts.iter().nth(ed.doc.verts.len() / 2).map(|(v, p)| (*v, *p)) {
+                    ed.before = Some(ed.doc.clone());
+                    ed.drag = Drag::Vertex { v, snap: Snap::Vertex(v) };
+                }
+            }
+            4 => {
+                ed.cancel_drag();
+                ed.flip();
+            }
+            6 => {
+                if let Some((id, ends)) = ed.doc.walls.keys().nth(ed.doc.walls.len() / 2).and_then(|id| Some((*id, ed.doc.ends(*id)?))) {
+                    ed.before = Some(ed.doc.clone());
+                    let mid = [(ends.0[0] + ends.1[0]) / 2.0, (ends.0[1] + ends.1[1]) / 2.0];
+                    ed.drag = Drag::Wall { id, grab: mid, a: ends.0, b: ends.1 };
+                }
+            }
+            7 => ed.cancel_drag(),
+            _ => {}
+        }
+        ed.touch();
+    }
+    if !matches!(phase, 0 | 4 | 7) {
+        let view = view_rect(window).size();
+        let turn = step as f32 * 0.21;
+        ed.fake_pointer = Some(view / 2.0 + Vec2::new(turn.sin() * view.x * 0.4, (turn * 0.7).cos() * view.y * 0.4));
+    }
+    if phase == 7 && step % 10 == 0 {
+        ed.flip();
+    }
+    times.push(time.delta_secs() * 1000.0);
+    if step == LENGTH - 1 {
+        times.sort_by(f32::total_cmp);
+        println!("{:<16} middle {:>8.2} ms   worst {:>8.2} ms", name, times[times.len() / 2], times[times.len() - 1]);
+        times.clear();
+    }
+}
+
+/// The buttons `EZA_EDIT_DRIVE` presses, in order. Each has to change something.
+const CLICKS: [(Btn, &str); 28] = [
+    (Btn::Select, "Select"),
+    (Btn::Draw, "Draw Wall"),
+    (Btn::Snap, "Snap off"),
+    (Btn::Snap, "Snap on"),
+    (Btn::Connect, "Join off"),
+    (Btn::Connect, "Join on"),
+    (Btn::Guides, "Guides off"),
+    (Btn::Guides, "Guides on"),
+    (Btn::Grid, "Grid off"),
+    (Btn::Grid, "Grid on"),
+    (Btn::Height(1), "Height +"),
+    (Btn::Height(-1), "Height -"),
+    (Btn::Thickness(1), "Thickness +"),
+    (Btn::Thickness(-1), "Thickness -"),
+    (Btn::Tile(1), "Tile Size +"),
+    (Btn::Tile(-1), "Tile Size -"),
+    (Btn::Fit, "Fit on"),
+    (Btn::Fit, "Fit off"),
+    (Btn::JoinRange(1), "Join Range +"),
+    (Btn::JoinRange(-1), "Join Range -"),
+    (Btn::Undo, "Undo"),
+    (Btn::Redo, "Redo"),
+    (Btn::Flip, "3D View"),
+    (Btn::Flip, "2D View"),
+    (Btn::Fix(0), "Fix"),
+    (Btn::ClearTexture, "Remove Texture"),
+    (Btn::Save, "Save"),
+    (Btn::Delete, "Delete Wall"),
+];
+const FIRST_CLICK: u32 = 290;
+const FRAMES_PER_CLICK: u32 = 8;
+
+/// Everything a button could change, to tell if a click did anything.
+fn state(ed: &Ed) -> String {
+    format!("{} {} {:?} {} {} {} {:?}", ed.view == View::Top, ed.tool == Tool::Draw, ed.set, ed.undo.len(), ed.redo.len(), ed.doc == ed.saved, ed.doc)
+}
+
+/// `EZA_EDIT_DRIVE=1`: works the real editor with a pretend mouse and prints what happened,
+/// starting from an empty level. Toolbar and panel buttons get pressed through the real UI, by
+/// touch, which is the one way in that doesn't need the real mouse pointer moved.
+/// How the mouse handling gets checked with nobody at the mouse.
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    mut commands: Commands,
+    mut ed: ResMut<Ed>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut keyboard: ResMut<ButtonInput<KeyCode>>,
+    cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    nodes: Query<(&Btn, &GlobalTransform, &Interaction)>,
+    tree_rows: Query<(&TreeRow, &GlobalTransform)>,
+    mut touches: EventWriter<TouchInput>,
+    mut files: EventWriter<FileDragAndDrop>,
+    mut closing: EventWriter<WindowCloseRequested>,
+    time: Res<Time>,
+    mut frame: Local<u32>,
+    mut was: Local<String>,
+    mut again: Local<(u32, u32)>,
+) {
+    use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+    let Ok(mode) = std::env::var("EZA_EDIT_DRIVE") else { return };
+    let Ok((cam, cam_at)) = cams.get_single() else { return };
+    let Ok((window_entity, mut window)) = windows.get_single_mut() else { return };
+    // `watch`: says whenever the status line, the walls or a picture changes, for checking hot reload
+    if mode == "watch" {
+        let height = ed.doc.walls.values().next().map_or(0.0, |w| w.height);
+        let mut pictures: Vec<_> = ed.average.iter().map(|(f, c)| format!("{}={:?}", f, c)).collect();
+        pictures.sort();
+        let now = format!("{} | walls {} height {} undo {} | {}", status(&ed), ed.doc.walls.len(), height, ed.undo.len(), pictures.join(" "));
+        if *was != now {
+            println!("{:.1}s {}", time.elapsed_secs(), now);
+            *was = now;
+        }
+        return;
+    }
+    // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and
+    // opens a folder, picks a wall in the view, and double-clicks a wall to bring it into view
+    if mode == "tree" {
+        window.set_physical_cursor_position(None);
+        *frame += 1;
+        let ed = &mut *ed;
+        let row = |n: usize| tree_rows.iter().find(|r| r.0 .0 == n).map(|r| r.1.translation().truncate() / window.scale_factor());
+        let mut tap = |n: usize, phase: TouchPhase| {
+            if let Some(position) = row(n) {
+                touches.send(TouchInput { phase, position, window: window_entity, force: None, id: 1 });
+            }
+        };
+        let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        match *frame {
+            20 => println!("tree: {}", lines(ed)),
+            30 => tap(3, TouchPhase::Started),
+            33 => tap(3, TouchPhase::Ended),
+            36 => {
+                println!("clicked the second wall: selected {:?} select tool {}", ed.selected, ed.tool == Tool::Select);
+                shot(&mut commands, "tree_selected.png");
+            }
+            40 => tap(1, TouchPhase::Started),
+            43 => tap(1, TouchPhase::Ended),
+            46 => {
+                println!("clicked the folder: picked {:?} selected {:?} lit {} / {}", ed.tree_pick, ed.selected, ed.tree_lit.len(), lines(ed));
+                shot(&mut commands, "tree_closed.png");
+            }
+            50 => {
+                ed.selected = ed.doc.walls.keys().last().copied();
+                ed.relight();
+            }
+            54 => println!("picked {:?} in the view: {}", ed.selected, lines(ed)),
+            60 | 64 => tap(2, TouchPhase::Started),
+            62 | 66 => tap(2, TouchPhase::Ended),
+            58 => println!("view before the double-click: {:?}", ed.top_center),
+            70 => {
+                let (a, b) = ed.selected.and_then(|id| ed.doc.ends(id)).unwrap_or(([0.0; 2], [0.0; 2]));
+                println!("double-clicked {:?}: view at {:?}, the wall's middle {:?}", ed.selected, ed.top_center, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+                shot(&mut commands, "tree_framed.png");
+            }
+            80 => {
+                closing.send(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
+    // `report`: says what was found on opening, tries undo and redo, and closes
+    if mode == "report" {
+        *frame += 1;
+        if *frame == 5 {
+            let unsaved = ed.doc != ed.saved;
+            println!("opened: walls {} undo {} redo {} unsaved {} revision {}", ed.doc.walls.len(), ed.undo.len(), ed.redo.len(), unsaved, ed.saved.revision);
+            println!("message: {}", status(&ed));
+            ed.undo();
+            println!("after one undo: walls {} back at the save {}", ed.doc.walls.len(), ed.doc == ed.saved);
+            ed.redo();
+            closing.send(WindowCloseRequested { window: window_entity });
+        }
+        return;
+    }
+    let picture = |commands: &mut Commands, name: &str| {
+        if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+        }
+    };
+    // `wait`: draws a little, sits idle until the timer has kept the work, then dies
+    if mode == "wait" && *frame > 45 {
+        if history::rescue_path(&ed.path).exists() {
+            println!("the timer kept the work after {:.1} s, crashing", time.elapsed_secs());
+            std::process::exit(3);
+        }
+        return;
+    }
+    // the real pointer takes no part, wherever it happens to be
+    window.set_physical_cursor_position(None);
+    *frame += 1;
+    let ed = &mut *ed;
+    // Shift is held for the flood all the way to the drop, even if the window loses focus
+    // (which lets go of every key)
+    if (190..=197).contains(&*frame) {
+        keyboard.press(KeyCode::ShiftLeft);
+    }
+    let to = |ed: &mut Ed, at: Vec3| ed.fake_pointer = cam.world_to_viewport(cam_at, at).ok();
+    let gizmo = |ed: &Ed| ed.selected.and_then(|id| gizmo_at(&ed.doc, id, ed.eye));
+    let top_grip = |ed: &Ed| gizmo(ed).map(|(c, size)| c + Vec3::Y * size * ARROW_LENGTH * 0.8);
+    let height = |ed: &Ed| ed.selected.and_then(|id| ed.doc.walls.get(&id)).map(|w| w.height);
+    let ends = |ed: &Ed| ed.selected.and_then(|id| ed.doc.ends(id));
+    let left = MouseButton::Left;
+    // takes hold of a thumbnail the way a press on it would
+    let scale = window.scale_factor();
+    let thumb = |n: usize| nodes.iter().find(|x| *x.0 == Btn::Texture(n)).map_or(Vec2::ZERO, |x| x.1.translation().truncate() / scale);
+    let tap = |phase: TouchPhase, position: Vec2| TouchInput { phase, position, window: window_entity, force: None, id: 1 };
+    let off_view = Some(Vec2::new(-50.0, -50.0));
+    let on_walls = |ed: &Ed| {
+        let mut count: BTreeMap<String, usize> = BTreeMap::new();
+        for w in ed.doc.walls.values() {
+            *count.entry(w.surface.as_ref().map_or("none".to_string(), |s| s.file.clone())).or_default() += 1;
+        }
+        format!("{:?}", count)
+    };
+    if *frame >= FIRST_CLICK {
+        // a click that did nothing is tried again, twice at most: a real mouse moving over the
+        // window can still take one, but a button that doesn't work fails every time
+        let (extra, tries) = &mut *again;
+        let since = *frame - FIRST_CLICK - *extra;
+        let (i, phase) = ((since / FRAMES_PER_CLICK) as usize, since % FRAMES_PER_CLICK);
+        if let Some((btn, name)) = CLICKS.get(i) {
+            let touch = |phase: TouchPhase, position: Vec2| TouchInput { phase, position, window: window_entity, force: None, id: 1 };
+            let spot = nodes.iter().find(|n| n.0 == btn).map(|n| n.1.translation().truncate() / window.scale_factor());
+            match (phase, spot) {
+                (0, Some(p)) => {
+                    *was = state(ed);
+                    touches.send(touch(TouchPhase::Started, p));
+                }
+                (3, Some(p)) => {
+                    touches.send(touch(TouchPhase::Ended, p));
+                }
+                (6, _) if *was == state(ed) && *tries < 2 => {
+                    *tries += 1;
+                    *extra += phase + 1;
+                }
+                (6, _) => {
+                    println!("{}: {}", name, if *was == state(ed) { "NOTHING HAPPENED" } else { "ok" });
+                    *tries = 0;
+                }
+                _ => {}
+            }
+        } else if i == CLICKS.len() && phase == 0 {
+            println!("after clicking: walls {} problems {} undo steps {}", ed.doc.walls.len(), ed.issues.len(), ed.undo.len());
+            println!("closing with {} walls unsaved", ed.doc.walls.len());
+            closing.send(WindowCloseRequested { window: window_entity });
+        }
+        return;
+    }
+    match *frame {
+        // plain colors to texture with, since the editor comes with no pictures of its own
+        1 => {
+            let folder = texture::folder(&ed.path);
+            let _ = std::fs::create_dir_all(&folder);
+            for (name, rgb) in [("blue", [60, 90, 200]), ("cyan", [60, 190, 200]), ("grey", [128, 128, 128]), ("red", [200, 60, 60])] {
+                let _ = std::fs::write(folder.join(format!("{}.png", name)), texture::plain_png(rgb));
+            }
+        }
+        // a wall, then one started a little off the corner, then one from the first wall's middle
+        10 => {
+            to(ed, Vec3::ZERO);
+            buttons.press(left);
+        }
+        14 => to(ed, Vec3::new(4.0, 0.0, 0.0)),
+        18 => buttons.release(left),
+        22 => {
+            to(ed, Vec3::new(4.0, 0.0, 0.3));
+            buttons.press(left);
+        }
+        26 => to(ed, Vec3::new(4.0, 0.0, 4.0)),
+        30 => {
+            buttons.release(left);
+        }
+        32 => println!("two walls sharing a corner: walls {} corners {}", ed.doc.walls.len(), ed.doc.verts.len()),
+        34 => {
+            to(ed, Vec3::new(2.0, 0.0, 0.0));
+            buttons.press(left);
+        }
+        38 => to(ed, Vec3::new(2.0, 0.0, 3.0)),
+        42 => buttons.release(left),
+        44 => println!("after joining a wall's middle: walls {} corners {}", ed.doc.walls.len(), ed.doc.verts.len()),
+        // `crash`: keeps the work the way the timer does, then dies with no chance to tidy up
+        45 if mode == "crash" => {
+            println!("autosaved to {:?}, crashing with {} walls", ed.rescue(), ed.doc.walls.len());
+            std::process::exit(3);
+        }
+        46 => {
+            ed.undo();
+            println!("after undo: walls {} corners {}", ed.doc.walls.len(), ed.doc.verts.len());
+            ed.redo();
+            println!("after redo: walls {} corners {}", ed.doc.walls.len(), ed.doc.verts.len());
+        }
+        // into 3D: click a wall, then drag the up arrow
+        50 => ed.flip(),
+        56 => {
+            to(ed, Vec3::new(1.0, 1.5, 0.0));
+            buttons.press(left);
+        }
+        60 => {
+            buttons.release(left);
+        }
+        62 => println!("clicked a wall in 3D: selected {:?}, undo steps {}", ed.selected, ed.undo.len()),
+        64 => {
+            if let Some(g) = top_grip(ed) {
+                to(ed, g);
+                buttons.press(left);
+            }
+        }
+        68 => {
+            if let Some(g) = top_grip(ed) {
+                to(ed, g + Vec3::Y * 2.0);
+            }
+        }
+        70 => println!("height while dragging: {:?}", height(ed)),
+        72 => buttons.release(left),
+        74 => println!("height after letting go: {:?}", height(ed)),
+        76 => {
+            ed.undo();
+            println!("height after undo: {:?}", height(ed));
+            ed.redo();
+        }
+        // Esc in the middle of a drag puts it back
+        78 => ed.undo(),
+        80 => {
+            if let Some(g) = top_grip(ed) {
+                to(ed, g);
+                buttons.press(left);
+            }
+        }
+        84 => {
+            if let Some(g) = top_grip(ed) {
+                to(ed, g + Vec3::Y * 1.0);
+            }
+        }
+        88 => {
+            let during = height(ed);
+            ed.cancel_drag();
+            buttons.release(left);
+            println!("height during the drag {:?}, after Esc {:?}", during, height(ed));
+        }
+        // the red arrow moves the wall along x and nothing else
+        92 => {
+            println!("wall before the gizmo: {:?}", ends(ed));
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, c + Vec3::X * size * ARROW_LENGTH * 0.8);
+                buttons.press(left);
+            }
+        }
+        96 => {
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, c + Vec3::X * (size * ARROW_LENGTH * 0.8 + 2.0));
+            }
+        }
+        100 => buttons.release(left),
+        102 => {
+            println!("after the x arrow, 2 m: {:?}", ends(ed));
+            ed.undo();
+        }
+        // the green square moves it across the ground
+        106 => {
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, plane_center(Part::PlaneXZ, c, size));
+                buttons.press(left);
+            }
+        }
+        110 => {
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, plane_center(Part::PlaneXZ, c, size) + Vec3::new(1.0, 0.0, 2.0));
+            }
+        }
+        114 => buttons.release(left),
+        116 => {
+            println!("after the ground square, 1 m and 2 m: {:?}", ends(ed));
+            ed.undo();
+        }
+        // a quarter turn on the ring
+        120 => {
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, ring_point(c, size, 135f32.to_radians()));
+                buttons.press(left);
+            }
+        }
+        124 => {
+            if let Some((c, size)) = gizmo(ed) {
+                to(ed, ring_point(c, size, 45f32.to_radians()));
+            }
+        }
+        126 => {
+            println!("while turning: {} / {}", status(ed), measure(ed));
+            picture(&mut commands, "turn.png");
+        }
+        128 => buttons.release(left),
+        130 => {
+            println!("after a quarter turn: {:?}", ends(ed));
+            ed.undo();
+            println!("after undoing it: {:?}", ends(ed));
+        }
+        // back in 2D with snapping off: a wall from a corner lines up at 90 degrees by itself
+        134 => {
+            ed.flip();
+            ed.set.grid_snap = false;
+            ed.selected = None;
+        }
+        140 => {
+            to(ed, Vec3::new(4.0, 0.0, 4.0));
+            buttons.press(left);
+        }
+        144 => to(ed, Vec3::new(8.0, 0.0, 4.05)),
+        146 => picture(&mut commands, "guide.png"),
+        148 => {
+            println!("drawing near 90 degrees: {} target {:?}", status(ed), ed.target.map(|t| ed.doc.point_of(t)));
+            ed.cancel_drag();
+            buttons.release(left);
+            ed.set.grid_snap = true;
+        }
+        // a gap for the Fix button, and a wall picked for the panel's buttons
+        160 => {
+            let added = ed.doc.clone();
+            ed.doc.add_wall(Snap::Free([4.3, 0.0]), Snap::Free([9.0, 0.0]), DEFAULT_HEIGHT, DEFAULT_THICKNESS);
+            ed.finish(added);
+            ed.selected = ed.doc.walls.keys().next().copied();
+            ed.touch();
+        }
+        170 => println!("problems: {:?}", ed.issues.iter().map(|i| i.what.clone()).collect::<Vec<_>>()),
+        // a texture from the browser onto a wall in 2D, while the Draw tool is on
+        172 => {
+            println!("textures in the browser: {:?}", ed.library);
+            ed.fake_pointer = off_view;
+            buttons.press(left);
+            touches.send(tap(TouchPhase::Started, thumb(0)));
+        }
+        175 => {
+            touches.send(tap(TouchPhase::Ended, thumb(0)));
+        }
+        176 => to(ed, Vec3::new(1.0, 0.0, 0.0)),
+        180 => {
+            println!("holding it over a wall: {} / preview {:?} / undo steps {}", status(ed), ed.preview, ed.undo.len());
+            picture(&mut commands, "drag.png");
+        }
+        182 => buttons.release(left),
+        184 => println!("dropped: {} / {} / undo steps {}", status(ed), on_walls(ed), ed.undo.len()),
+        // Shift: a fill from the wall at x 2, which stops at the blue wall
+        186 => {
+            ed.fake_pointer = off_view;
+            buttons.press(left);
+            touches.send(tap(TouchPhase::Started, thumb(3)));
+        }
+        189 => {
+            touches.send(tap(TouchPhase::Ended, thumb(3)));
+        }
+        190 => to(ed, Vec3::new(2.0, 0.0, 1.5)),
+        194 => {
+            println!("holding it with Shift: {} / preview {:?}", status(ed), ed.preview);
+            picture(&mut commands, "flood.png");
+        }
+        196 => buttons.release(left),
+        198 => {
+            keyboard.release(KeyCode::ShiftLeft);
+            println!("flooded: {} / {} / undo steps {}", status(ed), on_walls(ed), ed.undo.len());
+            ed.undo();
+            println!("flood undone in one step: {}", on_walls(ed));
+            ed.redo();
+        }
+        // on empty ground nothing happens, and it says so
+        200 => {
+            ed.fake_pointer = off_view;
+            buttons.press(left);
+            touches.send(tap(TouchPhase::Started, thumb(1)));
+        }
+        203 => {
+            touches.send(tap(TouchPhase::Ended, thumb(1)));
+        }
+        204 => to(ed, Vec3::new(-6.0, 0.0, -6.0)),
+        208 => println!("over nothing: {} / cursor {:?}", status(ed), ed.icon),
+        210 => buttons.release(left),
+        212 => println!("after dropping on nothing: {} / undo steps {}", status(ed), ed.undo.len()),
+        // pictures dropped on the window from outside, one good and one not a picture
+        214 => {
+            let folder = std::env::temp_dir();
+            let (good, bad) = (folder.join("eza_drive_import.png"), folder.join("eza_drive_notes.txt"));
+            let _ = std::fs::write(&bad, "hello");
+            let _ = std::fs::write(&good, texture::plain_png([200, 200, 210]));
+            files.send(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: bad });
+        }
+        215 => println!("after a bad import: {}", status(ed)),
+        216 => {
+            files.send(FileDragAndDrop::DroppedFile { window: window_entity, path_buf: std::env::temp_dir().join("eza_drive_import.png") });
+        }
+        218 => println!("after importing: {} / {:?}", status(ed), ed.library),
+        // a texture whose file has gone is shown as missing and listed as a problem
+        220 => {
+            let id = ed.doc.walls.keys().last().copied();
+            ed.edit(|doc| doc.paint(&id.into_iter().collect::<Vec<_>>(), "textures/gone.png"));
+        }
+        // the problem list needs a frame or two after the picture has been asked for
+        232 => println!("problems: {:?} / broken {:?}", ed.issues.iter().map(|i| i.what.clone()).collect::<Vec<_>>(), ed.broken),
+        236 => {
+            ed.flip();
+            let center = ed.doc.bounds().map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0]);
+            if let Some(c) = center {
+                ed.selected = None;
+                ed.touch();
+                ed.eye = Vec3::new(c[0] as f32 - 1.0, 5.5, c[1] as f32 + 9.0);
+                ed.yaw = 0.0;
+                ed.pitch = -0.45;
+            }
+        }
+        244 => picture(&mut commands, "textured3d.png"),
+        // a drop in 3D lands on the wall under the pointer
+        248 => {
+            ed.fake_pointer = off_view;
+            buttons.press(left);
+            touches.send(tap(TouchPhase::Started, thumb(1)));
+        }
+        251 => {
+            touches.send(tap(TouchPhase::Ended, thumb(1)));
+        }
+        252 => to(ed, Vec3::new(1.0, 1.5, 0.1)),
+        256 => println!("holding it in 3D: {} / preview {:?}", status(ed), ed.preview),
+        258 => buttons.release(left),
+        260 => {
+            println!("dropped in 3D: {} / {}", status(ed), on_walls(ed));
+            ed.undo();
+        }
+        // a wall made 4 m longer and 2 m taller shows more repeats, not bigger ones
+        262 => {
+            let (id, _) = ed.doc.walls.iter().next().map(|(id, w)| (*id, w.a)).unwrap_or_default();
+            let start = ed.doc.walls.get(&id).map(|w| w.a);
+            ed.edit(|doc| {
+                if let Some(v) = start {
+                    doc.move_vertex(v, [-4.0, 0.0]);
+                }
+                if let Some(w) = doc.walls.get_mut(&id) {
+                    w.height = 5.0;
+                }
+            });
+        }
+        268 => picture(&mut commands, "stretched.png"),
+        272 => ed.undo(),
+        276 => {
+            ed.flip();
+            ed.selected = ed.doc.walls.keys().next().copied();
+            ed.touch();
+        }
+        _ => {}
+    }
+}

@@ -70,6 +70,7 @@ gui window "counter" centered=true gap=12
 | **Bigger programs** | functions with default values, classes (`data` with methods, `from`, `super`), `match`, ranges (`1 to 10`), `in`, `x, y = position`, modules (`use "file.eza"`), tests (`eza test`) |
 | **Time travel** | `rewind`, `persist` (changes that undo themselves), `mimic` (predict the future), and the F1 debugger |
 | **Help with mistakes** | Errors underline the exact spot, show the values involved and **how they got that way** (from the change history), and suggest a fix. Games pause on the frame it went wrong, so you can step back and watch. `eza check` finds mistakes before running, including the wrong kind of value (`score - "5"`, `name.uper()`, `goblin.nmae`) without you ever writing types, and VS Code shows them while you type; `eza explain E003` explains any error |
+| **Level editor** | `eza edit` draws walls on a grid and flips instantly to the same level in 3D, where you drag walls taller, thicker or into place. One `level "castle.level"` line puts it in your game. Drag textures onto walls, or Shift-drag to fill a whole room. |
 | **Sharing** | `eza build game.eza` makes a `.exe` your friends can run without installing anything |
 
 ## Commands
@@ -80,6 +81,7 @@ eza run tool.eza a b  run in the terminal only; a and b reach the script as `arg
 eza check game.eza    find mistakes without running
 eza test              run the tests in every .eza file in this folder
 eza build game.eza    make dist/game/game.exe to share
+eza edit castle.level draw a level in the level editor
 eza                   type code line by line
 ```
 
@@ -91,9 +93,11 @@ Only needed if you want to change Eza itself. You need [Rust](https://rustup.rs)
 cargo build --release --features engine
 ```
 
+While working on Eza itself, leave out `--release`: after the first build, a change rebuilds in about 15 seconds instead of a minute. `cargo test` runs the tests, and `powershell -ExecutionPolicy Bypass -File tests\editor_check.ps1` works the level editor in a real window, in both views, and compares what happens with `tests\editor\drive.expected`.
+
 `powershell -ExecutionPolicy Bypass -File package\make-release.ps1` builds Eza and packs `target\Eza-Windows.zip`, the file that goes on the Releases page.
 
-Eza is written in Rust and uses [Bevy](https://bevyengine.org) for windows, graphics and sound.
+Eza is written in Rust and uses [Bevy](https://bevyengine.org) for windows, graphics and sound. The level editor's icons are from Microsoft's [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT licence, see `assets/icons`), and its fonts are [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (SIL Open Font Licence, see `assets/fonts`).
 
 ## License
 

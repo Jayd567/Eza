@@ -1,0 +1,1685 @@
+//! The level document: what `eza edit` draws and `level "castle.level"` in a `scene` loads.
+//! Walls share vertices, so a corner stays joined however it's moved. Everything the editor
+//! shows (2D lines, 3D walls) is worked out from this; nothing else holds a copy of the geometry.
+//! Plain data with no engine in it, so the rules here are tested without opening a window.
+use crate::value::{Obj, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+/// Bumped when the file format changes.
+pub const FORMAT: f64 = 2.0;
+pub const DEFAULT_HEIGHT: f64 = 3.0;
+pub const DEFAULT_THICKNESS: f64 = 0.2;
+/// How many meters one repeat of a texture covers, to match the one meter grid.
+pub const DEFAULT_TILE: f64 = 1.0;
+/// How near (in meters, whatever the zoom) a vertex or midpoint must be to offer a connection.
+pub const CONNECT_RANGE: f64 = 0.5;
+/// Walls shorter than this aren't walls, they're slips of the mouse.
+pub const MIN_LENGTH: f64 = 0.05;
+const SAME_POINT: f64 = 1e-6;
+/// How far from a wall (in meters) it still counts as nearby for parallel and 90 degree guides.
+const GUIDE_NEAR: f64 = 10.0;
+/// A wall being drawn has no direction worth lining up until it's this long.
+const GUIDE_MIN_LENGTH: f64 = 0.5;
+/// Walls this close to parallel (as the sine of the angle) are treated as parallel.
+const NEARLY_PARALLEL: f64 = 1e-3;
+
+/// A point on the ground: x, z in meters.
+pub type P = [f64; 2];
+
+/// A texture on a wall.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Surface {
+    /// where the picture is, from the level's own folder
+    pub file: String,
+    /// how many meters one repeat covers
+    pub tile: f64,
+    /// one copy across each face instead of repeating
+    pub fit: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Wall {
+    pub a: u64,
+    pub b: u64,
+    pub height: f64,
+    pub thickness: f64,
+    pub surface: Option<Surface>,
+}
+
+/// Where a point landed after snapping.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Snap {
+    Free(P),
+    Vertex(u64),
+    /// on an existing wall, which gets split there when the edit is finished
+    OnWall(u64, P),
+}
+
+/// What snapping may use. `grid` and `connect` switch independently.
+#[derive(Clone, Copy)]
+pub struct SnapRules {
+    pub grid: bool,
+    pub connect: bool,
+    pub range: f64,
+}
+
+/// A wall as a box: what both the editor's 3D view and a running game draw.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct WallBox {
+    pub center: [f64; 3],
+    /// length, height, thickness
+    pub size: [f64; 3],
+    /// turn around the up axis, in degrees
+    pub yaw: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GuideKind {
+    Parallel,
+    Right,
+    /// level with a corner or a wall's midpoint
+    Line,
+}
+
+/// A line to show while something is being lined up.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Guide {
+    pub from: P,
+    pub to: P,
+    pub kind: GuideKind,
+    /// the wall it's lined up with
+    pub wall: Option<u64>,
+}
+
+/// Where a point landed after lining it up, and why.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Aligned {
+    pub point: P,
+    pub guides: Vec<Guide>,
+}
+
+/// How to put a problem right. Nothing happens until someone asks for it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Fix {
+    Attach(Vec<(u64, Snap)>),
+    Collapse(u64),
+    /// joins two crossing walls where they cross
+    Cut(u64, u64, P),
+    /// takes a texture that can't be shown off the walls using it
+    ClearTexture(String),
+}
+
+/// Something in the level that's probably a mistake.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Issue {
+    pub what: String,
+    /// how big it is, in meters
+    pub size: Option<f64>,
+    pub at: P,
+    /// where the fix would move `at` to
+    pub to: Option<P>,
+    pub fix: Fix,
+}
+
+/// The editor's choices that outlast one level.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Settings {
+    pub grid_snap: bool,
+    pub connect: bool,
+    pub guides: bool,
+    pub show_grid: bool,
+    pub join_range: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { grid_snap: true, connect: true, guides: true, show_grid: true, join_range: CONNECT_RANGE }
+    }
+}
+
+impl Settings {
+    pub fn to_text(self) -> Result<String, String> {
+        let mut o = Obj::new("dict");
+        o.set("grid_snap", Value::Bool(self.grid_snap));
+        o.set("connect", Value::Bool(self.connect));
+        o.set("guides", Value::Bool(self.guides));
+        o.set("show_grid", Value::Bool(self.show_grid));
+        o.set("join_range", Value::Num(self.join_range));
+        crate::json::to_json(&Value::obj(o))
+    }
+
+    /// Anything missing or unreadable keeps its default: settings are never worth refusing to start.
+    pub fn from_text(text: &str) -> Settings {
+        let mut s = Settings::default();
+        let Ok(Value::Obj(o)) = crate::json::from_json(text) else { return s };
+        let flag = |k: &str, d: bool| if let Some(Value::Bool(b)) = o.get(k) { *b } else { d };
+        s.grid_snap = flag("grid_snap", s.grid_snap);
+        s.connect = flag("connect", s.connect);
+        s.guides = flag("guides", s.guides);
+        s.show_grid = flag("show_grid", s.show_grid);
+        if let Some(Value::Num(x)) = o.get("join_range") {
+            if *x > 0.0 {
+                s.join_range = *x;
+            }
+        }
+        s
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Level {
+    pub verts: BTreeMap<u64, P>,
+    pub walls: BTreeMap<u64, Wall>,
+    next_id: u64,
+    /// how many times the level has been saved. Not part of what the level is, so two levels
+    /// with the same walls are the same level whatever this says.
+    pub revision: u64,
+}
+
+/// Which walls meet at each corner, worked out once for a job that needs to ask many times.
+type Links = HashMap<u64, Vec<u64>>;
+
+/// Things on the ground sorted into squares, so what's near a spot can be found without looking
+/// at everything in the level.
+struct Cells {
+    size: f64,
+    squares: HashMap<(i64, i64), Vec<u64>>,
+}
+
+impl Cells {
+    fn new(size: f64) -> Cells {
+        Cells { size, squares: HashMap::new() }
+    }
+
+    fn square(&self, p: P) -> (i64, i64) {
+        ((p[0] / self.size).floor() as i64, (p[1] / self.size).floor() as i64)
+    }
+
+    /// Every square between two corners of a box.
+    fn squares_in(&self, lo: P, hi: P) -> impl Iterator<Item = (i64, i64)> {
+        let (from, to) = (self.square(lo), self.square(hi));
+        (from.0..=to.0).flat_map(move |x| (from.1..=to.1).map(move |z| (x, z)))
+    }
+
+    fn add(&mut self, id: u64, a: P, b: P) {
+        let (lo, hi) = box_around(a, b, 0.0);
+        for square in self.squares_in(lo, hi).collect::<Vec<_>>() {
+            self.squares.entry(square).or_default().push(id);
+        }
+    }
+
+    /// What's in the squares touching a box, each once, in order.
+    fn near(&self, lo: P, hi: P) -> Vec<u64> {
+        let mut found: Vec<u64> = self.squares_in(lo, hi).filter_map(|s| self.squares.get(&s)).flatten().copied().collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// The smallest box around two points, with room to spare on every side.
+fn box_around(a: P, b: P, spare: f64) -> (P, P) {
+    ([a[0].min(b[0]) - spare, a[1].min(b[1]) - spare], [a[0].max(b[0]) + spare, a[1].max(b[1]) + spare])
+}
+
+impl PartialEq for Level {
+    fn eq(&self, other: &Level) -> bool {
+        self.verts == other.verts && self.walls == other.walls && self.next_id == other.next_id
+    }
+}
+
+/// Writes a file so that a failure at any point leaves the old one whole: everything goes to a
+/// temporary file, reaches the disk, and only then takes the old one's place.
+pub fn write_safely(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn dist(a: P, b: P) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// The nearest point to `p` on the line from `a` to `b`.
+fn closest_on(p: P, a: P, b: P) -> P {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len2 = d[0] * d[0] + d[1] * d[1];
+    if len2 == 0.0 {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2).clamp(0.0, 1.0);
+    [a[0] + d[0] * t, a[1] + d[1] * t]
+}
+
+/// `p` turned around `about`.
+pub fn turned(p: P, about: P, degrees: f64) -> P {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let d = [p[0] - about[0], p[1] - about[1]];
+    [about[0] + d[0] * cos - d[1] * sin, about[1] + d[0] * sin + d[1] * cos]
+}
+
+/// Whether `p` lies on the wall from `a` to `b`, away from both ends.
+fn inside(p: P, a: P, b: P) -> bool {
+    dist(p, closest_on(p, a, b)) < SAME_POINT && dist(p, a) > SAME_POINT && dist(p, b) > SAME_POINT
+}
+
+/// The nearest point to `p` on the endless line through `a` and `b`.
+fn closest_on_line(p: P, a: P, b: P) -> P {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len2 = (d[0] * d[0] + d[1] * d[1]).max(1e-12);
+    let t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2;
+    [a[0] + d[0] * t, a[1] + d[1] * t]
+}
+
+impl Level {
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn add_vertex(&mut self, p: P) -> u64 {
+        let id = self.new_id();
+        self.verts.insert(id, p);
+        id
+    }
+
+    pub fn ends(&self, wall: u64) -> Option<(P, P)> {
+        let w = self.walls.get(&wall)?;
+        Some((*self.verts.get(&w.a)?, *self.verts.get(&w.b)?))
+    }
+
+    pub fn length(&self, wall: u64) -> f64 {
+        self.ends(wall).map_or(0.0, |(a, b)| dist(a, b))
+    }
+
+    pub fn point_of(&self, s: Snap) -> P {
+        match s {
+            Snap::Free(p) | Snap::OnWall(_, p) => p,
+            Snap::Vertex(v) => self.verts.get(&v).copied().unwrap_or([0.0, 0.0]),
+        }
+    }
+
+    fn vertex_at(&self, p: P) -> Option<u64> {
+        self.verts.iter().find(|(_, q)| dist(p, **q) < SAME_POINT).map(|(id, _)| *id)
+    }
+
+    /// The wall running through `p`, ignoring walls that touch vertex `skip`.
+    fn wall_through(&self, p: P, skip: Option<u64>) -> Option<u64> {
+        self.walls.iter().find_map(|(id, w)| {
+            if skip == Some(w.a) || skip == Some(w.b) {
+                return None;
+            }
+            let (a, b) = self.ends(*id)?;
+            (dist(p, closest_on(p, a, b)) < SAME_POINT).then_some(*id)
+        })
+    }
+
+    /// Resolves a cursor position against the level. Vertices win; after those comes the
+    /// nearest wall midpoint or grid point lying on a wall; then the plain grid.
+    /// Vertices in `skip`, and walls touching them, are ignored (they're the ones being dragged).
+    pub fn snap(&self, p: P, rules: SnapRules, skip: &[u64]) -> Snap {
+        let grid = if rules.grid { [p[0].round(), p[1].round()] } else { p };
+        if !rules.connect {
+            return Snap::Free(grid);
+        }
+        let near_vertex = self
+            .verts
+            .iter()
+            .filter(|(id, _)| !skip.contains(id))
+            .map(|(id, q)| (*id, dist(p, *q)))
+            .filter(|(_, d)| *d <= rules.range)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((v, _)) = near_vertex {
+            return Snap::Vertex(v);
+        }
+        let mut best: Option<(f64, u64, P)> = None;
+        for (id, w) in &self.walls {
+            if skip.contains(&w.a) || skip.contains(&w.b) {
+                continue;
+            }
+            let Some((a, b)) = self.ends(*id) else { continue };
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let mut offer = |q: P| {
+                let d = dist(p, q);
+                if d <= rules.range && best.is_none_or(|x| d < x.0) {
+                    best = Some((d, *id, q));
+                }
+            };
+            offer(mid);
+            if rules.grid && dist(grid, closest_on(grid, a, b)) < SAME_POINT {
+                offer(grid);
+            }
+        }
+        match best {
+            Some((_, wall, q)) => Snap::OnWall(wall, q),
+            None => Snap::Free(grid),
+        }
+    }
+
+    /// Lines `p` up with what's around it, if it's close to something useful. A wall from one of
+    /// the `anchors` can run parallel or at 90 degrees to a nearby wall; failing that the point can
+    /// sit level with a corner or a wall's midpoint. It only ever nudges by up to `reach`, so
+    /// anything further off stays exactly where it was put.
+    pub fn align(&self, p: P, anchors: &[P], skip: &[u64], rules: SnapRules, reach: f64) -> Option<Aligned> {
+        let moving = |w: &Wall| skip.contains(&w.a) || skip.contains(&w.b);
+        let mut best: Option<((bool, f64), Guide)> = None;
+        for (id, _) in self.walls.iter().filter(|(_, w)| !moving(w)) {
+            let Some((a, b)) = self.ends(*id) else { continue };
+            let len = dist(a, b);
+            if len < MIN_LENGTH {
+                continue;
+            }
+            let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+            let near = |q: P| dist(q, closest_on(q, a, b)) <= GUIDE_NEAR;
+            for &from in anchors.iter().filter(|q| near(**q) || near(p)) {
+                // a wall meeting the anchor is the likeliest thing to line up with
+                let joined = dist(from, a) < SAME_POINT || dist(from, b) < SAME_POINT;
+                let v = [p[0] - from[0], p[1] - from[1]];
+                for (dir, kind) in [(d, GuideKind::Parallel), ([-d[1], d[0]], GuideKind::Right)] {
+                    let along = v[0] * dir[0] + v[1] * dir[1];
+                    let off = (v[0] * dir[1] - v[1] * dir[0]).abs();
+                    let rank = (!joined, off);
+                    if along.abs() < GUIDE_MIN_LENGTH || off > reach || best.is_some_and(|x| x.0 <= rank) {
+                        continue;
+                    }
+                    let length = if rules.grid && along.round() != 0.0 { along.round() } else { along };
+                    let to = [from[0] + dir[0] * length, from[1] + dir[1] * length];
+                    best = Some((rank, Guide { from, to, kind, wall: Some(*id) }));
+                }
+            }
+        }
+        if let Some((_, g)) = best {
+            return Some(Aligned { point: g.to, guides: vec![g] });
+        }
+
+        let base = if rules.grid { [p[0].round(), p[1].round()] } else { p };
+        let mut points: Vec<P> = self.verts.iter().filter(|(id, _)| !skip.contains(id)).map(|(_, q)| *q).collect();
+        points.extend(self.walls.iter().filter(|(_, w)| !moving(w)).filter_map(|(id, _)| {
+            let (a, b) = self.ends(*id)?;
+            Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])
+        }));
+        points.extend(anchors);
+        let level_with = |axis: usize| {
+            points
+                .iter()
+                .filter(|q| (q[axis] - base[axis]).abs() <= reach && dist(**q, base) > MIN_LENGTH)
+                .min_by(|x, y| dist(**x, base).total_cmp(&dist(**y, base)))
+                .copied()
+        };
+        let (x, z) = (level_with(0), level_with(1));
+        if x.is_none() && z.is_none() {
+            return None;
+        }
+        let point = [x.map_or(base[0], |q| q[0]), z.map_or(base[1], |q| q[1])];
+        let guides = [x, z].into_iter().flatten().map(|from| Guide { from, to: point, kind: GuideKind::Line, wall: None }).collect();
+        Some(Aligned { point, guides })
+    }
+
+    /// Cuts a wall in two at `p`. The first half keeps the wall's id, the second is a new wall
+    /// with the same properties. Gives the vertex at the cut.
+    pub fn split_wall(&mut self, wall: u64, p: P) -> Option<u64> {
+        let old = self.walls.get(&wall)?.clone();
+        let v = self.add_vertex(p);
+        self.walls.get_mut(&wall)?.b = v;
+        let id = self.new_id();
+        self.walls.insert(id, Wall { a: v, ..old });
+        Some(v)
+    }
+
+    /// The vertex for a snap result, making it (and splitting a wall) if needed.
+    fn vertex_for(&mut self, s: Snap) -> Option<u64> {
+        match s {
+            Snap::Vertex(v) => self.verts.contains_key(&v).then_some(v),
+            Snap::Free(p) | Snap::OnWall(_, p) => {
+                if let Some(v) = self.vertex_at(p) {
+                    return Some(v);
+                }
+                match self.wall_through(p, None) {
+                    Some(w) => self.split_wall(w, p),
+                    None => Some(self.add_vertex(p)),
+                }
+            }
+        }
+    }
+
+    /// Adds a wall between two snap results. If it would be too short, or a copy of a wall
+    /// that's already there, nothing changes and it gives `None`.
+    pub fn add_wall(&mut self, a: Snap, b: Snap, height: f64, thickness: f64) -> Option<u64> {
+        if dist(self.point_of(a), self.point_of(b)) < MIN_LENGTH {
+            return None;
+        }
+        let before = self.clone();
+        let added = (|| {
+            let (va, vb) = (self.vertex_for(a)?, self.vertex_for(b)?);
+            let copy = self.walls.values().any(|w| (w.a == va && w.b == vb) || (w.a == vb && w.b == va));
+            if va == vb || copy {
+                return None;
+            }
+            let id = self.new_id();
+            self.walls.insert(id, Wall { a: va, b: vb, height, thickness, surface: None });
+            Some(id)
+        })();
+        if added.is_none() {
+            *self = before;
+        }
+        added
+    }
+
+    pub fn move_vertex(&mut self, v: u64, p: P) {
+        if let Some(q) = self.verts.get_mut(&v) {
+            *q = p;
+        }
+    }
+
+    /// Replaces vertex `from` with `to`. Walls this collapses or duplicates are removed.
+    fn merge(&mut self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        for w in self.walls.values_mut() {
+            if w.a == from {
+                w.a = to;
+            }
+            if w.b == from {
+                w.b = to;
+            }
+        }
+        self.verts.remove(&from);
+        let mut seen = vec![];
+        self.walls.retain(|_, w| {
+            let pair = (w.a.min(w.b), w.a.max(w.b));
+            let keep = w.a != w.b && !seen.contains(&pair);
+            seen.push(pair);
+            keep
+        });
+    }
+
+    /// Finishes dragging vertex `v`: joins it to whatever it was dropped on.
+    pub fn attach(&mut self, v: u64, s: Snap) {
+        match s {
+            Snap::Free(_) => {}
+            Snap::Vertex(t) => self.merge(v, t),
+            Snap::OnWall(_, p) => {
+                self.move_vertex(v, p);
+                if let Some(cut) = self.wall_through(p, Some(v)).and_then(|w| self.split_wall(w, p)) {
+                    self.merge(v, cut);
+                }
+            }
+        }
+        // a wall dragged down to nothing is gone, not a speck left in the level
+        for id in self.walls_at(v) {
+            if self.length(id) < MIN_LENGTH {
+                self.repair(&Fix::Collapse(id));
+            }
+        }
+        self.prune();
+    }
+
+    pub fn walls_at(&self, v: u64) -> Vec<u64> {
+        self.walls.iter().filter(|(_, w)| w.a == v || w.b == v).map(|(id, _)| *id).collect()
+    }
+
+    /// How far a wall runs from the line through `a` and `b`, if it's parallel to it.
+    fn parallel_offset(&self, wall: u64, a: P, b: P) -> Option<f64> {
+        let (c, d) = self.ends(wall)?;
+        let (u, v) = ([d[0] - c[0], d[1] - c[1]], [b[0] - a[0], b[1] - a[1]]);
+        let lengths = (u[0].hypot(u[1]) * v[0].hypot(v[1])).max(1e-12);
+        ((u[0] * v[1] - u[1] * v[0]).abs() / lengths < NEARLY_PARALLEL).then(|| dist(c, closest_on_line(c, a, b)))
+    }
+
+    fn links(&self) -> Links {
+        let mut links = Links::new();
+        for (id, w) in &self.walls {
+            links.entry(w.a).or_default().push(*id);
+            links.entry(w.b).or_default().push(*id);
+        }
+        links
+    }
+
+    /// What vertex `v` looks like it was meant to join: a loose end looks up to `range` away,
+    /// anything else only counts if it's in exactly the same place.
+    fn meant_to_join(&self, v: u64, range: f64, links: &Links, corners: &Cells, spans: &Cells) -> Option<(Snap, P)> {
+        let p = *self.verts.get(&v)?;
+        let own = links.get(&v).cloned().unwrap_or_default();
+        let mut close = vec![v];
+        for w in own.iter().filter_map(|id| self.walls.get(id)) {
+            close.extend([w.a, w.b]);
+        }
+        let loose = own.len() == 1;
+        let reach = if loose { range } else { SAME_POINT };
+        // walls side by side are deliberate however close they are, so that's never a gap
+        let beside = |a: P, b: P| loose && self.parallel_offset(own[0], a, b).is_some_and(|d| d > NEARLY_PARALLEL);
+        // and a wall running along another is an overlap, which `check` reports as one problem
+        let along = |a: P, b: P| own.iter().any(|w| self.parallel_offset(*w, a, b).is_some_and(|d| d <= NEARLY_PARALLEL));
+        let (lo, hi) = box_around(p, p, reach + SAME_POINT);
+        let corner = corners
+            .near(lo, hi)
+            .into_iter()
+            .filter_map(|t| Some((t, *self.verts.get(&t)?)))
+            .filter(|(t, q)| {
+                !close.contains(t)
+                    && dist(p, *q) <= reach
+                    && !links.get(t).is_some_and(|walls| walls.iter().any(|w| self.ends(*w).is_some_and(|(a, b)| beside(a, b))))
+            })
+            .min_by(|x, y| dist(p, x.1).total_cmp(&dist(p, y.1)))
+            .map(|(t, q)| (Snap::Vertex(t), q));
+        if corner.is_some() {
+            return corner;
+        }
+        spans
+            .near(lo, hi)
+            .into_iter()
+            .filter(|id| self.walls.get(id).is_some_and(|w| !close.contains(&w.a) && !close.contains(&w.b)))
+            .filter_map(|id| {
+                let (a, b) = self.ends(id)?;
+                let q = closest_on(p, a, b);
+                (dist(p, q) <= reach && inside(q, a, b) && !beside(a, b) && !along(a, b)).then_some((Snap::OnWall(id, q), q))
+            })
+            .min_by(|x, y| dist(p, x.1).total_cmp(&dist(p, y.1)))
+    }
+
+    /// Things in the level that are probably mistakes, each with a way to put it right. Nothing
+    /// here changes the level: openings wider than `range` and deliberate layouts are left alone,
+    /// and a fix only happens when someone asks for it.
+    pub fn check(&self, range: f64) -> Vec<Issue> {
+        // squares about one wall across, whatever the size of the level
+        let size = self.bounds().map_or(1.0, |(lo, hi)| (hi[0] - lo[0]).max(hi[1] - lo[1]) / (self.walls.len().max(1) as f64).sqrt());
+        self.check_in_squares(range, size.max(range * 2.0).max(1.0))
+    }
+
+    fn check_in_squares(&self, range: f64, size: f64) -> Vec<Issue> {
+        let mut out = vec![];
+        let walls: Vec<(u64, P, P)> = self.walls.keys().filter_map(|id| self.ends(*id).map(|(a, b)| (*id, a, b))).collect();
+        for (id, a, b) in &walls {
+            if dist(*a, *b) < MIN_LENGTH {
+                out.push(Issue { what: "Wall too short".to_string(), size: Some(dist(*a, *b)), at: *a, to: Some(*b), fix: Fix::Collapse(*id) });
+            }
+        }
+        let links = self.links();
+        let (mut corners, mut spans) = (Cells::new(size), Cells::new(size));
+        for (v, p) in &self.verts {
+            corners.add(*v, *p, *p);
+        }
+        for (id, a, b) in &walls {
+            spans.add(*id, *a, *b);
+        }
+        let mut pairs = BTreeSet::new();
+        for (v, p) in &self.verts {
+            let Some((target, q)) = self.meant_to_join(*v, range, &links, &corners, &spans) else { continue };
+            if let Snap::Vertex(t) = target {
+                if !pairs.insert((*v.min(&t), *v.max(&t))) {
+                    continue;
+                }
+            }
+            let gap = dist(*p, q);
+            let (what, size) = if gap < SAME_POINT { ("Corner not joined", None) } else { ("Gap", Some(gap)) };
+            out.push(Issue { what: what.to_string(), size, at: *p, to: Some(q), fix: Fix::Attach(vec![(*v, target)]) });
+        }
+        for (one, a, b) in &walls {
+            let (lo, hi) = box_around(*a, *b, SAME_POINT);
+            for two in spans.near(lo, hi).iter().filter(|two| *two > one) {
+                let Some((c, d)) = self.ends(*two) else { continue };
+                let (c, d) = (&c, &d);
+                if dist(*a, *b) < MIN_LENGTH || dist(*c, *d) < MIN_LENGTH {
+                    continue;
+                }
+                let (u, w) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+                let cross = u[0] * w[1] - u[1] * w[0];
+                let to_c = [c[0] - a[0], c[1] - a[1]];
+                if cross.abs() / (dist(*a, *b) * dist(*c, *d)) < SAME_POINT {
+                    let (Some(wall_one), Some(wall_two)) = (self.walls.get(one), self.walls.get(two)) else { continue };
+                    let ends = [(wall_two.a, *c, *one, *a, *b), (wall_two.b, *d, *one, *a, *b), (wall_one.a, *a, *two, *c, *d), (wall_one.b, *b, *two, *c, *d)];
+                    let cuts: Vec<(u64, Snap)> =
+                        ends.iter().filter(|e| inside(e.1, e.3, e.4)).map(|e| (e.0, Snap::OnWall(e.2, e.1))).collect();
+                    if let Some(first) = cuts.first() {
+                        out.push(Issue { what: "Walls overlap".to_string(), size: None, at: self.point_of(first.1), to: None, fix: Fix::Attach(cuts) });
+                    }
+                } else {
+                    let t = (to_c[0] * w[1] - to_c[1] * w[0]) / cross;
+                    let s = (to_c[0] * u[1] - to_c[1] * u[0]) / cross;
+                    let at = [a[0] + u[0] * t, a[1] + u[1] * t];
+                    if t > 0.0 && t < 1.0 && s > 0.0 && s < 1.0 && inside(at, *a, *b) && inside(at, *c, *d) {
+                        out.push(Issue { what: "Walls cross".to_string(), size: None, at, to: None, fix: Fix::Cut(*one, *two, at) });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Carries out a fix from `check`.
+    pub fn repair(&mut self, fix: &Fix) {
+        match fix {
+            Fix::Attach(joins) => {
+                for (v, target) in joins {
+                    self.attach(*v, *target);
+                }
+            }
+            Fix::Collapse(wall) => {
+                if let Some(w) = self.walls.get(wall).cloned() {
+                    self.merge(w.b, w.a);
+                }
+            }
+            Fix::Cut(one, two, at) => {
+                if let (Some(v), Some(cut)) = (self.split_wall(*one, *at), self.split_wall(*two, *at)) {
+                    self.merge(cut, v);
+                }
+            }
+            Fix::ClearTexture(file) => {
+                for w in self.walls.values_mut() {
+                    if w.surface.as_ref().is_some_and(|s| s.file == *file) {
+                        w.surface = None;
+                    }
+                }
+            }
+        }
+        self.prune();
+    }
+
+    /// How many separate groups of connected walls there are.
+    pub fn parts(&self) -> usize {
+        self.groups().len()
+    }
+
+    /// The walls of each separate part, in order of their lowest wall, each part's walls in order.
+    /// What the editor's hierarchy shows as folders.
+    pub fn groups(&self) -> Vec<Vec<u64>> {
+        let mut group: HashMap<u64, u64> = self.verts.keys().map(|v| (*v, *v)).collect();
+        // every look-up shortens the way to the top, so long chains of walls stay quick
+        fn root(group: &mut HashMap<u64, u64>, v: u64) -> u64 {
+            let mut top = v;
+            while let Some(up) = group.get(&top).copied().filter(|up| *up != top) {
+                top = up;
+            }
+            let mut at = v;
+            while at != top {
+                at = group.insert(at, top).unwrap_or(top);
+            }
+            top
+        }
+        for w in self.walls.values() {
+            let (a, b) = (root(&mut group, w.a), root(&mut group, w.b));
+            group.insert(a, b);
+        }
+        // walls come in id order, so each part's first wall is its lowest
+        let mut order: HashMap<u64, usize> = HashMap::new();
+        let mut out: Vec<Vec<u64>> = vec![];
+        for (id, w) in &self.walls {
+            let top = root(&mut group, w.a);
+            let n = *order.entry(top).or_insert_with(|| {
+                out.push(vec![]);
+                out.len() - 1
+            });
+            out[n].push(*id);
+        }
+        out
+    }
+
+    /// How many wall ends aren't joined to anything.
+    pub fn open_ends(&self) -> usize {
+        let links = self.links();
+        self.verts.keys().filter(|v| links.get(v).is_some_and(|walls| walls.len() == 1)).count()
+    }
+
+    /// Puts a texture on some walls. A wall that already has one keeps its tiling.
+    pub fn paint(&mut self, walls: &[u64], file: &str) {
+        for id in walls {
+            if let Some(w) = self.walls.get_mut(id) {
+                let (tile, fit) = w.surface.as_ref().map_or((DEFAULT_TILE, false), |s| (s.tile, s.fit));
+                w.surface = Some(Surface { file: file.to_string(), tile, fit });
+            }
+        }
+    }
+
+    /// The walls a flood from `wall` reaches: joined to it corner by corner, and looking the same
+    /// as it does now. A different texture is where the flood stops, like a fill in a paint program.
+    pub fn region(&self, wall: u64) -> Vec<u64> {
+        let Some(start) = self.walls.get(&wall) else { return vec![] };
+        let look = |w: &Wall| w.surface.as_ref().map(|s| s.file.clone());
+        let mut at: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (id, w) in self.walls.iter().filter(|(_, w)| look(w) == look(start)) {
+            at.entry(w.a).or_default().push(*id);
+            at.entry(w.b).or_default().push(*id);
+        }
+        let (mut found, mut next) = (BTreeSet::from([wall]), vec![wall]);
+        while let Some(id) = next.pop() {
+            let w = &self.walls[&id];
+            for neighbour in [w.a, w.b].iter().filter_map(|v| at.get(v)).flatten() {
+                if found.insert(*neighbour) {
+                    next.push(*neighbour);
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// Every texture the level uses.
+    pub fn textures(&self) -> Vec<String> {
+        let files: BTreeSet<&String> = self.walls.values().filter_map(|w| w.surface.as_ref()).map(|s| &s.file).collect();
+        files.into_iter().cloned().collect()
+    }
+
+    pub fn delete_wall(&mut self, wall: u64) {
+        self.walls.remove(&wall);
+        self.prune();
+    }
+
+    /// Removes vertices no wall uses.
+    fn prune(&mut self) {
+        let used: Vec<u64> = self.walls.values().flat_map(|w| [w.a, w.b]).collect();
+        self.verts.retain(|id, _| used.contains(id));
+    }
+
+    /// Whether wall `id` should reach past vertex `v` to fill a corner: yes if another wall
+    /// meets it there, unless a wall carries straight on (they'd overlap and flicker).
+    fn fills_corner(&self, id: u64, around: &[u64], dir: P) -> bool {
+        let mut others = around.iter().filter(|o| **o != id).peekable();
+        others.peek().is_some()
+            && !others.any(|o| {
+                self.ends(*o).is_some_and(|(a, b)| {
+                    let len = dist(a, b).max(1e-12);
+                    ((b[0] - a[0]) * dir[1] - (b[1] - a[1]) * dir[0]).abs() / len < 1e-6
+                })
+            })
+    }
+
+    /// The box for a wall. An end joined to another wall reaches half a thickness further,
+    /// so corners are filled in instead of showing a notch.
+    pub fn wall_box(&self, wall: u64) -> Option<WallBox> {
+        let w = self.walls.get(&wall)?;
+        self.box_between(wall, &self.walls_at(w.a), &self.walls_at(w.b))
+    }
+
+    /// The walls whose boxes change when these corners move and these walls change size: the
+    /// walls at the corners, and the walls at their far ends, whose ends may now fill the
+    /// corner or not. Each once, in order.
+    pub fn reshaped_by(&self, corners: &[u64], walls: &[u64]) -> Vec<u64> {
+        let mut near: Vec<u64> = walls.to_vec();
+        for v in corners {
+            for w in self.walls_at(*v) {
+                if let Some(wall) = self.walls.get(&w) {
+                    near.extend(self.walls_at(if wall.a == *v { wall.b } else { wall.a }));
+                }
+                near.push(w);
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        near
+    }
+
+    /// Every wall's box. Far quicker than asking for them one at a time.
+    pub fn boxes(&self) -> BTreeMap<u64, WallBox> {
+        let links = self.links();
+        let none = vec![];
+        let around = |v: u64| links.get(&v).unwrap_or(&none);
+        self.walls.iter().filter_map(|(id, w)| Some((*id, self.box_between(*id, around(w.a), around(w.b))?))).collect()
+    }
+
+    /// A wall's box, given the walls at each of its ends.
+    fn box_between(&self, wall: u64, at_a: &[u64], at_b: &[u64]) -> Option<WallBox> {
+        let w = self.walls.get(&wall)?;
+        let (a, b) = self.ends(wall)?;
+        let len = dist(a, b);
+        if len == 0.0 {
+            return None;
+        }
+        let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        let ext = |around: &[u64]| if self.fills_corner(wall, around, d) { w.thickness / 2.0 } else { 0.0 };
+        let (ea, eb) = (ext(at_a), ext(at_b));
+        let mid = |i: usize| (a[i] + b[i]) / 2.0 + d[i] * (eb - ea) / 2.0;
+        Some(WallBox {
+            center: [mid(0), w.height / 2.0, mid(1)],
+            size: [len + ea + eb, w.height, w.thickness],
+            yaw: (-d[1]).atan2(d[0]).to_degrees(),
+        })
+    }
+
+    /// The wall nearest to a point on the ground, within `reach` of its surface.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub fn pick_ground(&self, p: P, reach: f64) -> Option<u64> {
+        self.walls
+            .iter()
+            .filter_map(|(id, w)| {
+                let (a, b) = self.ends(*id)?;
+                let d = dist(p, closest_on(p, a, b));
+                (d <= w.thickness / 2.0 + reach).then_some((*id, d))
+            })
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .map(|x| x.0)
+    }
+
+    /// The first wall a ray hits (the ray in x, y, z), with how far along the ray it is.
+    pub fn pick_ray(&self, from: [f64; 3], dir: [f64; 3]) -> Option<(u64, f64)> {
+        Level::ray_into(&self.boxes(), from, dir)
+    }
+
+    /// The same, for someone who's already holding the boxes.
+    pub fn ray_into(boxes: &BTreeMap<u64, WallBox>, from: [f64; 3], dir: [f64; 3]) -> Option<(u64, f64)> {
+        let mut best: Option<(u64, f64)> = None;
+        for (id, b) in boxes {
+            let (sin, cos) = b.yaw.to_radians().sin_cos();
+            // into the wall's own axes, where it's a plain box
+            let o = [from[0] - b.center[0], from[1] - b.center[1], from[2] - b.center[2]];
+            let local = |v: [f64; 3]| [v[0] * cos - v[2] * sin, v[1], v[0] * sin + v[2] * cos];
+            let (lo, ld) = (local(o), local(dir));
+            let (mut near, mut far) = (0.0f64, f64::MAX);
+            let mut hit = true;
+            for i in 0..3 {
+                let half = b.size[i] / 2.0;
+                if ld[i].abs() < 1e-12 {
+                    hit &= lo[i].abs() <= half;
+                } else {
+                    let (t1, t2) = ((-half - lo[i]) / ld[i], (half - lo[i]) / ld[i]);
+                    near = near.max(t1.min(t2));
+                    far = far.min(t1.max(t2));
+                }
+            }
+            if hit && near <= far && best.is_none_or(|x| near < x.1) {
+                best = Some((*id, near));
+            }
+        }
+        best
+    }
+
+    /// The smallest and largest ground point used, if there are any walls.
+    pub fn bounds(&self) -> Option<(P, P)> {
+        let mut pts = self.verts.values();
+        let first = *pts.next()?;
+        Some(pts.fold((first, first), |(lo, hi), p| {
+            ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
+        }))
+    }
+
+    /// Everything wrong with the document, in words. Empty for a good one.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        let mut pairs = BTreeSet::new();
+        for (id, w) in &self.walls {
+            match self.ends(*id) {
+                None => out.push(format!("wall {} uses a corner that doesn't exist", id)),
+                Some((a, b)) if dist(a, b) < SAME_POINT => out.push(format!("wall {} has no length", id)),
+                _ => {}
+            }
+            if !(w.height > 0.0 && w.thickness > 0.0) {
+                out.push(format!("wall {} has no height or thickness", id));
+            }
+            if !pairs.insert((w.a.min(w.b), w.a.max(w.b))) {
+                out.push(format!("wall {} is a copy of another wall", id));
+            }
+        }
+        out
+    }
+
+    pub fn to_text(&self) -> Result<String, String> {
+        crate::json::to_json(&self.to_value())
+    }
+
+    pub fn to_value(&self) -> Value {
+        let n = |x: f64| Value::Num(x);
+        let verts = self.verts.iter().map(|(id, p)| {
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("x", n(p[0]));
+            o.set("z", n(p[1]));
+            Value::obj(o)
+        });
+        let walls = self.walls.iter().map(|(id, w)| {
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("a", n(w.a as f64));
+            o.set("b", n(w.b as f64));
+            o.set("height", n(w.height));
+            o.set("thickness", n(w.thickness));
+            if let Some(s) = &w.surface {
+                o.set("texture", Value::Str(s.file.clone()));
+                o.set("tile", n(s.tile));
+                o.set("fit", Value::Bool(s.fit));
+            }
+            Value::obj(o)
+        });
+        let mut doc = Obj::new("dict");
+        doc.set("eza_level", n(FORMAT));
+        doc.set("revision", n(self.revision as f64));
+        doc.set("next_id", n(self.next_id as f64));
+        doc.set("vertices", Value::list(verts.collect()));
+        doc.set("walls", Value::list(walls.collect()));
+        Value::obj(doc)
+    }
+
+    pub fn from_text(text: &str) -> Result<Level, String> {
+        Level::from_value(&crate::json::from_json(text)?)
+    }
+
+    pub fn from_value(doc: &Value) -> Result<Level, String> {
+        let Value::Obj(doc) = doc else { return Err("this isn't an Eza level".into()) };
+        let Some(Value::Num(format)) = doc.get("eza_level") else { return Err("this isn't an Eza level".into()) };
+        if *format > FORMAT {
+            return Err(format!("this level was made by a newer Eza (format {}); update Eza to open it", format));
+        }
+        let num = |o: &Obj, k: &str| match o.get(k) {
+            Some(Value::Num(x)) => Ok(*x),
+            _ => Err(format!("a part of the level is missing its '{}'", k)),
+        };
+        let items = |k: &str| match doc.get(k) {
+            Some(Value::List(l)) => Ok(l.clone()),
+            _ => Err(format!("the level has no '{}' list", k)),
+        };
+        // levels from before revisions count as never having been saved
+        let revision = num(doc, "revision").unwrap_or(0.0) as u64;
+        let mut level = Level { next_id: num(doc, "next_id")? as u64, revision, ..Level::default() };
+        for v in items("vertices")?.iter() {
+            let Value::Obj(o) = v else { return Err("a corner in the level is damaged".into()) };
+            level.verts.insert(num(o, "id")? as u64, [num(o, "x")?, num(o, "z")?]);
+        }
+        for v in items("walls")?.iter() {
+            let Value::Obj(o) = v else { return Err("a wall in the level is damaged".into()) };
+            // levels from before textures simply don't have these
+            let surface = match o.get("texture") {
+                Some(Value::Str(file)) => Some(Surface {
+                    file: file.clone(),
+                    tile: num(o, "tile").ok().filter(|t| *t > 0.0).unwrap_or(DEFAULT_TILE),
+                    fit: matches!(o.get("fit"), Some(Value::Bool(true))),
+                }),
+                _ => None,
+            };
+            let wall = Wall { a: num(o, "a")? as u64, b: num(o, "b")? as u64, height: num(o, "height")?, thickness: num(o, "thickness")?, surface };
+            level.walls.insert(num(o, "id")? as u64, wall);
+        }
+        let highest = level.verts.keys().chain(level.walls.keys()).max().copied().unwrap_or(0);
+        level.next_id = level.next_id.max(highest);
+        match level.problems().first() {
+            Some(p) => Err(format!("the level is damaged: {}", p)),
+            None => Ok(level),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Level, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Level::from_text(&text)
+    }
+
+    /// Saves the level, but only if what's written could be opened again and means the same.
+    /// A damaged level is refused here, not discovered the next time someone opens it.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = self.to_text()?;
+        if Level::from_text(&text)? != *self {
+            return Err("the level wouldn't read back the same".to_string());
+        }
+        write_safely(path, &text)
+    }
+
+    /// Writes the level as it is, for keeping work that may not be fit to save.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        write_safely(path, &self.to_text()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULES: SnapRules = SnapRules { grid: true, connect: true, range: CONNECT_RANGE };
+
+    fn wall(l: &mut Level, a: P, b: P) -> u64 {
+        let (sa, sb) = (l.snap(a, RULES, &[]), l.snap(b, RULES, &[]));
+        l.add_wall(sa, sb, DEFAULT_HEIGHT, DEFAULT_THICKNESS).unwrap()
+    }
+
+    fn room() -> Level {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut l, [4.0, 0.0], [4.0, 4.0]);
+        wall(&mut l, [4.0, 4.0], [0.0, 4.0]);
+        wall(&mut l, [0.0, 4.0], [0.0, 0.0]);
+        l
+    }
+
+    #[test]
+    fn a_room_closes_with_shared_corners() {
+        let l = room();
+        assert_eq!((l.walls.len(), l.verts.len()), (4, 4));
+    }
+
+    #[test]
+    fn sloppy_clicks_still_join_the_corner() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut l, [4.3, 0.3], [4.0, 4.0]);
+        assert_eq!(l.verts.len(), 3);
+    }
+
+    #[test]
+    fn moving_a_corner_moves_both_walls() {
+        let mut l = room();
+        let v = l.snap([4.0, 0.0], RULES, &[]);
+        let Snap::Vertex(v) = v else { panic!() };
+        l.move_vertex(v, [6.0, 0.0]);
+        assert_eq!(l.walls.values().filter(|w| w.a == v || w.b == v).count(), 2);
+        assert_eq!(l.verts[&v], [6.0, 0.0]);
+    }
+
+    #[test]
+    fn joining_the_middle_of_a_wall_splits_it_and_keeps_its_properties() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        l.walls.get_mut(&w).unwrap().height = 5.0;
+        wall(&mut l, [2.0, 0.0], [2.0, 3.0]);
+        assert_eq!(l.walls.len(), 3);
+        assert_eq!(l.walls.values().filter(|x| x.height == 5.0).count(), 2);
+        assert!(l.problems().is_empty());
+    }
+
+    #[test]
+    fn walls_in_the_wrong_place_are_refused_whole() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        let before = l.clone();
+        assert_eq!(l.add_wall(Snap::Free([1.0, 1.0]), Snap::Free([1.0, 1.0]), 3.0, 0.2), None);
+        assert_eq!(l.add_wall(Snap::Free([0.0, 0.0]), Snap::Free([4.0, 0.0]), 3.0, 0.2), None);
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn nothing_connects_when_connections_are_off() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        let rules = SnapRules { connect: false, ..RULES };
+        assert_eq!(l.snap([4.2, 0.1], rules, &[]), Snap::Free([4.0, 0.0]));
+        let free = SnapRules { grid: false, connect: false, range: 0.5 };
+        assert_eq!(l.snap([4.2, 0.1], free, &[]), Snap::Free([4.2, 0.1]));
+    }
+
+    #[test]
+    fn range_is_in_meters() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        assert_eq!(l.snap([4.6, 0.0], RULES, &[]), Snap::Free([5.0, 0.0]));
+    }
+
+    #[test]
+    fn dropping_a_corner_on_another_merges_them() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut l, [0.0, 2.0], [4.0, 2.0]);
+        let Snap::Vertex(from) = l.snap([4.0, 2.0], RULES, &[]) else { panic!() };
+        let Snap::Vertex(to) = l.snap([4.0, 0.0], RULES, &[]) else { panic!() };
+        l.attach(from, Snap::Vertex(to));
+        assert_eq!(l.verts.len(), 3);
+        assert!(l.problems().is_empty());
+    }
+
+    #[test]
+    fn collapsing_a_wall_removes_it() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        let Snap::Vertex(from) = l.snap([4.0, 0.0], RULES, &[]) else { panic!() };
+        let Snap::Vertex(to) = l.snap([0.0, 0.0], RULES, &[]) else { panic!() };
+        l.attach(from, Snap::Vertex(to));
+        assert!(l.walls.is_empty() && l.verts.is_empty());
+    }
+
+    #[test]
+    fn dropping_a_corner_on_a_wall_makes_a_junction() {
+        let mut l = Level::default();
+        wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut l, [2.0, 3.0], [2.0, 1.0]);
+        let Snap::Vertex(v) = l.snap([2.0, 1.0], RULES, &[]) else { panic!() };
+        l.attach(v, Snap::OnWall(0, [2.0, 0.0]));
+        assert_eq!((l.walls.len(), l.verts.len()), (3, 4));
+        assert!(l.problems().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_wall_leaves_its_neighbours_alone() {
+        let mut l = room();
+        let first = *l.walls.keys().next().unwrap();
+        l.delete_wall(first);
+        assert_eq!((l.walls.len(), l.verts.len()), (3, 4));
+    }
+
+    #[test]
+    fn a_wall_box_points_along_the_wall() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [0.0, 4.0]);
+        let b = l.wall_box(w).unwrap();
+        assert_eq!(b.center, [0.0, 1.5, 2.0]);
+        assert_eq!(b.size, [4.0, 3.0, 0.2]);
+        assert!((b.yaw + 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn joined_ends_reach_into_the_corner() {
+        let l = room();
+        let first = *l.walls.keys().next().unwrap();
+        assert!((l.wall_box(first).unwrap().size[0] - 4.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn walls_carrying_straight_on_dont_overlap() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut l, [2.0, 0.0], [2.0, 3.0]);
+        assert!((l.wall_box(w).unwrap().size[0] - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rays_hit_the_nearest_wall_even_on_a_diagonal() {
+        let mut l = Level::default();
+        let near = wall(&mut l, [-2.0, 2.0], [2.0, -2.0]);
+        wall(&mut l, [-4.0, -8.0], [4.0, -8.0]);
+        assert!(l.pick_ray([-5.0, 1.0, -5.0], [0.0, 0.0, 1.0]).is_none());
+        let (hit, _) = l.pick_ray([0.0, 1.0, 5.0], [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!(hit, near);
+        assert!(l.pick_ray([0.0, 9.0, 5.0], [0.0, 0.0, -1.0]).is_none());
+    }
+
+    const FREE_HAND: SnapRules = SnapRules { grid: false, connect: true, range: CONNECT_RANGE };
+
+    fn free_wall(l: &mut Level, a: P, b: P) -> u64 {
+        l.add_wall(Snap::Free(a), Snap::Free(b), DEFAULT_HEIGHT, DEFAULT_THICKNESS).unwrap()
+    }
+
+    #[test]
+    fn a_new_wall_lines_up_parallel_with_a_diagonal() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 4.0]);
+        let a = l.align([3.05, 5.0], &[[0.0, 2.0]], &[], FREE_HAND, 0.2).unwrap();
+        assert_eq!(a.guides[0].kind, GuideKind::Parallel);
+        assert!((a.point[0] - (a.point[1] - 2.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_new_wall_lines_up_at_right_angles() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 4.0]);
+        let a = l.align([2.1, 6.1], &[[4.0, 4.0]], &[], FREE_HAND, 0.3).unwrap();
+        assert_eq!(a.guides[0].kind, GuideKind::Right);
+    }
+
+    #[test]
+    fn guides_never_pull_from_further_than_their_reach() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 4.0]);
+        assert_eq!(l.align([3.7, 1.3], &[[10.0, 0.0]], &[], FREE_HAND, 0.1), None);
+    }
+
+    #[test]
+    fn a_point_lines_up_with_a_corner_and_a_midpoint_at_once() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 3.0]);
+        let a = l.align([2.1, 10.05], &[], &[], FREE_HAND, 0.2).unwrap();
+        assert_eq!(a.point, [2.0, 10.05]);
+        free_wall(&mut l, [7.0, 10.0], [8.0, 11.0]);
+        let a = l.align([2.1, 10.05], &[], &[], FREE_HAND, 0.2).unwrap();
+        assert_eq!(a.point, [2.0, 10.0]);
+        assert_eq!(a.guides.len(), 2);
+    }
+
+    #[test]
+    fn a_dragged_corner_doesnt_line_up_with_itself() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 3.0]);
+        let Snap::Vertex(v) = l.snap([4.0, 3.0], RULES, &[]) else { panic!() };
+        assert_eq!(l.align([4.1, 9.0], &[[0.0, 0.0]], &[v], FREE_HAND, 0.2), None);
+    }
+
+    #[test]
+    fn a_good_room_has_no_issues() {
+        assert_eq!(room().check(CONNECT_RANGE), vec![]);
+    }
+
+    fn fixed(mut l: Level) -> Level {
+        for _ in 0..8 {
+            let Some(i) = l.check(CONNECT_RANGE).into_iter().next() else { break };
+            l.repair(&i.fix);
+        }
+        assert_eq!(l.check(CONNECT_RANGE), vec![]);
+        assert!(l.problems().is_empty());
+        l
+    }
+
+    #[test]
+    fn a_small_gap_is_found_and_closed() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        free_wall(&mut l, [4.3, 0.0], [4.3, 4.0]);
+        let issue = &l.check(CONNECT_RANGE)[0];
+        assert_eq!(issue.what, "Gap");
+        assert!((issue.size.unwrap() - 0.3).abs() < 1e-9);
+        assert_eq!(l.parts(), 2);
+        let l = fixed(l);
+        assert_eq!((l.verts.len(), l.parts()), (3, 1));
+    }
+
+    #[test]
+    fn a_gap_to_the_side_of_a_wall_makes_a_junction() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        free_wall(&mut l, [2.0, 0.3], [2.0, 4.0]);
+        let l = fixed(l);
+        assert_eq!((l.walls.len(), l.parts()), (3, 1));
+    }
+
+    #[test]
+    fn a_doorway_and_walls_side_by_side_are_left_alone() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        free_wall(&mut l, [4.9, 0.0], [9.0, 0.0]);
+        free_wall(&mut l, [0.0, 0.3], [4.0, 0.3]);
+        assert_eq!(l.check(CONNECT_RANGE), vec![]);
+    }
+
+    #[test]
+    fn crossing_walls_are_found_and_joined() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 4.0]);
+        free_wall(&mut l, [0.0, 4.0], [4.0, 0.0]);
+        assert_eq!(l.check(CONNECT_RANGE)[0].what, "Walls cross");
+        let l = fixed(l);
+        assert_eq!((l.walls.len(), l.verts.len()), (4, 5));
+    }
+
+    #[test]
+    fn walls_that_only_touch_at_a_corner_dont_cross() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        free_wall(&mut l, [4.0, 0.0], [4.0, 4.0]);
+        assert_eq!(l.check(CONNECT_RANGE), vec![]);
+    }
+
+    #[test]
+    fn overlapping_walls_are_found_and_merged_into_one_run() {
+        let mut l = Level::default();
+        l.add_wall(Snap::Free([0.0, 0.0]), Snap::Free([4.0, 0.0]), 3.0, 0.2);
+        let (a, b) = (l.add_vertex([2.0, 0.0]), l.add_vertex([6.0, 0.0]));
+        let id = l.new_id();
+        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None });
+        assert_eq!(l.check(CONNECT_RANGE)[0].what, "Walls overlap");
+        let l = fixed(l);
+        assert_eq!((l.walls.len(), l.verts.len()), (3, 4));
+    }
+
+    #[test]
+    fn two_corners_in_the_same_place_get_joined() {
+        let mut l = Level::default();
+        free_wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        free_wall(&mut l, [0.0, 2.0], [4.0, 2.0]);
+        let (a, b) = (l.add_vertex([4.0, 0.0]), l.add_vertex([9.0, 0.0]));
+        let id = l.new_id();
+        l.walls.insert(id, Wall { a, b, height: 3.0, thickness: 0.2, surface: None });
+        assert_eq!(l.check(CONNECT_RANGE)[0].what, "Corner not joined");
+        let l = fixed(l);
+        assert_eq!(l.parts(), 2);
+    }
+
+    #[test]
+    fn a_corner_dragged_onto_its_neighbour_leaves_no_speck() {
+        let mut l = room();
+        let Snap::Vertex(v) = l.snap([4.0, 0.0], RULES, &[]) else { panic!() };
+        l.move_vertex(v, [4.0, 3.99]);
+        l.attach(v, Snap::Free([4.0, 3.99]));
+        assert_eq!(l.walls.len(), 3);
+        assert_eq!(l.check(CONNECT_RANGE), vec![]);
+    }
+
+    #[test]
+    fn counting_parts_and_open_ends() {
+        let mut l = room();
+        assert_eq!((l.parts(), l.open_ends()), (1, 0));
+        free_wall(&mut l, [9.0, 0.0], [12.0, 0.0]);
+        assert_eq!((l.parts(), l.open_ends()), (2, 2));
+        assert_eq!(Level::default().parts(), 0);
+    }
+
+    #[test]
+    fn turning_a_point() {
+        let p = turned([2.0, 0.0], [1.0, 0.0], 90.0);
+        assert!((p[0] - 1.0).abs() < 1e-9 && (p[1] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn settings_survive_and_bad_ones_fall_back() {
+        let s = Settings { grid_snap: false, guides: false, join_range: 0.8, ..Settings::default() };
+        assert_eq!(Settings::from_text(&s.to_text().unwrap()), s);
+        assert_eq!(Settings::from_text("not json"), Settings::default());
+        assert_eq!(Settings::from_text(r#"{"join_range": -1}"#), Settings::default());
+    }
+
+    /// A messy level: lines on a coarse grid so walls overlap, touch and cross, with some ends
+    /// pulled slightly off so there are gaps. The same every time.
+    fn messy(seed: u64, walls: usize) -> Level {
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut l = Level::default();
+        for _ in 0..walls {
+            let at = |x: u64, wobble: u64| x as f64 * 0.5 + wobble as f64 * 0.07;
+            let a = [at(next(60), next(4) / 3), at(next(60), next(4) / 3)];
+            let (dx, dz) = (next(13) as f64 - 6.0, next(13) as f64 - 6.0);
+            let b = if next(3) == 0 { [a[0] + dx, a[1]] } else { [a[0] + dx, a[1] + dz] };
+            l.add_wall(Snap::Free(a), Snap::Free(b), 3.0, 0.2);
+        }
+        l
+    }
+
+    // ---- the 2D and 3D views agree ----
+    // Both views show the same document: the top view draws walls from their corners, the 3D
+    // view and games from their boxes. These keep the two from drifting apart.
+
+    /// Rooms in a grid, sharing walls, so no walls overlap.
+    fn rooms(n: usize) -> Level {
+        let mut l = Level::default();
+        for i in 0..=n {
+            for j in 0..n {
+                let (x, a, b) = (i as f64 * 4.0, j as f64 * 4.0, j as f64 * 4.0 + 4.0);
+                wall(&mut l, [x, a], [x, b]);
+                wall(&mut l, [a, x], [b, x]);
+            }
+        }
+        l
+    }
+
+    /// Where a point on the ground is in a box's own axes: along it, across it.
+    fn in_box(b: &WallBox, p: P) -> (f64, f64) {
+        let (sin, cos) = b.yaw.to_radians().sin_cos();
+        let o = [p[0] - b.center[0], p[1] - b.center[2]];
+        (o[0] * cos - o[1] * sin, o[0] * sin + o[1] * cos)
+    }
+
+    #[test]
+    fn every_box_covers_the_wall_drawn_on_the_ground() {
+        for l in [rooms(3), messy(7, 80), messy(11, 150)] {
+            let boxes = l.boxes();
+            assert_eq!(boxes.len(), l.walls.len());
+            for (id, w) in &l.walls {
+                let (a, b) = l.ends(*id).unwrap();
+                let bx = &boxes[id];
+                assert_eq!(bx.size[1], w.height);
+                assert_eq!(bx.size[2], w.thickness);
+                assert!((bx.center[1] - w.height / 2.0).abs() < 1e-9);
+                for end in [a, b] {
+                    let (along, across) = in_box(bx, end);
+                    assert!(along.abs() <= bx.size[0] / 2.0 + 1e-9 && across.abs() < 1e-9, "wall {} end {:?} is outside its box", id, end);
+                }
+                // never longer than the wall plus half a thickness at each end
+                assert!(bx.size[0] <= dist(a, b) + w.thickness + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn picking_on_the_ground_and_from_above_choose_the_same_wall() {
+        let l = rooms(4);
+        let boxes = l.boxes();
+        for id in l.walls.keys() {
+            let (a, b) = l.ends(*id).unwrap();
+            for t in [0.25, 0.5, 0.75] {
+                let p = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                assert_eq!(l.pick_ground(p, 0.0), Some(*id));
+                let hit = Level::ray_into(&boxes, [p[0], 50.0, p[1]], [0.0, -1.0, 0.0]);
+                assert_eq!(hit.map(|h| h.0), Some(*id));
+                // the top of the wall, seen from above
+                assert!((hit.unwrap().1 - (50.0 - DEFAULT_HEIGHT)).abs() < 1e-9);
+            }
+        }
+        // the middle of a room is floor in both
+        assert_eq!(l.pick_ground([2.0, 2.0], 0.0), None);
+        assert_eq!(Level::ray_into(&boxes, [2.0, 50.0, 2.0], [0.0, -1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn dragging_corners_reshapes_the_same_walls_as_starting_over() {
+        // what the editor does while dragging: only the walls near what moved get new boxes
+        for seed in 1..25u64 {
+            let mut l = if seed % 2 == 0 { rooms(3) } else { messy(seed, 60) };
+            let mut boxes = l.boxes();
+            let mut state = seed;
+            let mut next = move |n: u64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) % n
+            };
+            for step in 0..40 {
+                let corners: Vec<u64> = l.verts.keys().copied().collect();
+                let walls: Vec<u64> = l.walls.keys().copied().collect();
+                let (mut moved, mut sized) = (vec![], vec![]);
+                if step % 3 == 2 {
+                    let id = walls[next(walls.len() as u64) as usize];
+                    let w = l.walls.get_mut(&id).unwrap();
+                    w.height = 1.0 + next(5) as f64;
+                    w.thickness = 0.1 + next(4) as f64 * 0.1;
+                    sized.push(id);
+                } else {
+                    let v = corners[next(corners.len() as u64) as usize];
+                    let p = l.verts[&v];
+                    // sometimes straight in line with a neighbour, where corners stop being filled
+                    let to = match next(3) {
+                        0 => l.walls_at(v).first().and_then(|w| l.ends(*w)).map_or(p, |(a, b)| if a == p { [b[0], p[1] + 1.0] } else { [a[0], p[1] - 1.0] }),
+                        _ => [p[0] + next(9) as f64 * 0.25 - 1.0, p[1] + next(9) as f64 * 0.25 - 1.0],
+                    };
+                    l.move_vertex(v, to);
+                    moved.push(v);
+                }
+                for id in l.reshaped_by(&moved, &sized) {
+                    match l.wall_box(id) {
+                        Some(b) => boxes.insert(id, b),
+                        None => boxes.remove(&id),
+                    };
+                }
+                assert_eq!(boxes, l.boxes(), "seed {} step {}", seed, step);
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_level_shows_the_same_in_both_views_when_opened() {
+        let mut l = messy(5, 100);
+        let ids: Vec<u64> = l.walls.keys().copied().collect();
+        l.paint(&ids[..10], "textures/brick.png");
+        let fix = l.check(0.5)[0].fix.clone();
+        l.repair(&fix);
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!(back.boxes(), l.boxes());
+        assert_eq!(back.check(0.5), l.check(0.5));
+        assert_eq!(back.textures(), l.textures());
+    }
+
+    #[test]
+    fn groups_are_the_parts_with_their_walls() {
+        let mut l = room();
+        let far = wall(&mut l, [20.0, 0.0], [24.0, 0.0]);
+        let groups = l.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), l.parts());
+        assert_eq!(groups[0].len(), 4);
+        assert_eq!(groups[1], vec![far]);
+        // every wall once, each part in order
+        let mut all: Vec<u64> = groups.concat();
+        all.sort_unstable();
+        assert_eq!(all, l.walls.keys().copied().collect::<Vec<_>>());
+        assert!(groups.iter().all(|g| g.windows(2).all(|p| p[0] < p[1])));
+        assert!(groups[0][0] < groups[1][0]);
+    }
+
+    #[test]
+    fn looking_in_squares_finds_exactly_what_looking_everywhere_finds() {
+        for seed in 1..40 {
+            let l = messy(seed, 20 + seed as usize * 6);
+            for range in [0.1, 0.5, 2.0] {
+                // one enormous square holds everything, so it looks at every pair
+                let everywhere = l.check_in_squares(range, 1e9);
+                assert!(!everywhere.is_empty());
+                assert_eq!(l.check(range), everywhere);
+                assert_eq!(l.check_in_squares(range, 1.0), everywhere);
+            }
+        }
+    }
+
+    #[test]
+    fn all_the_boxes_at_once_match_one_at_a_time() {
+        let l = messy(5, 200);
+        let boxes = l.boxes();
+        assert_eq!(boxes.len(), l.walls.len());
+        for (id, b) in &boxes {
+            assert_eq!(l.wall_box(*id).as_ref(), Some(b));
+        }
+    }
+
+    #[test]
+    fn counting_parts_and_ends_on_a_messy_level() {
+        for seed in 1..10 {
+            let l = messy(seed, 80);
+            // the slow way: spread out from each wall in turn
+            let mut seen = BTreeSet::new();
+            let mut parts = 0;
+            for id in l.walls.keys() {
+                if seen.insert(*id) {
+                    parts += 1;
+                    let mut next = vec![*id];
+                    while let Some(w) = next.pop() {
+                        for v in [l.walls[&w].a, l.walls[&w].b] {
+                            next.extend(l.walls_at(v).into_iter().filter(|o| seen.insert(*o)));
+                        }
+                    }
+                }
+            }
+            assert_eq!(l.parts(), parts);
+            assert_eq!(l.open_ends(), l.verts.keys().filter(|v| l.walls_at(**v).len() == 1).count());
+        }
+    }
+
+    const BRICK: &str = "textures/brick.png";
+    const WOOD: &str = "textures/wood.png";
+
+    fn file_on(l: &Level, wall: u64) -> Option<&str> {
+        l.walls[&wall].surface.as_ref().map(|s| s.file.as_str())
+    }
+
+    #[test]
+    fn a_new_texture_tiles_by_the_meter() {
+        let mut l = room();
+        let id = *l.walls.keys().next().unwrap();
+        l.paint(&[id], BRICK);
+        assert_eq!(l.walls[&id].surface, Some(Surface { file: BRICK.to_string(), tile: 1.0, fit: false }));
+    }
+
+    #[test]
+    fn changing_a_texture_keeps_its_tiling() {
+        let mut l = room();
+        let id = *l.walls.keys().next().unwrap();
+        l.paint(&[id], BRICK);
+        l.walls.get_mut(&id).unwrap().surface.as_mut().unwrap().tile = 2.5;
+        l.paint(&[id], WOOD);
+        assert_eq!(l.walls[&id].surface, Some(Surface { file: WOOD.to_string(), tile: 2.5, fit: false }));
+    }
+
+    #[test]
+    fn both_halves_of_a_split_wall_keep_the_texture() {
+        let mut l = Level::default();
+        let id = wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        l.paint(&[id], BRICK);
+        l.split_wall(id, [2.0, 0.0]);
+        assert_eq!(l.walls.len(), 2);
+        assert!(l.walls.values().all(|w| w.surface.as_ref().is_some_and(|s| s.file == BRICK)));
+    }
+
+    #[test]
+    fn a_flood_covers_a_whole_room() {
+        let l = room();
+        let id = *l.walls.keys().next().unwrap();
+        assert_eq!(l.region(id).len(), l.walls.len());
+    }
+
+    #[test]
+    fn a_flood_leaves_walls_that_arent_joined_alone() {
+        let mut l = room();
+        let id = *l.walls.keys().next().unwrap();
+        let far = wall(&mut l, [20.0, 0.0], [24.0, 0.0]);
+        // right next to the room, but only near it
+        let near = free_wall(&mut l, [4.1, 1.0], [4.1, 3.0]);
+        let region = l.region(id);
+        assert!(!region.contains(&far) && !region.contains(&near));
+    }
+
+    #[test]
+    fn a_flood_stops_at_a_different_texture() {
+        let mut l = Level::default();
+        let a = wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        let b = wall(&mut l, [4.0, 0.0], [8.0, 0.0]);
+        let c = wall(&mut l, [8.0, 0.0], [12.0, 0.0]);
+        l.paint(&[b], WOOD);
+        assert_eq!(l.region(a), vec![a]);
+        assert_eq!(l.region(b), vec![b]);
+        assert_eq!(l.region(c), vec![c]);
+    }
+
+    #[test]
+    fn a_missing_texture_can_be_taken_off_its_walls() {
+        let mut l = room();
+        let ids: Vec<u64> = l.walls.keys().copied().collect();
+        l.paint(&ids[..2], BRICK);
+        l.paint(&ids[2..3], WOOD);
+        assert_eq!(l.textures(), vec![BRICK, WOOD]);
+        l.repair(&Fix::ClearTexture(BRICK.to_string()));
+        assert_eq!(l.textures(), vec![WOOD]);
+        assert_eq!(file_on(&l, ids[2]), Some(WOOD));
+    }
+
+    #[test]
+    fn textures_survive_saving_and_loading() {
+        let mut l = room();
+        let id = *l.walls.keys().next().unwrap();
+        l.paint(&[id], BRICK);
+        let s = l.walls.get_mut(&id).unwrap().surface.as_mut().unwrap();
+        s.tile = 0.5;
+        s.fit = true;
+        assert_eq!(Level::from_text(&l.to_text().unwrap()).unwrap(), l);
+    }
+
+    #[test]
+    fn levels_from_before_textures_still_open() {
+        let old = r#"{"eza_level": 1, "next_id": 3, "vertices": [{"id": 1, "x": 0, "z": 0}, {"id": 2, "x": 4, "z": 0}],
+            "walls": [{"id": 3, "a": 1, "b": 2, "height": 3, "thickness": 0.2}]}"#;
+        assert_eq!(Level::from_text(old).unwrap().walls[&3].surface, None);
+    }
+
+    #[test]
+    fn levels_survive_saving_and_loading() {
+        let mut l = room();
+        let first = *l.walls.keys().next().unwrap();
+        l.split_wall(first, [1.5, 0.0]);
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!(back, l);
+    }
+
+    #[test]
+    fn saving_replaces_the_file_whole() {
+        let path = std::env::temp_dir().join(format!("eza-level-test-{}.level", std::process::id()));
+        room().save(&path).unwrap();
+        assert_eq!(Level::load(&path).unwrap(), room());
+        assert!(!path.with_extension("level.tmp").exists());
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().filter(|e| e.path().to_string_lossy().ends_with(".level.tmp")).count(), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn bad_files_are_refused_with_a_reason() {
+        assert!(Level::from_text("{}").unwrap_err().contains("isn't an Eza level"));
+        let newer = r#"{"eza_level": 99, "next_id": 0, "vertices": [], "walls": []}"#;
+        assert!(Level::from_text(newer).unwrap_err().contains("newer"));
+        let dangling = r#"{"eza_level": 1, "next_id": 9, "vertices": [],
+            "walls": [{"id": 1, "a": 2, "b": 3, "height": 3, "thickness": 0.2}]}"#;
+        assert!(Level::from_text(dangling).unwrap_err().contains("damaged"));
+    }
+}

@@ -14,7 +14,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 bevy = { version = "0.15", optional = true, default-features = false, features = [
     "bevy_winit", "bevy_window", "bevy_render", "bevy_core_pipeline", "bevy_pbr",
     "multi_threaded", "tonemapping_luts", "ktx2", "zstd",
-    "bevy_ui", "bevy_text", "default_font", "bevy_sprite",
+    "bevy_ui", "bevy_text", "default_font", "bevy_sprite", "bevy_gizmos",
     "bevy_audio", "wav", "vorbis", "mp3",
 ] }
 # `fetch(url)`: HTTP with the operating system's own TLS (no C compiler needed)
@@ -45,3 +45,10 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+# no debug info for other people's code: a far smaller eza.exe that links in seconds
+debug = false
+
+# quick rebuilds while working on Eza itself: `cargo build --features engine` takes seconds after a small change
+[profile.dev.package.eza]
+debug = "line-tables-only"
+opt-level = 1

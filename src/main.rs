@@ -1,11 +1,16 @@
 mod ast;
 #[cfg(feature = "engine")]
+mod editor;
+#[cfg(feature = "engine")]
 mod engine;
 mod check;
 mod diagnose;
 mod error;
+mod export;
+mod history;
 mod interp;
 mod layout;
+mod level;
 mod lexer;
 mod methods;
 mod json;
@@ -15,6 +20,7 @@ mod tools;
 mod two_d;
 mod types;
 mod term;
+mod texture;
 mod server;
 mod tui;
 mod physics;
@@ -38,11 +44,18 @@ usage:
                       without running, in a file or every .eza file in this folder
   eza test [path]     run the `test` blocks in a file or every .eza file in a folder
   eza build <file>    make dist/<name>/ with <name>.exe, to share without installing Eza
+  eza edit [file]     draw a level in the level editor (my_level.level if you don't name one)
   eza explain E003    explain an error code in detail (`eza explain` lists them)
   eza --version";
 
 /// For built programs: errors are also written next to the program, so players can send them in.
 static REPORT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Whether this is a program made by `eza build` (which doesn't reload its files when they change).
+#[allow(dead_code)]
+pub fn is_built() -> bool {
+    REPORT.get().is_some()
+}
 
 /// Adds an error to the report file of a built program (does nothing for `eza` itself).
 pub fn write_report(text: &str) {
@@ -65,7 +78,7 @@ fn bundled_script() -> Option<String> {
 fn script_args(args: &[String]) -> Vec<String> {
     match args.first().map(|s| s.as_str()) {
         Some("play" | "run") => args.iter().skip(2).cloned().collect(),
-        Some("check" | "test" | "build" | "explain" | "help" | "--help" | "-h" | "--version" | "-v") | None => vec![],
+        Some("check" | "test" | "build" | "edit" | "explain" | "help" | "--help" | "-h" | "--version" | "-v") | None => vec![],
         Some(_) => args.iter().skip(1).cloned().collect(),
     }
 }
@@ -92,7 +105,11 @@ fn main() {
         std::process::exit(code)
     };
     interp::set_script_args(script_args(&args));
-    // scripts with a `scene` open a window, whose event loop must live on the main thread
+    // the editor and scripts with a `scene` open a window, whose event loop must live on the main thread
+    #[cfg(feature = "engine")]
+    if args.first().is_some_and(|a| a == "edit") && !args.get(1).is_some_and(|a| a.starts_with('-')) {
+        finish(editor::run(args.get(1).map_or("my_level.level", |s| s.as_str())));
+    }
     #[cfg(feature = "engine")]
     if let Some(f) = script_arg(&args) {
         if has_scene(f) {
@@ -122,7 +139,7 @@ fn copy_dir(from: &Path, to: &Path, files: &mut u64, bytes: &mut u64) -> std::io
                 continue;
             }
             copy_dir(&p, &to.join(&name), files, bytes)?;
-        } else {
+        } else if !export::editor_only(&name_s) {
             *bytes += std::fs::copy(&p, to.join(&name))?;
             *files += 1;
         }
@@ -144,6 +161,19 @@ fn build_cmd(path: &str) -> i32 {
             eprintln!("{}\n", d);
         }
         eprintln!("Fix these first (they're what `eza check` finds), then build again.");
+        return 1;
+    }
+    // and levels that would come out broken in the game
+    let report = export::check_game(script, &std::fs::read_to_string(script).unwrap_or_default(), true);
+    for w in &report.warnings {
+        eprintln!("[Warning] {}", w);
+    }
+    if !report.errors.is_empty() {
+        for e in &report.errors {
+            eprintln!("[Error] {}", e);
+        }
+        eprintln!("
+Fix these first, then build again.");
         return 1;
     }
     let dir = match script.parent() {
@@ -227,6 +257,17 @@ fn run(args: Vec<String>) -> i32 {
             }
         },
         Some("test") => test_cmd(args.get(1).map(|s| s.as_str()).unwrap_or(".")),
+        #[cfg(feature = "engine")]
+        Some("edit") => {
+            // only reached with an option instead of a file name
+            println!("{}", USAGE);
+            0
+        }
+        #[cfg(not(feature = "engine"))]
+        Some("edit") => {
+            eprintln!("this eza was built without the 3D engine; rebuild with: cargo install --path . --features engine");
+            2
+        }
         Some("run") => match args.get(1) {
             Some(f) => run_file(f),
             None => {
@@ -243,7 +284,7 @@ fn run(args: Vec<String>) -> i32 {
 fn script_arg(args: &[String]) -> Option<&str> {
     match args.first().map(|s| s.as_str())? {
         "play" => args.get(1).map(|s| s.as_str()),
-        "run" | "check" | "test" | "build" | "explain" | "help" | "--help" | "-h" | "--version" | "-v" => None,
+        "run" | "check" | "test" | "build" | "edit" | "explain" | "help" | "--help" | "-h" | "--version" | "-v" => None,
         f => Some(f),
     }
 }
@@ -320,7 +361,27 @@ fn check_folder(dir: &str, plain: bool) -> i32 {
     worst
 }
 
+/// `eza check castle.level`: whether a level will work in a game.
+fn check_level_file(path: &str) -> i32 {
+    let report = export::check_level(Path::new(path), None);
+    for w in &report.warnings {
+        eprintln!("[Warning] {}", w);
+    }
+    for e in &report.errors {
+        eprintln!("[Error] {}", e);
+    }
+    if report.errors.is_empty() {
+        println!("OK{}", if report.warnings.is_empty() { String::new() } else { format!(" ({} warning(s))", report.warnings.len()) });
+        return 0;
+    }
+    eprintln!("{} problem(s) found", report.errors.len());
+    1
+}
+
 fn check(path: &str, plain: bool, stdin: bool) -> i32 {
+    if path.ends_with(".level") {
+        return check_level_file(path);
+    }
     let diags = if stdin {
         let mut text = String::new();
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
@@ -336,8 +397,20 @@ fn check(path: &str, plain: bool, stdin: bool) -> i32 {
             eprintln!("{}\n", d);
         }
     }
-    let warnings = diags.iter().filter(|d| check::is_warning(d)).count();
-    let errors = diags.len() - warnings;
+    let mut warnings = diags.iter().filter(|d| check::is_warning(d)).count();
+    let mut errors = diags.len() - warnings;
+    // the levels the script uses (not for editors reading --plain, which only knows script lines)
+    if !plain && !stdin {
+        let report = export::check_game(Path::new(path), &std::fs::read_to_string(path).unwrap_or_default(), false);
+        for w in &report.warnings {
+            eprintln!("[Warning] {}", w);
+        }
+        for e in &report.errors {
+            eprintln!("[Error] {}", e);
+        }
+        warnings += report.warnings.len();
+        errors += report.errors.len();
+    }
     let also = if warnings > 0 { format!(" ({} warning(s))", warnings) } else { String::new() };
     if errors == 0 {
         println!("OK{}", also);

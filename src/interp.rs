@@ -14,6 +14,8 @@ mod explain;
 pub const HISTORY: usize = 1000;
 const MESHES: &[&str] = &["plane", "sphere", "cube", "cylinder", "cone", "torus", "mesh", "light", "camera"];
 const SPRITE_KINDS: &[&str] = &["sprite", "tilemap"];
+/// What `level "file"` in a scene becomes: nothing to draw itself, its walls are its children.
+pub const LEVEL_NODE: &str = "level_walls";
 const NOISES: &[&str] = &["simplex", "perlin", "worley", "value_noise", "noise"];
 const MAX_DEPTH: usize = 2000;
 
@@ -608,6 +610,8 @@ pub struct Interp {
     pub bursts: Vec<(String, usize, Option<Vec<f64>>)>,
     /// set by `go to "file"`: the script to switch to
     pub go_to: Option<PathBuf>,
+    /// the files the script has read (modules, levels, pictures...), which hot reload watches
+    pub reads: std::collections::BTreeSet<PathBuf>,
     /// set by `quit`: the program should end
     pub quitting: bool,
     /// `serve` blocks: the web server to start once the script's top level has run
@@ -682,6 +686,7 @@ impl Interp {
             errors: vec![],
             bursts: vec![],
             go_to: None,
+            reads: std::collections::BTreeSet::new(),
             quitting: false,
             server: None,
             entities: std::collections::BTreeMap::new(),
@@ -793,6 +798,7 @@ impl Interp {
                 rel
             ));
         }
+        self.reads.insert(full.clone());
         let src = match std::fs::read_to_string(&full) {
             Ok(s) => s,
             Err(e) => return self.rt(format!("can't use \"{}\": {}", rel, e)),
@@ -1117,6 +1123,7 @@ impl Interp {
                 let p = self.dir.join(path);
                 let key = p.canonicalize().unwrap_or_else(|_| p.clone());
                 if self.included.insert(key) {
+                    self.reads.insert(p.clone());
                     let src = match std::fs::read_to_string(&p) {
                         Ok(s) => s,
                         Err(e) => return self.rt(format!("can't include \"{}\": {}", path, e)),
@@ -1951,12 +1958,14 @@ impl Interp {
             if let Some(img) = self.image_cache.get(&full) {
                 return Ok(Value::Image(img.clone()));
             }
+            self.reads.insert(full.clone());
             let img = image::open(&full).map_err(|e| EzaError::runtime(self.line, format!("can't load the image \"{}\": {}", p, e)))?;
             let rgba = img.to_rgba8();
             let data = Rc::new(ImageData { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), path: p.to_string() });
             self.image_cache.insert(full, data.clone());
             return Ok(Value::Image(data));
         }
+        self.reads.insert(full.clone());
         let text = std::fs::read_to_string(&full).map_err(|e| EzaError::runtime(self.line, format!("can't open \"{}\": {}", p, e)))?;
         let text = text.strip_prefix('\u{feff}').map(|s| s.to_string()).unwrap_or(text);
         if lower.ends_with(".json") {
@@ -3067,8 +3076,64 @@ impl Interp {
 
     // ---------- scene ----------
 
+    /// `level "maps/castle.level"` in a scene: the walls drawn in `eza edit`, as solid cubes.
+    fn build_level(&mut self, n: &DeclNode, scope: &Rc<Scope>) -> R<Value> {
+        let file = match &n.label {
+            Some(l) => self.eval(l, scope)?,
+            None => Value::None,
+        };
+        let Value::Str(file) = file else {
+            return Err(EzaError::runtime(self.line, "`level` needs the level's file in quotes, like: level \"maps/castle.level\""));
+        };
+        let mut root = Obj::new(LEVEL_NODE);
+        root.set("kind", Value::Str("level".to_string()));
+        for (k, e) in &n.props {
+            let v = self.eval(e, scope)?;
+            root.set(k, v);
+        }
+        let level_file = self.resolve_path(&file);
+        self.reads.insert(level_file.clone());
+        let doc = crate::level::Level::load(&level_file)
+            .map_err(|m| EzaError::runtime(self.line, format!("can't load the level \"{}\": {}", file, m)))?;
+        let offset = match root.get("position") {
+            Some(Value::List(l)) if l.len() == 3 => [0, 1, 2].map(|i| if let Value::Num(x) = l[i] { x } else { 0.0 }),
+            _ => [0.0; 3],
+        };
+        let list = |a: [f64; 3]| Value::list(a.iter().map(|x| Value::Num(*x)).collect());
+        let mut walls = vec![];
+        let boxes = doc.boxes();
+        for (id, wall) in &doc.walls {
+            let Some(b) = boxes.get(id) else { continue };
+            let mut o = Obj::new("cube");
+            o.set("kind", Value::Str("cube".to_string()));
+            o.set("position", list([b.center[0] + offset[0], b.center[1] + offset[1], b.center[2] + offset[2]]));
+            o.set("rotation", list([0.0, b.yaw, 0.0]));
+            o.set("scale", list([1.0; 3]));
+            o.set("visible", Value::Bool(true));
+            o.set("width", Value::Num(b.size[0]));
+            o.set("height", Value::Num(b.size[1]));
+            o.set("depth", Value::Num(b.size[2]));
+            if let Some(c) = root.get("color") {
+                o.set("color", c.clone());
+            }
+            if let Some(s) = &wall.surface {
+                o.set("texture", Value::Str(crate::texture::full_path(&level_file, &s.file).to_string_lossy().to_string()));
+                o.set("tile", Value::Num(s.tile));
+                o.set("fit", Value::Bool(s.fit));
+            }
+            o.set("children", Value::list(vec![]));
+            walls.push(Value::obj(o));
+        }
+        root.set("children", Value::list(walls));
+        Ok(Value::obj(root))
+    }
+
     fn build_node(&mut self, n: &DeclNode, scope: &Rc<Scope>, noise: Option<Value>) -> R<Value> {
         let kind = n.kind.as_str();
+        // without a file it's a character that happens to be called level, as it always was
+        if kind == "level" && n.label.is_some() {
+            return self.build_level(n, scope);
+        }
         let is_noise = NOISES.contains(&kind);
         let is_mesh = MESHES.contains(&kind);
         let mut o = Obj::new(kind);
@@ -3171,6 +3236,7 @@ impl Interp {
                 } else if !MESHES.contains(&o.type_name.as_str())
                     && !NOISES.contains(&o.type_name.as_str())
                     && o.type_name != "scene"
+                    && o.type_name != LEVEL_NODE
                 {
                     ents.push((o.type_name.clone(), v.clone()));
                 }

@@ -11,7 +11,37 @@ const DT: f64 = 1.0 / 60.0;
 const DEFAULT_GRAVITY: f64 = -20.0;
 const SOLID_KINDS: &[&str] = &["plane", "cube", "cylinder", "sphere"];
 
-type Box3 = ([f64; 3], [f64; 3]);
+/// An obstacle: a box turned around the up axis. In 3D physics only that turn counts.
+struct Solid {
+    center: [f64; 3],
+    half: [f64; 3],
+    cos: f64,
+    sin: f64,
+}
+
+/// How a body should be pushed to get out of a solid: the direction (length 1) and distance.
+/// `None` if they aren't overlapping. The push is along one of the solid's own axes, so a body
+/// slides along a diagonal wall instead of catching on it.
+fn push_out(pos: [f64; 3], half: [f64; 3], s: &Solid) -> Option<([f64; 3], f64)> {
+    let d = [pos[0] - s.center[0], pos[1] - s.center[1], pos[2] - s.center[2]];
+    // the body's position and size, seen along the solid's axes
+    let local = [d[0] * s.cos - d[2] * s.sin, d[1], d[0] * s.sin + d[2] * s.cos];
+    let (c, n) = (s.cos.abs(), s.sin.abs());
+    let body = [c * half[0] + n * half[2], half[1], n * half[0] + c * half[2]];
+    let pen = [0, 1, 2].map(|i| body[i] + s.half[i] - local[i].abs());
+    if pen.iter().any(|p| *p <= 0.0) {
+        return None;
+    }
+    // push out along the axis with the smallest overlap
+    let axis = (0..3).min_by(|&a, &b| pen[a].partial_cmp(&pen[b]).unwrap()).unwrap();
+    let sign = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
+    let dir = match axis {
+        0 => [s.cos, 0.0, -s.sin],
+        1 => [0.0, 1.0, 0.0],
+        _ => [s.sin, 0.0, s.cos],
+    };
+    Some((dir.map(|x| x * sign), pen[axis]))
+}
 
 fn vec3(v: Option<&Value>) -> Option<[f64; 3]> {
     if let Some(Value::List(l)) = v {
@@ -26,7 +56,7 @@ fn list3(a: [f64; 3]) -> Value {
     Value::list(a.iter().map(|n| Value::Num(*n)).collect())
 }
 
-fn collect_solids(v: &Value, out: &mut Vec<Box3>) {
+fn collect_solids(v: &Value, out: &mut Vec<Solid>) {
     let Value::Obj(o) = v else { return };
     let moving = matches!(o.get("physics"), Some(Value::Bool(true)));
     let solid = match o.get("solid") {
@@ -34,8 +64,9 @@ fn collect_solids(v: &Value, out: &mut Vec<Box3>) {
         _ => SOLID_KINDS.contains(&o.type_name.as_str()),
     };
     if solid && !moving {
-        if let Some(b) = aabb_with(o, true) {
-            out.push(b);
+        if let Some((center, half)) = aabb_with(o, true) {
+            let yaw = vec3(o.get("rotation")).map_or(0.0, |r| r[1].to_radians());
+            out.push(Solid { center, half, cos: yaw.cos(), sin: yaw.sin() });
         }
     }
     if let Some(Value::List(ch)) = o.get("children") {
@@ -91,20 +122,16 @@ pub fn step(it: &mut Interp) -> R<()> {
         let mut grounded = false;
         // a few passes so corners resolve cleanly
         for _ in 0..3 {
-            for (c, h) in &solids {
-                let d = [pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]];
-                let pen = [half[0] + h[0] - d[0].abs(), half[1] + h[1] - d[1].abs(), half[2] + h[2] - d[2].abs()];
-                if pen.iter().any(|p| *p <= 0.0) {
-                    continue;
+            for s in &solids {
+                let Some((dir, depth)) = push_out(pos, half, s) else { continue };
+                let into = vel[0] * dir[0] + vel[1] * dir[1] + vel[2] * dir[2];
+                for i in 0..3 {
+                    pos[i] += dir[i] * depth;
+                    if into < 0.0 {
+                        vel[i] -= dir[i] * into;
+                    }
                 }
-                // push out along the axis with the smallest overlap
-                let axis = (0..3).min_by(|&a, &b| pen[a].partial_cmp(&pen[b]).unwrap()).unwrap();
-                let sign = if d[axis] >= 0.0 { 1.0 } else { -1.0 };
-                pos[axis] += sign * pen[axis];
-                if vel[axis] * sign < 0.0 {
-                    vel[axis] = 0.0;
-                }
-                if axis == 1 && sign > 0.0 {
+                if dir[1] > 0.0 {
                     grounded = true;
                 }
             }
@@ -228,4 +255,40 @@ pub fn step2d(it: &mut Interp) -> R<()> {
         it.commit(&var, Value::obj(n));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODY: [f64; 3] = [0.4, 0.9, 0.4];
+
+    /// A wall 10 long, turned by some degrees. At -45 it runs along the line x = z.
+    fn wall(yaw_degrees: f64) -> Solid {
+        let yaw = yaw_degrees.to_radians();
+        Solid { center: [0.0; 3], half: [5.0, 1.5, 0.1], cos: yaw.cos(), sin: yaw.sin() }
+    }
+
+    #[test]
+    fn straight_boxes_push_along_the_world_axes() {
+        let (dir, depth) = push_out([0.0, 0.0, 0.3], BODY, &wall(0.0)).unwrap();
+        assert_eq!(dir, [0.0, 0.0, 1.0]);
+        assert!((depth - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_diagonal_wall_blocks_where_it_really_is() {
+        assert!(push_out([3.0, 0.0, 3.0], BODY, &wall(-45.0)).is_some());
+        assert!(push_out([3.0, 0.0, -3.0], BODY, &wall(-45.0)).is_none());
+        // this spot is inside the wall when straight, and clear of it when turned
+        assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(0.0)).is_some());
+        assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(-45.0)).is_none());
+    }
+
+    #[test]
+    fn a_diagonal_wall_pushes_straight_out_of_its_face() {
+        let (dir, _) = push_out([-0.2, 0.0, 0.2], BODY, &wall(-45.0)).unwrap();
+        let side = 0.5f64.sqrt();
+        assert!((dir[0] + side).abs() < 1e-9 && (dir[2] - side).abs() < 1e-9, "{:?}", dir);
+    }
 }

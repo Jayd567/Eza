@@ -1,0 +1,6 @@
+tree: house.level |   Part 1 |     Wall 10 |     Wall 11 |     Wall 12 |     Wall 13 |     Wall 14 |     Wall 15 |     Wall 16 |     Wall 17
+clicked the second wall: selected Some(11) select tool true
+clicked the folder: picked Some(Part(10)) selected None lit 8 / house.level |   Part 1
+picked Some(17) in the view: house.level |   Part 1 |     Wall 10 |     Wall 11 |     Wall 12 |     Wall 13 |     Wall 14 |     Wall 15 |     Wall 16 |     Wall 17
+view before the double-click: Vec2(0.0, 0.5)
+double-clicked Some(10): view at Vec2(-2.5, -4.0), the wall's middle [-2.5, -4.0]

@@ -72,6 +72,7 @@ Eza scripts are plain text files ending in `.eza`. Run them from a terminal:
 | `eza explain E003` | Explains an error code in detail (`eza explain` lists them all) |
 | `eza test` | Runs the `test` blocks in every `.eza` file in this folder (or `eza test game.eza`) |
 | `eza build game.eza` | Makes `dist/game/game.exe` to share. See [sharing](#49-sharing-your-program-eza-build) |
+| `eza edit castle.level` | Opens the [level editor](#levels-from-the-editor). `eza edit` on its own uses `my_level.level` |
 | `eza --version` | Shows the version (`-v` also works) |
 | `eza help` | Shows the list of commands (`--help` and `-h` also work) |
 
@@ -2391,12 +2392,13 @@ kind "optional label" key=value key=value ...
 | Kind | What it is | Size properties |
 |---|---|---|
 | `plane` | flat ground | `width` (x), `height` (depth along z), `seg` (detail) |
-| `cube` | box | `width`, `height`, `depth` (defaults to `width`) |
+| `cube` | box | `width`, `height`, `depth` (defaults to `width`), `texture`, `tile` |
 | `sphere` | ball | `width` (diameter), `seg` (detail) |
 | `cylinder` | tube | `width` (diameter), `height` |
-| `camera` | where you look from (always looks at the center) | `position` |
+| `camera` | where you look from (looks at the center unless you give it `look_at`) | `position`, `look_at` |
 | `light` | sunlight pointing at the center | `position`, `brightness` |
 | `particles` | sparks, smoke, fire (see [particles](#41-particles-sparks-smoke-snow)) | |
+| `level` | walls drawn in the [level editor](#levels-from-the-editor) | `position`, `color` |
 | any other word | a character such as `player`, `enemy`, `tree` (drawn as a capsule) | |
 
 - If there's no `camera`, it sits at `0,12,18`. If there's no `light`, a default one is added.
@@ -2427,6 +2429,17 @@ print(scene.children[0].kind)
 ```
 
 **While the window is open, these changes show up live:** `position`, `rotation`, `scale`, `visible` and `color`. Sizes are fixed once the scene is built.
+
+To move the camera while the game runs, give it a name. Then its `position` and `look_at` show up live too, which is all a first-person view needs:
+
+```eza
+scene
+    camera name="eye" position=0,2,8 look_at=0,1,0
+    player position=0,1,0 physics=true
+
+on every frame
+    change eye.position to player.position + [0, 0.7, 0]
+```
 
 ### Scene facts
 
@@ -2496,6 +2509,90 @@ scene
 if keyboard.pressed("space") and player.grounded
     change player.velocity.y to 9
 ```
+
+In physics, a shape turned around the up axis (`rotation=0,45,0`) blocks things where it really is, so characters slide along a diagonal wall. Turns around the other two axes aren't counted, and `touches` and `raycast` still use the unturned box.
+
+<a id="levels-from-the-editor"></a>
+### Levels from the editor
+
+Instead of placing walls by hand, draw them:
+
+```
+eza edit maps/castle.level
+```
+
+The editor opens on a top-down grid where one square is one meter. **Click and drag to draw a wall.** Ends that land near a corner join it, and ending on a wall (at its middle, or at a grid point on it) splits that wall to make a junction. A green mark means you'll join a corner, a yellow one means you'll join a wall. Press **3D View** (or Tab) at any time to see the same level in 3D, straight away. While you draw, a blue guide appears when a wall runs parallel or at 90 degrees to a wall nearby, or when a point lines up with a corner or a wall's middle, and the point settles onto it. Guides only nudge by a small amount, so any other angle stays exactly as you drew it.
+
+In 3D, click a wall to get its gizmo. The red and blue arrows move the wall along that direction, the green arrow changes its height, and the small squares move it on two directions at once. The green ring turns it, 15 degrees at a time. The white squares at the ends move its corners, and the one at its side changes its thickness. You can also drag the wall itself to move it. Walls joined to a corner stay joined, and the walls that will move along with it light up while you drag.
+
+| Control | What it does |
+|---|---|
+| Left drag | draw a wall (2D), or move what you grabbed |
+| Tab, or the top-right button | flip between 2D and 3D |
+| W A S D | move (3D) |
+| Hold right mouse | look around (3D), or move the view (2D) |
+| Mouse wheel | zoom (2D), or change move speed (3D) |
+| Alt while dragging | no snapping, for exact freeform shapes |
+| Esc | cancel the drag, or let go of the selected wall |
+| F | bring the selected wall into the middle of the view |
+| Delete | delete the selected wall |
+| Ctrl+Z, Ctrl+Y | undo, redo |
+| Ctrl+S | save |
+
+The **Snap** button switches snapping to the grid off and on, and **Grid** shows or hides the grid without changing snapping. **Join** switches joining walls together off and on, **Guides** does the same for guides, and **Join Range** in the panel sets how close counts as joining (0.5 meters to start with). These choices are remembered for next time.
+
+The **Hierarchy** on the right lists everything in the level: the level file, then a folder for each group of walls that are joined together (**Part 1**, **Part 2**, ...), with its walls inside. Click a wall to select it, in whichever view you're in, and double-click it (or press **F** with a wall selected) to bring it into the middle of the view. Click a folder to open or close it, and its walls light up. Pointing at any line lights up its walls too. A wall you pick in the view opens its folder and is shown selected. Icons are outlined normally and filled in when selected.
+
+The **Problems** list in the panel shows anything that looks like a mistake: small gaps, corners that aren't joined, walls that cross or overlap, and walls too short to keep. Each one is marked in red in 2D. Nothing changes until you press **Fix**, which is one undo step, so doorways and walls you crossed on purpose stay as they are. Point at a Fix button to see what it would change. The **Level** section counts your walls, how many separate parts they make, and how many wall ends aren't joined to anything.
+
+### Textures
+
+The **Textures** strip under the view shows your textures. Drag one onto a wall, in 2D or 3D, and the wall shows it before you let go. Hold **Shift** while you drag to texture every wall joined to that one in a single step, one undo for all of them. The fill stops at a wall with a different texture, so it won't paint over work you've already done, and walls that only stand nearby aren't touched.
+
+The editor doesn't come with any textures: use pictures you or other people have made. Drag a `.png`, `.jpg`, `.gif` or `.bmp` file from File Explorer onto the editor's window. It's copied into a `textures` folder next to your level, and the level remembers it from there, so keep that folder with the level. **Open Folder** shows you that folder, and anything you put in it turns up in the strip by itself.
+
+Textures repeat every meter, so a longer or taller wall shows more bricks, not bigger ones. Pick a wall to change this in the panel: **Tile Size** sets how many meters one repeat covers, **Fit to Wall** stretches a single copy across each face instead, which suits a poster or a mural, and **Remove Texture** takes it off. A wall has one texture for all its sides.
+
+A texture whose file has gone or can't be read shows as a pink and black checkerboard and is listed under **Problems**. Put the file back and it comes back by itself, or press **Fix** to take it off those walls.
+
+Games show the same textures: `level "maps/castle.level"` needs nothing extra. Any `cube` can have one too, and other shapes wrap a single copy around themselves:
+
+```
+scene
+    cube position=0,1,0 width=2 height=2 depth=2 texture="crate.png"
+    cube position=4,1,0 width=2 height=2 depth=2 texture="crate.png" tile=2
+```
+
+### Saving, undo and crashes
+
+Saving also keeps your undo history, in a file next to the level ending in `.history`, so Ctrl+Z still works the next time you open it. If that file gets lost or doesn't match the level any more, the level opens as normal and the status bar tells you the old history isn't available. The level file is always what counts: you can delete a `.history` file at any time.
+
+Unsaved work is written to a file next to your level, ending in `.unsaved.level`, every 30 seconds and when you close the window. If the editor crashes or the power goes, open the level as usual and your work comes back, marked as unsaved. Press Undo once to go back to your last save instead, or Save to keep it. The file goes away by itself once you've saved.
+
+To use the level, add one line to your scene:
+
+```eza
+scene
+    plane width=60 height=60
+    level "maps/castle.level"
+    player position=0,1,0 physics=true
+```
+
+The walls are ordinary solid cubes, so physics works on them straight away. `color=#886644` colors them all and `position=10,0,0` moves the whole level. The file's path is relative to your script. See [`examples/walk_level.eza`](examples/walk_level.eza) to walk around inside a level.
+
+### Changes show up while the game runs
+
+Keep the game open while you work. When you save the script, a level it uses, or a texture, the game starts again with the new version by itself, and the terminal says `[Reloaded]` and what changed. If the new version has a mistake, the terminal shows it and the old version keeps running, so fix it and save again.
+
+The editor does the same: a texture you save over in a paint program changes on the walls within two seconds, and a level saved by something else opens in its place (Ctrl+Z goes back). If you have unsaved work, the editor keeps it and tells you instead.
+
+### Checking a level before you share it
+
+```
+eza check maps/castle.level
+```
+
+says whether the level will work in a game: that it opens, that every texture is there and is a picture Eza can read, and how many of the editor's **Problems** are still in it. `eza check game.eza` checks the levels the script uses too, and `eza build` checks every level in the folder and refuses to build if a texture is missing or kept outside the game's folder, where it wouldn't be copied. Problems like gaps are only warnings, since a gap might be a doorway.
 
 <a id="keyboard-and-mouse-input"></a>
 ### Keyboard and mouse input
@@ -3332,11 +3429,11 @@ eza build game.eza
 This makes a folder `dist/game/` next to your script, with:
 
 - `game.exe`, which runs `game.eza` when you double-click it. **The people you share it with don't need Eza installed.**
-- a copy of everything in your script's folder (pictures, sounds, data, other scripts), except `dist`, `target` and `.git` folders.
+- a copy of everything in your script's folder (pictures, sounds, data, levels, other scripts), except `dist`, `target` and `.git` folders, and the level editor's own `.history` and `.unsaved.level` files.
 
 Zip the `dist/game` folder and send it. Building again replaces the old build.
 
-- `eza build` runs [`eza check`](#eza-check-catch-mistakes-before-running) first and refuses to build a program with mistakes in it.
+- `eza build` runs [`eza check`](#eza-check-catch-mistakes-before-running) first and refuses to build a program with mistakes in it, or with a level whose textures are missing or outside the folder.
 - The exe is about 60 MB, because it contains the whole Eza language and the game engine.
 - A console window opens next to the program, which shows anything you `print`. If the program stops with an error, the console waits for Enter so the message can be read.
 - Errors are also saved in a file next to the program (`game.errors.txt`), so if it goes wrong on a friend's computer, they can send you that file.

@@ -1,0 +1,99 @@
+# Checks the level editor in a real window, in both the 2D and the 3D view.
+#
+#   powershell -ExecutionPolicy Bypass -File tests\editor_check.ps1 [path\to\eza.exe]
+#
+# It draws walls, drags them, uses the gizmos, textures walls by dragging, presses every
+# toolbar button, undoes and redoes, in both views, works the hierarchy, and compares what
+# happened with tests\editor\drive.expected and tree.expected. Keep the mouse off the editor
+# window while it runs: a real mouse over the window takes over from the pretend one.
+#
+# When the editor changes on purpose, look over the new output it prints and copy it into
+# the .expected files.
+
+param([string]$Eza = "target\debug\eza.exe")
+
+# the engine logs to stderr; Windows PowerShell would take that for an error and stop
+$ErrorActionPreference = "Continue"
+# but a missing file of the check's own is a failure, not a quiet pass
+$PSDefaultParameterValues["Get-Content:ErrorAction"] = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+if (-not [System.IO.Path]::IsPathRooted($Eza)) { $Eza = Join-Path $root $Eza }
+if (-not (Test-Path $Eza)) {
+    Write-Host "No $Eza - build it first: cargo build --features engine"
+    exit 2
+}
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("eza_editor_check_" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force $work | Out-Null
+$failed = $false
+
+try {
+    # 1. the clicking test, in both views
+    $env:EZA_EDIT_DRIVE = "1"
+    $env:EZA_EDIT_SETTINGS = Join-Path $work "settings.json"
+    $out = & $Eza edit (Join-Path $work "check.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\drive.expected")
+    $diff = Compare-Object $expected $out
+    if ($diff) {
+        $failed = $true
+        Write-Host "Clicking in both views: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Clicking in both views: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 2. the level the clicking left behind opens again the same (undo history and unsaved work)
+    $env:EZA_EDIT_DRIVE = "report"
+    $report = & $Eza edit (Join-Path $work "check.level") 2>$null | Where-Object { $_ -match "^(opened|after one undo)" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    if (($report -join "`n") -match "opened: walls 4 undo \d+ redo 0 unsaved true") {
+        Write-Host "Reopening with unsaved work: ok" -ForegroundColor Green
+    } else {
+        $failed = $true
+        Write-Host "Reopening with unsaved work: DIFFERENT" -ForegroundColor Red
+        $report | ForEach-Object { Write-Host "  $_" }
+    }
+
+    # 3. the hierarchy: picking a wall in it, closing a folder, following a wall picked in the
+    #    view, and double-clicking a wall to bring it into view
+    Copy-Item (Join-Path $root "examples\maps\house.level") (Join-Path $work "house.level")
+    $env:EZA_EDIT_DRIVE = "tree"
+    $tree = & $Eza edit (Join-Path $work "house.level") 2>$null | Where-Object { $_ }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\tree.expected")
+    $diff = Compare-Object $expected $tree
+    if ($diff) {
+        $failed = $true
+        Write-Host "Hierarchy: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Hierarchy: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 4. flipping between the views over and over doesn't stall
+    $env:EZA_EDIT_SHOTS = $work
+    $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
+    Remove-Item Env:EZA_EDIT_SHOTS
+    if ($shots -match "worst after a flip ([\d.]+)" -and [double]$Matches[1] -lt 250) {
+        Write-Host "Flipping between views: $shots" -ForegroundColor Green
+    } else {
+        $failed = $true
+        Write-Host "Flipping between views: TOO SLOW or didn't finish: $shots" -ForegroundColor Red
+    }
+} catch {
+    $failed = $true
+    Write-Host "The check itself went wrong: $_" -ForegroundColor Red
+} finally {
+    Remove-Item Env:EZA_EDIT_SETTINGS -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+}
+
+if ($failed) { exit 1 }
+Write-Host "The editor works in both views."
+exit 0

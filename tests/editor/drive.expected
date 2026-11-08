@@ -1,0 +1,60 @@
+two walls sharing a corner: walls 2 corners 3
+after joining a wall's middle: walls 4 corners 5
+after undo: walls 2 corners 3
+after redo: walls 4 corners 5
+clicked a wall in 3D: selected Some(3), undo steps 3
+height while dragging: Some(5.0)
+height after letting go: Some(5.0)
+height after undo: Some(3.0)
+height during the drag Some(4.0), after Esc Some(3.0)
+wall before the gizmo: Some(([0.0, 0.0], [2.0, 0.0]))
+after the x arrow, 2 m: Some(([2.0, 0.0], [4.0, 0.0]))
+after the ground square, 1 m and 2 m: Some(([1.0, 2.0], [3.0, 2.0]))
+while turning: Turning wall - 2 walls follow / -90.0°
+after a quarter turn: Some(([0.9999999999999999, 1.0], [1.0, -1.0]))
+after undoing it: Some(([0.0, 0.0], [2.0, 0.0]))
+drawing near 90 degrees: Drawing wall - at 90° target Some([8.000001907348633, 4.0])
+problems: ["Gap"]
+textures in the browser: ["textures/blue.png", "textures/cyan.png", "textures/grey.png", "textures/red.png"]
+holding it over a wall: Texture this wall / preview [3] / undo steps 4
+dropped: blue on 1 wall / {"none": 4, "textures/blue.png": 1} / undo steps 5
+holding it with Shift: Texture 3 walls / preview [5, 7, 9]
+flooded: red on 3 walls / {"none": 1, "textures/blue.png": 1, "textures/red.png": 3} / undo steps 6
+flood undone in one step: {"none": 4, "textures/blue.png": 1}
+over nothing: Not over a wall / cursor NotAllowed
+after dropping on nothing: cyan wasn't used: there's no wall there / undo steps 6
+after a bad import: Couldn't import eza_drive_notes.txt: use a .png, .jpg, .gif or .bmp file
+after importing: Imported eza_drive_import.png / ["textures/blue.png", "textures/cyan.png", "textures/eza_drive_import.png", "textures/grey.png", "textures/red.png"]
+problems: ["Gap", "Missing gone"] / broken {"textures/gone.png": "the file isn't there"}
+holding it in 3D: Texture this wall / preview [3]
+dropped in 3D: cyan on 1 wall / {"textures/cyan.png": 1, "textures/gone.png": 1, "textures/red.png": 3}
+Select: ok
+Draw Wall: ok
+Snap off: ok
+Snap on: ok
+Join off: ok
+Join on: ok
+Guides off: ok
+Guides on: ok
+Grid off: ok
+Grid on: ok
+Height +: ok
+Height -: ok
+Thickness +: ok
+Thickness -: ok
+Tile Size +: ok
+Tile Size -: ok
+Fit on: ok
+Fit off: ok
+Join Range +: ok
+Join Range -: ok
+Undo: ok
+Redo: ok
+3D View: ok
+2D View: ok
+Fix: ok
+Remove Texture: ok
+Save: ok
+Delete Wall: ok
+after clicking: walls 4 problems 1 undo steps 18
+closing with 4 walls unsaved
