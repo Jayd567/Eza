@@ -56,6 +56,9 @@ pub enum Tier {
     /// light traced through the scene, bouncing off walls and floors: only when asked for, on a
     /// card that can
     RayTraced,
+    /// light traced the slow, thorough way and added up frame after frame: a picture to measure
+    /// the others against, not for playing
+    Reference,
 }
 
 impl Tier {
@@ -65,6 +68,7 @@ impl Tier {
             "medium" => Some(Tier::Medium),
             "high" => Some(Tier::High),
             "raytraced" | "ray-traced" | "ray_traced" | "rt" => Some(Tier::RayTraced),
+            "reference" => Some(Tier::Reference),
             _ => None,
         }
     }
@@ -75,6 +79,7 @@ impl Tier {
             Tier::Medium => "medium",
             Tier::High => "high",
             Tier::RayTraced => "raytraced",
+            Tier::Reference => "reference",
         }
     }
 }
@@ -110,7 +115,7 @@ pub struct Settings {
 /// The quality for a card, unless one is asked for.
 pub fn pick(gpu: &Gpu, asked: Option<Tier>) -> Tier {
     // traced light only where the card can trace rays; the best of the rest otherwise
-    if asked == Some(Tier::RayTraced) && !gpu.ray_tracing {
+    if matches!(asked, Some(Tier::RayTraced | Tier::Reference)) && !gpu.ray_tracing {
         return Tier::High;
     }
     if let Some(t) = asked {
@@ -134,6 +139,9 @@ pub fn settings(tier: Tier) -> Settings {
         // the traced light makes its own shadows: the shadow pictures are left small and unused,
         // except by glass, which is drawn the ordinary way over the traced picture
         Tier::RayTraced => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 1, lamp_shadow: 256, shadow_lamps: 0, taa: true, ssao: 0, ssr: false, soft_shadows: false, ray_traced: true },
+        // each frame's samples land a little apart within each pixel, so edges come out smooth
+        // without TAA
+        Tier::Reference => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 1, lamp_shadow: 256, shadow_lamps: 0, taa: false, ssao: 0, ssr: false, soft_shadows: false, ray_traced: true },
     }
 }
 
@@ -270,7 +278,7 @@ pub fn asked() -> Option<Tier> {
     let v = std::env::var("EZA_QUALITY").ok()?;
     let t = Tier::from_name(&v);
     if t.is_none() {
-        eprintln!("EZA_QUALITY={} isn't a quality: it can be low, medium, high or raytraced", v);
+        eprintln!("EZA_QUALITY={} isn't a quality: it can be low, medium, high, raytraced or reference", v);
     }
     t
 }
@@ -357,6 +365,67 @@ pub fn compare(a: &[u8], a_size: (u32, u32), b: &[u8], b_size: (u32, u32)) -> Op
     Some(Difference { changed: changed as f64 / n as f64, mean: total as f64 / (n * 3) as f64 })
 }
 
+/// How alike two pictures are, the ways the lighting doc asks for them to be measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Likeness {
+    /// peak signal to noise, from the mean squared error over every color: higher is closer, 99
+    /// for the same picture. 30 and up is hard to tell apart; under 20 is plainly different
+    pub psnr: f64,
+    /// structural similarity of brightness, 8 by 8 pixels at a time: 1 is the same, and it drops
+    /// for changes the eye notices (lost detail, shifted edges, grain) more than for small even
+    /// shifts in brightness
+    pub ssim: f64,
+}
+
+/// How alike two RGBA pictures of the same size are. `None` if they aren't the same size.
+pub fn likeness(a: &[u8], a_size: (u32, u32), b: &[u8], b_size: (u32, u32)) -> Option<Likeness> {
+    let (w, h) = a_size;
+    let n = (w * h) as usize;
+    if a_size != b_size || n == 0 || a.len() < n * 4 || b.len() < n * 4 {
+        return None;
+    }
+    let mut squared = 0.0f64;
+    for (p, q) in a[..n * 4].chunks_exact(4).zip(b[..n * 4].chunks_exact(4)) {
+        for i in 0..3 {
+            let d = p[i] as f64 - q[i] as f64;
+            squared += d * d;
+        }
+    }
+    let mse = squared / (n * 3) as f64;
+    let psnr = if mse <= 1e-12 { 99.0 } else { (10.0 * (255.0f64 * 255.0 / mse).log10()).min(99.0) };
+    let luma = |px: &[u8], i: usize| 0.2126 * px[i * 4] as f64 + 0.7152 * px[i * 4 + 1] as f64 + 0.0722 * px[i * 4 + 2] as f64;
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut total, mut windows) = (0.0, 0usize);
+    let step = 8u32;
+    let mut y = 0;
+    while y + step <= h {
+        let mut x = 0;
+        while x + step <= w {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for yy in y..y + step {
+                for xx in x..x + step {
+                    let i = (yy * w + xx) as usize;
+                    let (p, q) = (luma(a, i), luma(b, i));
+                    sa += p;
+                    sb += q;
+                    saa += p * p;
+                    sbb += q * q;
+                    sab += p * q;
+                }
+            }
+            let k = (step * step) as f64;
+            let (ma, mb) = (sa / k, sb / k);
+            let (va, vb, cov) = (saa / k - ma * ma, sbb / k - mb * mb, sab / k - ma * mb);
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            windows += 1;
+            x += step;
+        }
+        y += step;
+    }
+    let ssim = if windows == 0 { 1.0 } else { total / windows as f64 };
+    Some(Likeness { psnr, ssim })
+}
+
 /// An RGBA picture made `n` times smaller each way, each pixel the average of the block it
 /// covers: traced light leaves a fine grain that differs every run, and this evens it out while
 /// keeping anything big enough to matter.
@@ -409,6 +478,7 @@ mod plugin {
     use bevy::camera::CameraMainTextureUsages;
     use bevy::render::render_resource::TextureUsages;
     use bevy::post_process::auto_exposure::{AutoExposure, AutoExposurePlugin};
+    use bevy::solari::pathtracer::{Pathtracer, PathtracingPlugin};
     use bevy::solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins};
     use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
     use std::collections::HashSet;
@@ -466,12 +536,17 @@ mod plugin {
         fn build(&self, app: &mut App) {
             // the tracing is only set up when asked for: it makes everything solid draw deferred,
             // and sets meshes up to be traced, both of which cost the other qualities
-            if asked() == Some(Tier::RayTraced) {
+            if matches!(asked(), Some(Tier::RayTraced | Tier::Reference)) {
                 app.add_plugins((SolariPlugins, AutoExposurePlugin)).add_systems(PostUpdate, traced_meshes);
             }
+            if asked() == Some(Tier::Reference) {
+                app.add_plugins(PathtracingPlugin);
+            }
+            app.init_resource::<History>().add_systems(Update, flush_history);
             app.add_systems(PreStartup, choose)
-                .add_systems(Update, (camera_effects, match_msaa).chain())
-                .add_systems(Update, (sky_cube, sun_cascades, lamp_shadows, lamp_bulbs))
+                // cameras get their sky light before it can change, so a change reaches them
+                .add_systems(Update, (camera_effects, match_msaa).chain().before(SkyLight))
+                .add_systems(Update, (sky_cube, sun_cascades, lamp_shadows, lamp_bulbs).in_set(SkyLight))
                 .add_systems(PostUpdate, sun_disc.after(TransformSystems::Propagate));
         }
     }
@@ -503,7 +578,7 @@ mod plugin {
                 _ => {}
             }
         }
-        if asked() == Some(Tier::RayTraced) && tier != Tier::RayTraced {
+        if matches!(asked(), Some(Tier::RayTraced | Tier::Reference)) && !settings.ray_traced {
             eprintln!("this graphics card can't trace light: {} quality instead", tier.name());
         }
         match &gpu {
@@ -516,21 +591,8 @@ mod plugin {
             // reflections are worked out from what deferred drawing leaves behind
             commands.insert_resource(DefaultOpaqueRendererMethod::deferred());
         }
-        let cube = |size: usize, mips: u32| {
-            let mut c = Image::new_fill(
-                Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 6 },
-                TextureDimension::D2,
-                &[0; 8],
-                TextureFormat::Rgba16Float,
-                RenderAssetUsages::all(),
-            );
-            c.texture_descriptor.mip_level_count = mips;
-            c.data = None;
-            c.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), mip_level_count: Some(mips), ..default() });
-            c
-        };
         let mips = SKY_CUBE.trailing_zeros() + 1;
-        commands.insert_resource(SkyCube { diffuse: images.add(cube(SKY_DIFFUSE, 1)), specular: images.add(cube(SKY_CUBE, mips)) });
+        commands.insert_resource(SkyCube { diffuse: images.add(empty_cube(SKY_DIFFUSE, 1, None)), specular: images.add(empty_cube(SKY_CUBE, mips, None)) });
         commands.insert_resource(Quality { settings, gpu });
     }
 
@@ -562,7 +624,7 @@ mod plugin {
                 }
                 if s.taa {
                     c.remove::<Fxaa>().try_insert((TemporalAntiAliasing::default(), ShadowFilteringMethod::Temporal));
-                } else if s.msaa == 1 || s.ssr {
+                } else if (s.msaa == 1 || s.ssr) && s.tier != Tier::Reference {
                     c.try_insert(Fxaa::default());
                 }
                 if s.ssao > 0 {
@@ -581,7 +643,12 @@ mod plugin {
                 if s.ray_traced {
                     // the tracing writes its light straight into the picture; the sky's light comes
                     // from the same cube as the other qualities
-                    c.try_insert((SolariLighting { restir: !std::env::var("EZA_EFFECTS_OFF").unwrap_or_default().contains("restir"), ..default() }, CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING)));
+                    c.try_insert(CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING));
+                    if s.tier == Tier::Reference {
+                        c.try_insert(Pathtracer::default());
+                    } else {
+                        c.try_insert(SolariLighting { restir: !std::env::var("EZA_EFFECTS_OFF").unwrap_or_default().contains("restir"), ..default() });
+                    }
                     // with light found honestly, a room lit through a window is far darker than
                     // the sunlit floor in it, as it is to a camera: the picture adapts to what's
                     // in view the way an eye does
@@ -589,6 +656,7 @@ mod plugin {
                 }
             } else {
                 c.remove::<(Hdr, Bloom, EnvironmentMapLight, AmbientLight, SolariLighting, AutoExposure, CameraMainTextureUsages)>();
+                c.remove::<Pathtracer>();
                 c.remove::<(TemporalAntiAliasing, TemporalJitter, MipBias, ShadowFilteringMethod, MotionVectorPrepass)>();
                 c.remove::<(ScreenSpaceAmbientOcclusion, NormalPrepass, ScreenSpaceReflections)>();
                 if s.ssr || s.ray_traced {
@@ -698,6 +766,57 @@ mod plugin {
         }
     }
 
+    /// The systems that follow the sky, the sun and the lamps. Whatever sets those runs before
+    /// them, so a frame's light is worked out from that frame's sky.
+    #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct SkyLight;
+
+    /// Jumps back (or forward) in time: the game's time travel and `rewind`, and the editor's undo
+    /// and redo. Whatever is shown after a jump must not be built from frames that came before
+    /// it, which may now be in the future, so each jump throws away what the picture carries over
+    /// from frame to frame: the smoothing's past frames, the traced light's reused samples and
+    /// cache, and the reference picture's sum. They rebuild over the next frames. `flushes` counts
+    /// how often, so the cost can be seen.
+    #[derive(Resource, Default)]
+    pub struct History {
+        /// bumped by whatever jumps
+        pub jumps: u64,
+        seen: u64,
+        pub flushes: u64,
+    }
+
+    fn flush_history(
+        mut history: ResMut<History>,
+        mut smoothing: Query<&mut TemporalAntiAliasing>,
+        mut traced: Query<&mut SolariLighting>,
+        mut summed: Query<&mut Pathtracer>,
+        mut clear_next: Local<bool>,
+    ) {
+        // the reference picture's flag isn't put back by itself
+        if *clear_next {
+            for mut p in &mut summed {
+                p.reset = false;
+            }
+            *clear_next = false;
+        }
+        if history.jumps == history.seen {
+            return;
+        }
+        history.seen = history.jumps;
+        history.flushes += 1;
+        for mut t in &mut smoothing {
+            t.reset = true;
+        }
+        for mut t in &mut traced {
+            t.reset = true;
+        }
+        for mut p in &mut summed {
+            p.reset = true;
+            *clear_next = true;
+        }
+        info!("a jump in time: the picture's history thrown away ({} so far)", history.flushes);
+    }
+
     /// Something that has been looked at for tracing, whether or not it is traced.
     #[derive(Component)]
     struct Traced;
@@ -733,7 +852,33 @@ mod plugin {
     }
 
     /// The light from round about follows the sky's color and the ambient light, whoever sets them.
-    fn sky_cube(sky: Res<SkyCube>, clear: Res<ClearColor>, ambient: Res<GlobalAmbientLight>, mut images: ResMut<Assets<Image>>, mut done: Local<Option<[f32; 7]>>) {
+    /// A cube of light `size` texels a side with `mips` sizes of it, from its texels.
+    fn empty_cube(size: usize, mips: u32, data: Option<Vec<u8>>) -> Image {
+        let mut c = Image::new_fill(
+            Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 6 },
+            TextureDimension::D2,
+            &[0; 8],
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::all(),
+        );
+        c.texture_descriptor.mip_level_count = mips;
+        c.data = data;
+        c.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), mip_level_count: Some(mips), ..default() });
+        c
+    }
+
+    /// Each time the sky changes, its light is made as new pictures, and every camera lit by the
+    /// old ones moves to them. Changing the pictures in place doesn't reach the graphics card in
+    /// full once it has them: the blurrier sizes kept the old sky, so rough surfaces went on
+    /// reflecting it.
+    fn sky_cube(
+        mut sky: ResMut<SkyCube>,
+        clear: Res<ClearColor>,
+        ambient: Res<GlobalAmbientLight>,
+        mut images: ResMut<Assets<Image>>,
+        mut lit: Query<&mut EnvironmentMapLight>,
+        mut done: Local<Option<[f32; 7]>>,
+    ) {
         let a = ambient.color.to_linear();
         let c = clear.0.to_linear();
         let key = [a.red, a.green, a.blue, ambient.brightness, c.red, c.green, c.blue];
@@ -761,12 +906,17 @@ mod plugin {
         let (n16, small) = chain.iter().find(|(n, _)| *n <= 16).unwrap();
         let mut diffuse = Vec::new();
         texels(&mut diffuse, &irradiance(small, *n16, SKY_DIFFUSE));
-        if let Some(mut image) = images.get_mut(&sky.specular) {
-            image.data = Some(specular);
+        let (old_diffuse, old_specular) = (sky.diffuse.clone(), sky.specular.clone());
+        sky.specular = images.add(empty_cube(SKY_CUBE, SKY_CUBE.trailing_zeros() + 1, Some(specular)));
+        sky.diffuse = images.add(empty_cube(SKY_DIFFUSE, 1, Some(diffuse)));
+        for mut env in &mut lit {
+            if env.diffuse_map == old_diffuse || env.specular_map == old_specular {
+                env.diffuse_map = sky.diffuse.clone();
+                env.specular_map = sky.specular.clone();
+            }
         }
-        if let Some(mut image) = images.get_mut(&sky.diffuse) {
-            image.data = Some(diffuse);
-        }
+        images.remove(&old_diffuse);
+        images.remove(&old_specular);
         *done = Some(key);
     }
 
@@ -956,6 +1106,23 @@ mod tests {
     }
 
     #[test]
+    fn likeness_measures_how_far_apart() {
+        let size = (16, 16);
+        let grey: Vec<u8> = (0..256).flat_map(|i| { let v = (i % 16 * 8 + i / 16 * 4) as u8; [v, v, v, 255] }).collect();
+        let same = likeness(&grey, size, &grey, size).unwrap();
+        assert_eq!(same.psnr, 99.0);
+        assert!((same.ssim - 1.0).abs() < 1e-9);
+        // a little grain is closer than a lot of it, and both are closer than the opposite picture
+        let grain = |amount: i32| -> Vec<u8> { grey.iter().enumerate().map(|(i, &v)| if i % 4 == 3 { v } else { (v as i32 + if i % 7 < 3 { amount } else { -amount }).clamp(0, 255) as u8 }).collect() };
+        let (a, b) = (likeness(&grey, size, &grain(4), size).unwrap(), likeness(&grey, size, &grain(30), size).unwrap());
+        let opposite: Vec<u8> = grey.iter().enumerate().map(|(i, &v)| if i % 4 == 3 { v } else { 255 - v }).collect();
+        let c = likeness(&grey, size, &opposite, size).unwrap();
+        assert!(a.psnr > b.psnr && b.psnr > c.psnr);
+        assert!(a.ssim > b.ssim && b.ssim > c.ssim);
+        assert!(likeness(&grey, size, &grey, (8, 32)).is_none());
+    }
+
+    #[test]
     fn blocks_even_out_grain() {
         // a checkerboard of black and white averages to grey, a flat picture stays as it is
         let size = (4, 4);
@@ -976,6 +1143,7 @@ mod tests {
         assert_eq!(pick(&g, Some(Tier::RayTraced)), Tier::RayTraced);
         g.ray_tracing = false;
         assert_eq!(pick(&g, Some(Tier::RayTraced)), Tier::High);
+        assert_eq!(pick(&g, Some(Tier::Reference)), Tier::High);
     }
 
     #[test]

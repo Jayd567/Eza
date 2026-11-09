@@ -261,7 +261,9 @@ pub fn play(path: &str) -> i32 {
             )
                 .chain(),
         )
-        .add_systems(Update, (auto_screenshot, benchmark, weather::sky_sync, weather::falling))
+        .add_systems(Update, (auto_screenshot, benchmark, weather::sky_sync.before(crate::render::SkyLight), weather::falling))
+        .add_systems(PostUpdate, note_jumps)
+
         .add_systems(First, work_starts)
         .add_systems(Last, work_ends)
         .run();
@@ -308,6 +310,7 @@ fn benchmark(
     meshes: Query<(), With<Mesh3d>>,
     lamps: Query<&PointLight>,
     mut work: Option<ResMut<Work>>,
+    history: Option<Res<crate::render::History>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Ok(v) = std::env::var("EZA_BENCH") else { return };
@@ -334,6 +337,9 @@ fn benchmark(
         if let Some(w) = &work {
             let f = crate::render::frames(&w.took);
             println!("game work: mean {:.2} ms, median {:.2}, 95% {:.2}, worst {:.2}", f.mean, f.median, f.p95, f.worst);
+        }
+        if let Some(h) = &history {
+            println!("history thrown away after jumps in time: {} times", h.flushes);
         }
         exit.write(AppExit::Success);
     }
@@ -2008,6 +2014,29 @@ fn sync2d(
     }
 }
 
+/// A jump in the game's time tells the picture to drop what it carried over from other frames.
+fn note_jumps(rt: NonSend<Runtime>, mut history: ResMut<crate::render::History>) {
+    if history.jumps != rt.it.jumps {
+        history.jumps = rt.it.jumps;
+    }
+}
+
+/// Says how close a screenshot is to a reference picture of the same scene: one traced the slow,
+/// thorough way. Only says it: how close is close enough depends on the scene.
+fn score_against(reference: std::path::PathBuf) -> impl FnMut(On<bevy::render::view::screenshot::ScreenshotCaptured>) {
+    move |shot| {
+        let Ok(got) = shot.image.clone().try_into_dynamic().map(|d| d.to_rgba8()) else { return };
+        let want = match crate::texture::read(&reference) {
+            Ok(d) => d,
+            Err(e) => return println!("no reference picture: {} {}", reference.display(), e),
+        };
+        match crate::render::likeness(got.as_raw(), got.dimensions(), &want.data, (want.width, want.height)) {
+            Some(l) => println!("against the reference: PSNR {:.2} dB, SSIM {:.4}", l.psnr, l.ssim),
+            None => println!("against the reference: it's {}x{}, the reference is {}x{}", got.width(), got.height(), want.width, want.height),
+        }
+    }
+}
+
 /// Developer helper: `EZA_SCREENSHOT=shot.png eza game.eza` saves what the window shows
 /// after a moment, then closes. Handy for checking visuals and for bug reports.
 fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: MessageWriter<AppExit>, mut rt: NonSendMut<Runtime>) {
@@ -2025,6 +2054,10 @@ fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: Mes
     if *frames == at {
         let mut shot = commands.spawn(Screenshot::primary_window());
         shot.observe(save_to_disk(path));
+        // EZA_SCREENSHOT_REFERENCE=reference.png says how close it is to a reference picture
+        if let Some(reference) = std::env::var_os("EZA_SCREENSHOT_REFERENCE") {
+            shot.observe(score_against(reference.into()));
+        }
         // EZA_SCREENSHOT_EXPECT=picture.png also says whether it looks like that picture
         if let Some(expected) = std::env::var_os("EZA_SCREENSHOT_EXPECT") {
             shot.observe(compare_with(expected.into()));

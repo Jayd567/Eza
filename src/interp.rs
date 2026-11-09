@@ -564,6 +564,9 @@ pub struct Interp {
     /// scene-wide timeline: which variable changed at each step, and on which frame
     log: VecDeque<(VarRef, u64)>,
     gptr: usize,
+    /// how many times the world has jumped in time (time travel, `rewind`): the picture throws
+    /// away what it carried over from earlier frames each time
+    pub jumps: u64,
     rng: u64,
     guard: Option<VarRef>,
     in_mimic: bool,
@@ -655,6 +658,7 @@ impl Interp {
             loading: vec![],
             log: VecDeque::new(),
             gptr: 0,
+            jumps: 0,
             rng: seed | 1,
             guard: None,
             in_mimic: false,
@@ -1894,6 +1898,9 @@ impl Interp {
     #[allow(dead_code)] // used by the engine build
     pub fn scrub(&mut self, delta: i64) {
         let (cur, max) = self.debug_cursor();
+        if self.debug_cursor().0 != cur.saturating_add_signed(delta).min(max) {
+            self.jumps += 1;
+        }
         if delta < 0 {
             let target = cur.saturating_sub(delta.unsigned_abs());
             while self.gptr > 0 && self.log[self.gptr - 1].1 > target {
@@ -2475,6 +2482,7 @@ impl Interp {
     }
 
     fn rewind(&mut self, target: Option<&str>, steps: Option<&Expr>, scope: &Rc<Scope>) -> R<()> {
+        self.jumps += 1;
         let n = match steps {
             Some(e) => Some(self.eval(e, scope)?.as_num(self.line)?.max(0.0) as usize),
             None => None,
@@ -4035,9 +4043,14 @@ mod tests {
         }
         assert_eq!((num(&it, "a"), num(&it, "b")), (50.0, 50.0));
         assert_eq!(it.debug_cursor(), (50, 50));
+        assert_eq!(it.jumps, 0);
         it.scrub(-20);
         assert_eq!((num(&it, "a"), num(&it, "b")), (30.0, 70.0));
         assert_eq!(it.debug_cursor(), (30, 50));
+        // each jump is counted, so the picture can drop what it carried from the old time
+        assert_eq!(it.jumps, 1);
+        it.scrub(0);
+        assert_eq!(it.jumps, 1);
         it.scrub(5);
         assert_eq!(num(&it, "a"), 35.0);
         it.scrub(i64::MIN / 2);

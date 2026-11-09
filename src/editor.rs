@@ -225,6 +225,9 @@ enum Drag {
 #[derive(Resource)]
 struct Ed {
     doc: Level,
+    /// undos and redos so far: jumps in time, after which the picture drops what it carried over
+    /// from frames before
+    jumps: u64,
     /// the document as it was saved, to tell if there's anything to lose
     saved: Level,
     /// when the level file was last changed, as far as the editor knows (`None`: not looked yet)
@@ -481,6 +484,7 @@ impl Ed {
             return;
         }
         if let Some(doc) = self.undo.pop() {
+            self.jumps += 1;
             self.redo.push(std::mem::replace(&mut self.doc, doc));
             self.keep_selection_valid();
             self.touch();
@@ -492,6 +496,7 @@ impl Ed {
             return;
         }
         if let Some(doc) = self.redo.pop() {
+            self.jumps += 1;
             self.undo.push(std::mem::replace(&mut self.doc, doc));
             self.keep_selection_valid();
             self.touch();
@@ -1070,6 +1075,7 @@ pub fn run(file: &str) -> i32 {
         floor_hover: None,
         opening: None,
         opening_hover: None,
+        jumps: 0,
         ceilings: true,
         tree: vec![],
         groups: vec![],
@@ -1121,7 +1127,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
         .run();
     0
 }
@@ -2427,6 +2433,13 @@ fn opening_under(ed: &Ed, ground: Option<P>, ray: Option<Ray3d>, per_pixel: f32)
             let at = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
             ed.doc.opening_hit(wall, ed.boxes.get(&wall)?, at)
         }
+    }
+}
+
+/// An undo or redo tells the picture to drop what it carried over from other frames.
+fn note_jumps(ed: Res<Ed>, mut history: ResMut<crate::render::History>) {
+    if history.jumps != ed.jumps {
+        history.jumps = ed.jumps;
     }
 }
 
