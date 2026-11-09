@@ -1,0 +1,7 @@
+# A closed room on a sunny afternoon: sunlight comes in through two windows onto the floor, and
+# a door leads out. For checking doors, windows and glass. tests\render_check.ps1 takes its picture.
+
+scene time=15.5 weather="clear"
+    camera position=2.4,1.7,-1.9 look_at=-2,0.6,1.2
+    plane width=40 height=40
+    level "window.level"

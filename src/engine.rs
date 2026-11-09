@@ -249,7 +249,7 @@ pub fn play(path: &str) -> i32 {
             primary_window: Some(Window { title, present_mode, ..default() }),
             ..default()
         }))
-        .add_plugins(crate::render::QualityPlugin)
+        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin))
         .insert_non_send(Runtime::new(it))
         .insert_resource(ClearColor(Color::srgb(0.08, 0.09, 0.12)))
         .add_systems(Startup, (setup, setup_debug, setup_errors))
@@ -726,10 +726,13 @@ fn spawn_visual(
     source: Source,
 ) -> Entity {
     let (mesh, material) = visual_parts(pictures, o, noise);
+    let glass = is_glass(&material);
     let material = mats.add(material);
-    commands
-        .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }))
-        .id()
+    let mut e = commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), transform_of(o), EzaNode { source, material }));
+    if glass {
+        e.insert(bevy::light::NotShadowCaster);
+    }
+    e.id()
 }
 
 /// An Eza object's shape, around its own middle, and what it's made of.
@@ -789,6 +792,9 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
         };
         let base_color_texture = picture.map(|file| pictures.get(&file, fit));
         let normal_map_texture = normal_map.map(|file| pictures.normals(&file, fit));
+        if matches!(o.get("glass"), Some(Value::Bool(true))) {
+            return (mesh, glass_material(o.get("color")));
+        }
         let material = StandardMaterial {
             base_color,
             base_color_texture,
@@ -798,6 +804,21 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             ..default()
         };
         (mesh, material)
+}
+
+/// Clear glass, faintly tinted (by `color`, if there is one) and shiny. It casts no shadow, so
+/// sunlight comes through a window: see `is_glass`.
+pub fn glass_material(color: Option<&Value>) -> StandardMaterial {
+    let tint = match color {
+        Some(Value::Color(c)) => to_color(**c).to_srgba().with_alpha(0.18),
+        _ => Color::srgba(0.82, 0.9, 0.94, 0.12).to_srgba(),
+    };
+    StandardMaterial { base_color: tint.into(), alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.04, reflectance: 0.6, ..default() }
+}
+
+/// Whether a material is see-through, so what it's on shouldn't cast a shadow.
+pub fn is_glass(m: &StandardMaterial) -> bool {
+    m.alpha_mode == AlphaMode::Blend
 }
 
 /// A level's floor or ceiling, from its outline.
@@ -848,6 +869,7 @@ fn spawn_level_walls(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &
                 && m.normal_map_texture == material.normal_map_texture
                 && m.perceptual_roughness == material.perceptual_roughness
                 && m.metallic == material.metallic
+                && m.alpha_mode == material.alpha_mode
         };
         let look = match materials.iter().position(same) {
             Some(i) => i,
@@ -876,7 +898,10 @@ fn spawn_level_walls(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &
         if handles_normal_map(&handles[look], mats) {
             let _ = mesh.generate_tangents();
         }
-        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(handles[look].clone()), Transform::IDENTITY, LevelBatch { source: level.clone() }));
+        let mut e = commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(handles[look].clone()), Transform::IDENTITY, LevelBatch { source: level.clone() }));
+        if mats.get(&handles[look]).is_some_and(is_glass) {
+            e.insert(bevy::light::NotShadowCaster);
+        }
     }
     count
 }

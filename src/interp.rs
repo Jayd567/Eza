@@ -3117,8 +3117,13 @@ impl Interp {
         let color = |c: [f64; 3]| Value::Color(Rc::new([c[0] * 255.0, c[1] * 255.0, c[2] * 255.0, 1.0]));
         let mut walls = vec![];
         let boxes = doc.boxes();
+        // a wall with doors or windows is the pieces left round them, and its windows' glass
+        let mut glass = vec![];
         for (id, wall) in &doc.walls {
-            let Some(b) = boxes.get(id) else { continue };
+            let Some(whole) = boxes.get(id) else { continue };
+            let pieces = doc.pieces(*id, whole);
+            glass.extend(pieces.glass);
+            for b in &pieces.solid {
             let mut o = Obj::new("cube");
             o.set("kind", Value::Str("cube".to_string()));
             o.set("position", list([b.center[0] + offset[0], b.center[1] + offset[1], b.center[2] + offset[2]]));
@@ -3145,6 +3150,21 @@ impl Interp {
             if let Some(m) = &f.normal_map {
                 o.set("normal_map", Value::Str(crate::texture::full_path(&level_file, m).to_string_lossy().to_string()));
             }
+            o.set("children", Value::list(vec![]));
+            walls.push(Value::obj(o));
+            }
+        }
+        for b in &glass {
+            let mut o = Obj::new("cube");
+            o.set("kind", Value::Str("cube".to_string()));
+            o.set("position", list([b.center[0] + offset[0], b.center[1] + offset[1], b.center[2] + offset[2]]));
+            o.set("rotation", list([0.0, b.yaw, 0.0]));
+            o.set("scale", list([1.0; 3]));
+            o.set("visible", Value::Bool(true));
+            o.set("width", Value::Num(b.size[0]));
+            o.set("height", Value::Num(b.size[1]));
+            o.set("depth", Value::Num(b.size[2]));
+            o.set("glass", Value::Bool(true));
             o.set("children", Value::list(vec![]));
             walls.push(Value::obj(o));
         }

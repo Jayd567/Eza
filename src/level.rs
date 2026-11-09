@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 pub mod shape;
 
 /// Bumped when the file format changes.
-pub const FORMAT: f64 = 4.0;
+pub const FORMAT: f64 = 5.0;
 pub const DEFAULT_HEIGHT: f64 = 3.0;
 pub const DEFAULT_THICKNESS: f64 = 0.2;
 /// How many meters one repeat of a texture covers, to match the one meter grid.
@@ -82,6 +82,68 @@ pub struct Lamp {
     pub brightness: f64,
     /// how far it reaches, in meters
     pub range: f64,
+}
+
+/// What an opening in a wall is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpeningKind {
+    /// down to the ground, to walk through
+    Door,
+    /// up off the ground, usually with glass in it
+    Window,
+}
+
+impl OpeningKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            OpeningKind::Door => "door",
+            OpeningKind::Window => "window",
+        }
+    }
+}
+
+/// A door or window: a hole cut through a wall. It stays where it is along its wall when the wall
+/// is moved, and goes with whichever half it's in when the wall is cut in two.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Opening {
+    pub wall: u64,
+    pub kind: OpeningKind,
+    /// where its middle is, in meters along the wall from the wall's first corner
+    pub along: f64,
+    pub width: f64,
+    pub height: f64,
+    /// how high its bottom is off the ground: 0 for a door
+    pub sill: f64,
+    /// a pane of glass fills it, which light goes through and nothing walks through
+    pub glass: bool,
+}
+
+impl Opening {
+    /// A new door or window of the usual size, its middle `along` the wall.
+    pub fn new(wall: u64, kind: OpeningKind, along: f64) -> Opening {
+        match kind {
+            OpeningKind::Door => Opening { wall, kind, along, width: DOOR_WIDTH, height: DOOR_HEIGHT, sill: 0.0, glass: false },
+            OpeningKind::Window => Opening { wall, kind, along, width: WINDOW_WIDTH, height: WINDOW_HEIGHT, sill: WINDOW_SILL, glass: true },
+        }
+    }
+}
+
+pub const DOOR_WIDTH: f64 = 0.9;
+pub const DOOR_HEIGHT: f64 = 2.1;
+pub const WINDOW_WIDTH: f64 = 1.2;
+pub const WINDOW_HEIGHT: f64 = 1.2;
+pub const WINDOW_SILL: f64 = 0.9;
+/// how thick a window's glass is
+pub const GLASS: f64 = 0.02;
+/// the least wall kept beside an opening, and the smallest opening there can be
+const MIN_PIECE: f64 = 0.01;
+
+/// A wall once its doors and windows are cut out: the solid pieces left, and the panes of glass.
+/// A wall with no openings is one piece, its whole box.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Pieces {
+    pub solid: Vec<WallBox>,
+    pub glass: Vec<WallBox>,
 }
 
 /// A floor or a ceiling: a flat slab filling the outline its corners make. Its corners are
@@ -175,6 +237,10 @@ pub enum Fix {
     Cut(u64, u64, P),
     /// takes a texture that can't be shown off the walls using it
     ClearTexture(String),
+    /// moves and shrinks a door or window to fit its wall
+    FitOpening(u64),
+    /// moves a door or window along its wall to just past the one it overlaps, then fits it
+    Separate(u64, u64),
 }
 
 /// Something in the level that's probably a mistake.
@@ -240,6 +306,8 @@ pub struct Level {
     pub walls: BTreeMap<u64, Wall>,
     pub lamps: BTreeMap<u64, Lamp>,
     pub floors: BTreeMap<u64, Floor>,
+    /// doors and windows, each in a wall
+    pub openings: BTreeMap<u64, Opening>,
     /// the time of day (0 to 24) and the weather a game shows the level in, if it says
     pub time: Option<f64>,
     pub weather: Option<crate::sky::Weather>,
@@ -295,9 +363,69 @@ fn box_around(a: P, b: P, spare: f64) -> (P, P) {
     ([a[0].min(b[0]) - spare, a[1].min(b[1]) - spare], [a[0].max(b[0]) + spare, a[1].max(b[1]) + spare])
 }
 
+/// A hole to cut in a wall, measured from the wall's first corner.
+struct Hole {
+    along: f64,
+    width: f64,
+    sill: f64,
+    height: f64,
+    glass: bool,
+}
+
+/// Which way along a wall its box runs, on the ground (length 1).
+pub fn wall_direction(b: &WallBox) -> P {
+    let (sin, cos) = b.yaw.to_radians().sin_cos();
+    [cos, -sin]
+}
+
+/// A wall's box with holes cut through it. `a` is the wall's first corner, which the holes are
+/// measured from. Holes are clipped to the box; one overlapping the hole before it is left out.
+fn cut_holes(b: &WallBox, a: P, holes: &[Hole]) -> Pieces {
+    if holes.is_empty() {
+        return Pieces { solid: vec![*b], glass: vec![] };
+    }
+    let d = wall_direction(b);
+    let (half, top) = (b.size[0] / 2.0, b.size[1]);
+    let bottom = b.center[1] - top / 2.0;
+    // where the first corner is along the box: the box may reach past it into a corner
+    let start = (a[0] - b.center[0]) * d[0] + (a[1] - b.center[2]) * d[1];
+    let piece = |x0: f64, x1: f64, y0: f64, y1: f64, thick: f64| {
+        let mid = (x0 + x1) / 2.0;
+        WallBox { center: [b.center[0] + d[0] * mid, bottom + (y0 + y1) / 2.0, b.center[2] + d[1] * mid], size: [x1 - x0, y1 - y0, thick], yaw: b.yaw }
+    };
+    let mut out = Pieces::default();
+    let mut cursor = -half;
+    for h in holes {
+        let x0 = (start + h.along - h.width / 2.0).max(-half);
+        let x1 = (start + h.along + h.width / 2.0).min(half);
+        let y0 = h.sill.clamp(0.0, top);
+        let y1 = (h.sill + h.height).min(top);
+        if x1 - x0 < MIN_PIECE || y1 - y0 < MIN_PIECE || x0 < cursor - 1e-9 {
+            continue;
+        }
+        if x0 - cursor > 1e-9 {
+            out.solid.push(piece(cursor, x0, 0.0, top, b.size[2]));
+        }
+        if y0 > 1e-9 {
+            out.solid.push(piece(x0, x1, 0.0, y0, b.size[2]));
+        }
+        if top - y1 > 1e-9 {
+            out.solid.push(piece(x0, x1, y1, top, b.size[2]));
+        }
+        if h.glass {
+            out.glass.push(piece(x0, x1, y0, y1, GLASS.min(b.size[2])));
+        }
+        cursor = x1;
+    }
+    if half - cursor > 1e-9 {
+        out.solid.push(piece(cursor, half, 0.0, top, b.size[2]));
+    }
+    out
+}
+
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.time == other.time && self.weather == other.weather && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.time == other.time && self.weather == other.weather && self.next_id == other.next_id
     }
 }
 
@@ -507,10 +635,16 @@ impl Level {
     /// with the same properties. Gives the vertex at the cut.
     pub fn split_wall(&mut self, wall: u64, p: P) -> Option<u64> {
         let old = self.walls.get(&wall)?.clone();
+        let cut = dist(*self.verts.get(&old.a)?, p);
         let v = self.add_vertex(p);
         self.walls.get_mut(&wall)?.b = v;
         let id = self.new_id();
         self.walls.insert(id, Wall { a: v, ..old });
+        // doors and windows past the cut go with the second half
+        for o in self.openings.values_mut().filter(|o| o.wall == wall && o.along > cut) {
+            o.wall = id;
+            o.along -= cut;
+        }
         Some(v)
     }
 
@@ -682,7 +816,30 @@ impl Level {
     pub fn check(&self, range: f64) -> Vec<Issue> {
         // squares about one wall across, whatever the size of the level
         let size = self.bounds().map_or(1.0, |(lo, hi)| (hi[0] - lo[0]).max(hi[1] - lo[1]) / (self.walls.len().max(1) as f64).sqrt());
-        self.check_in_squares(range, size.max(range * 2.0).max(1.0))
+        let mut out = self.check_in_squares(range, size.max(range * 2.0).max(1.0));
+        out.extend(self.check_openings());
+        out
+    }
+
+    /// Doors and windows that don't fit their wall, or overlap the one before them.
+    fn check_openings(&self) -> Vec<Issue> {
+        let mut out = vec![];
+        let name = |o: &Opening| if o.kind == OpeningKind::Door { "Door" } else { "Window" };
+        for wall in self.walls.keys() {
+            let ids = self.openings_in(*wall);
+            for (i, id) in ids.iter().enumerate() {
+                let (o, Some((at, _))) = (&self.openings[id], self.opening_at(*id)) else { continue };
+                if !self.opening_fits(*id) {
+                    out.push(Issue { what: format!("{} doesn't fit", name(o)), size: None, at, to: None, fix: Fix::FitOpening(*id) });
+                } else if let Some(before) = i.checked_sub(1).map(|j| &self.openings[&ids[j]]) {
+                    let gap = (o.along - o.width / 2.0) - (before.along + before.width / 2.0);
+                    if gap < 0.0 {
+                        out.push(Issue { what: format!("{} overlaps", name(o)), size: Some(-gap), at, to: None, fix: Fix::Separate(ids[i - 1], *id) });
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn check_in_squares(&self, range: f64, size: f64) -> Vec<Issue> {
@@ -761,6 +918,20 @@ impl Level {
             Fix::Cut(one, two, at) => {
                 if let (Some(v), Some(cut)) = (self.split_wall(*one, *at), self.split_wall(*two, *at)) {
                     self.merge(cut, v);
+                }
+            }
+            Fix::FitOpening(id) => {
+                if let Some(mut o) = self.openings.get(id).cloned() {
+                    self.fit_opening(&mut o);
+                    self.openings.insert(*id, o);
+                }
+            }
+            Fix::Separate(first, id) => {
+                let past = self.openings.get(first).map(|f| f.along + f.width / 2.0);
+                if let (Some(past), Some(mut o)) = (past, self.openings.get(id).cloned()) {
+                    o.along = past + o.width / 2.0 + 0.1;
+                    self.fit_opening(&mut o);
+                    self.openings.insert(*id, o);
                 }
             }
             Fix::ClearTexture(file) => {
@@ -862,10 +1033,89 @@ impl Level {
         self.prune();
     }
 
-    /// Removes vertices no wall or floor uses.
+    /// Removes vertices no wall or floor uses, and doors and windows whose wall has gone.
     fn prune(&mut self) {
         let used: BTreeSet<u64> = self.walls.values().flat_map(|w| [w.a, w.b]).chain(self.floors.values().flat_map(|f| f.corners.iter().copied())).collect();
         self.verts.retain(|id, _| used.contains(id));
+        let walls = &self.walls;
+        self.openings.retain(|_, o| walls.contains_key(&o.wall));
+    }
+
+    /// Cuts a door or window into a wall, its middle as near `p` as fits. `None` if there's no
+    /// such wall.
+    pub fn add_opening(&mut self, wall: u64, kind: OpeningKind, p: P) -> Option<u64> {
+        let (a, b) = self.ends(wall)?;
+        let along = dist(a, closest_on(p, a, b));
+        let mut o = Opening::new(wall, kind, along);
+        self.fit_opening(&mut o);
+        let id = self.new_id();
+        self.openings.insert(id, o);
+        Some(id)
+    }
+
+    /// Moves and shrinks an opening as little as needed to fit inside its wall.
+    pub fn fit_opening(&self, o: &mut Opening) {
+        let (Some(w), Some(len)) = (self.walls.get(&o.wall), self.ends(o.wall).map(|(a, b)| dist(a, b))) else { return };
+        o.width = o.width.clamp(MIN_PIECE, (len - 2.0 * MIN_PIECE).max(MIN_PIECE));
+        o.along = o.along.clamp(o.width / 2.0 + MIN_PIECE, (len - o.width / 2.0 - MIN_PIECE).max(o.width / 2.0 + MIN_PIECE));
+        o.sill = o.sill.clamp(0.0, (w.height - MIN_PIECE * 2.0).max(0.0));
+        o.height = o.height.clamp(MIN_PIECE, (w.height - o.sill - MIN_PIECE).max(MIN_PIECE));
+    }
+
+    /// Whether an opening is as it would be after `fit_opening`: inside its wall, clear of its
+    /// ends and top.
+    pub fn opening_fits(&self, id: u64) -> bool {
+        let Some(o) = self.openings.get(&id) else { return true };
+        let mut fitted = o.clone();
+        self.fit_opening(&mut fitted);
+        let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        near(fitted.along, o.along) && near(fitted.width, o.width) && near(fitted.sill, o.sill) && near(fitted.height, o.height)
+    }
+
+    /// The openings in a wall, in order along it.
+    pub fn openings_in(&self, wall: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.openings.iter().filter(|(_, o)| o.wall == wall).map(|(id, _)| *id).collect();
+        ids.sort_by(|x, y| self.openings[x].along.total_cmp(&self.openings[y].along).then(x.cmp(y)));
+        ids
+    }
+
+    /// Where an opening's middle is on the ground, and which way its wall runs (length 1).
+    pub fn opening_at(&self, id: u64) -> Option<(P, P)> {
+        let o = self.openings.get(&id)?;
+        let (a, b) = self.ends(o.wall)?;
+        let len = dist(a, b).max(1e-12);
+        let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        Some(([a[0] + d[0] * o.along, a[1] + d[1] * o.along], d))
+    }
+
+    /// The pieces a wall is drawn and made solid as, with its doors and windows cut out.
+    pub fn pieces(&self, wall: u64, b: &WallBox) -> Pieces {
+        let Some((a, _)) = self.ends(wall) else { return Pieces { solid: vec![*b], glass: vec![] } };
+        let holes: Vec<Hole> = self
+            .openings_in(wall)
+            .iter()
+            .map(|id| {
+                let o = &self.openings[id];
+                Hole { along: o.along, width: o.width, sill: o.sill, height: o.height, glass: o.glass }
+            })
+            .collect();
+        cut_holes(b, a, &holes)
+    }
+
+    /// The door or window at a point on the face of a wall, if there's one there: how a click
+    /// picks an opening in 3D.
+    pub fn opening_hit(&self, wall: u64, b: &WallBox, at: [f64; 3]) -> Option<u64> {
+        let (a, _) = self.ends(wall)?;
+        let d = wall_direction(b);
+        let along = (at[0] - a[0]) * d[0] + (at[2] - a[1]) * d[1];
+        self.openings_in(wall).into_iter().find(|id| {
+            let o = &self.openings[id];
+            (along - o.along).abs() <= o.width / 2.0 + 0.05 && at[1] >= o.sill - 0.05 && at[1] <= o.sill + o.height + 0.05
+        })
+    }
+
+    pub fn delete_opening(&mut self, id: u64) {
+        self.openings.remove(&id);
     }
 
     /// Where a floor's corners are, in order round it.
@@ -1160,6 +1410,14 @@ impl Level {
                 }
             }
         }
+        for (id, o) in &self.openings {
+            if !self.walls.contains_key(&o.wall) {
+                out.push(format!("opening {} is in a wall that isn't there", id));
+            }
+            if [o.along, o.width, o.height, o.sill].iter().any(|x| !x.is_finite()) || o.width <= 0.0 || o.height <= 0.0 || o.sill < 0.0 {
+                out.push(format!("opening {} has a size or place that can't be", id));
+            }
+        }
         if self.time.is_some_and(|t| !(0.0..24.0).contains(&t)) {
             out.push("the level's time of day isn't between 0 and 24".to_string());
         }
@@ -1217,6 +1475,18 @@ impl Level {
             o.set("range", n(l.range));
             Value::obj(o)
         });
+        let openings = self.openings.iter().map(|(id, op)| {
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("wall", n(op.wall as f64));
+            o.set("kind", Value::Str(op.kind.name().to_string()));
+            o.set("along", n(op.along));
+            o.set("width", n(op.width));
+            o.set("height", n(op.height));
+            o.set("sill", n(op.sill));
+            o.set("glass", Value::Bool(op.glass));
+            Value::obj(o)
+        });
         let mut doc = Obj::new("dict");
         doc.set("eza_level", n(FORMAT));
         doc.set("revision", n(self.revision as f64));
@@ -1228,6 +1498,9 @@ impl Level {
         }
         if !self.floors.is_empty() {
             doc.set("floors", Value::list(floors.collect()));
+        }
+        if !self.openings.is_empty() {
+            doc.set("openings", Value::list(openings.collect()));
         }
         if let Some(t) = self.time {
             doc.set("time", n(t));
@@ -1313,7 +1586,28 @@ impl Level {
                 level.floors.insert(num(o, "id")? as u64, floor);
             }
         }
-        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).max().copied().unwrap_or(0);
+        // levels from before doors and windows have none
+        if let Some(Value::List(openings)) = doc.get("openings") {
+            for v in openings.iter() {
+                let Value::Obj(o) = v else { return Err("a door or window in the level is damaged".into()) };
+                let kind = match o.get("kind") {
+                    Some(Value::Str(k)) if k == "door" => OpeningKind::Door,
+                    Some(Value::Str(k)) if k == "window" => OpeningKind::Window,
+                    _ => return Err("a door or window in the level is neither".into()),
+                };
+                let opening = Opening {
+                    wall: num(o, "wall")? as u64,
+                    kind,
+                    along: num(o, "along")?,
+                    width: num(o, "width")?,
+                    height: num(o, "height")?,
+                    sill: num(o, "sill")?,
+                    glass: matches!(o.get("glass"), Some(Value::Bool(true))),
+                };
+                level.openings.insert(num(o, "id")? as u64, opening);
+            }
+        }
+        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).chain(level.openings.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);
         match level.problems().first() {
             Some(p) => Err(format!("the level is damaged: {}", p)),
@@ -2197,5 +2491,110 @@ mod tests {
         let dangling = r#"{"eza_level": 1, "next_id": 9, "vertices": [],
             "walls": [{"id": 1, "a": 2, "b": 3, "height": 3, "thickness": 0.2}]}"#;
         assert!(Level::from_text(dangling).unwrap_err().contains("damaged"));
+    }
+
+    fn volume(b: &WallBox) -> f64 {
+        b.size[0] * b.size[1] * b.size[2]
+    }
+
+    #[test]
+    fn a_door_cuts_a_gap_to_the_ground() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [4.0, 0.0]);
+        let door = l.add_opening(w, OpeningKind::Door, [2.0, 0.3]).unwrap();
+        let o = &l.openings[&door];
+        assert_eq!((o.along, o.sill, o.glass), (2.0, 0.0, false));
+        let b = l.wall_box(w).unwrap();
+        let p = l.pieces(w, &b);
+        // beside it on both sides, and over it
+        assert_eq!((p.solid.len(), p.glass.len()), (3, 0));
+        let cut = volume(&b) - p.solid.iter().map(volume).sum::<f64>();
+        assert!((cut - DOOR_WIDTH * DOOR_HEIGHT * DEFAULT_THICKNESS).abs() < 1e-9);
+        // nothing stands in the doorway
+        let gap = [2.0, 1.0, 0.0];
+        assert!(p.solid.iter().all(|s| in_box(s, [gap[0], gap[2]]).0.abs() > s.size[0] / 2.0 - 1e-9 || (s.center[1] - gap[1]).abs() > s.size[1] / 2.0));
+    }
+
+    #[test]
+    fn a_window_has_wall_under_and_over_it_and_glass_in_it() {
+        let mut l = room();
+        let w = *l.walls.keys().next().unwrap();
+        let win = l.add_opening(w, OpeningKind::Window, [1.0, 0.0]).unwrap();
+        let b = l.wall_box(w).unwrap();
+        let p = l.pieces(w, &b);
+        assert_eq!((p.solid.len(), p.glass.len()), (4, 1));
+        // the glass is where the window is, even though the box reaches into the corners
+        let ((at, _), g) = (l.opening_at(win).unwrap(), p.glass[0]);
+        assert!((g.center[0] - at[0]).abs() < 1e-9 && (g.center[2] - at[1]).abs() < 1e-9);
+        assert!((g.center[1] - (WINDOW_SILL + WINDOW_HEIGHT / 2.0)).abs() < 1e-9 && g.size[2] == GLASS);
+        // the pieces and the hole make up the whole wall
+        let o = &l.openings[&win];
+        let total: f64 = p.solid.iter().map(volume).sum::<f64>() + o.width * o.height * b.size[2];
+        assert!((total - volume(&b)).abs() < 1e-9);
+        // a click on the glass picks the window, one beside it doesn't
+        assert_eq!(l.opening_hit(w, &b, [at[0], 1.5, at[1]]), Some(win));
+        assert_eq!(l.opening_hit(w, &b, [at[0], 0.3, at[1]]), None);
+        // with no openings a wall is its box
+        let other = *l.walls.keys().nth(1).unwrap();
+        let ob = l.wall_box(other).unwrap();
+        assert_eq!(l.pieces(other, &ob), Pieces { solid: vec![ob], glass: vec![] });
+    }
+
+    #[test]
+    fn openings_are_kept_inside_their_wall() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [2.0, 0.0]);
+        // dropped at the very end, it moves in until it fits
+        let id = l.add_opening(w, OpeningKind::Window, [2.0, 0.0]).unwrap();
+        let o = l.openings[&id].clone();
+        assert!(o.along + o.width / 2.0 < 2.0 && l.opening_fits(id));
+        // made too big by hand, it's reported, and fitting it shrinks it
+        l.openings.get_mut(&id).unwrap().width = 5.0;
+        assert!(!l.opening_fits(id));
+        let mut big = l.openings[&id].clone();
+        l.fit_opening(&mut big);
+        assert!(big.width < 2.0);
+        assert_eq!(l.check(CONNECT_RANGE).iter().filter(|i| i.fix == Fix::FitOpening(id)).count(), 1);
+        l.repair(&Fix::FitOpening(id));
+        assert!(l.opening_fits(id) && l.check(CONNECT_RANGE).is_empty());
+        l.openings.get_mut(&id).unwrap().width = 5.0;
+        // even too big, the wall still cuts cleanly
+        let b = l.wall_box(w).unwrap();
+        let p = l.pieces(w, &b);
+        assert!(p.solid.iter().chain(&p.glass).all(|x| x.size.iter().all(|s| *s > 0.0)));
+    }
+
+    #[test]
+    fn openings_go_with_their_half_of_a_cut_wall_and_go_with_their_wall() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [8.0, 0.0]);
+        let near = l.add_opening(w, OpeningKind::Door, [2.0, 0.0]).unwrap();
+        let far = l.add_opening(w, OpeningKind::Window, [6.0, 0.0]).unwrap();
+        // two in the same place overlap, and separating them puts them side by side
+        let extra = l.add_opening(w, OpeningKind::Window, [2.2, 0.0]).unwrap();
+        let issue = l.check(CONNECT_RANGE).into_iter().find(|i| i.what.contains("overlaps")).unwrap();
+        l.repair(&issue.fix);
+        assert!(l.check(CONNECT_RANGE).is_empty(), "{:?}", l.check(CONNECT_RANGE));
+        l.delete_opening(extra);
+        l.split_wall(w, [4.0, 0.0]).unwrap();
+        assert_eq!(l.openings[&near].wall, w);
+        let second = l.openings[&far].wall;
+        assert_ne!(second, w);
+        // it hasn't moved on the ground
+        let (at, _) = l.opening_at(far).unwrap();
+        assert!((at[0] - 6.0).abs() < 1e-9);
+        // saved and opened again, the same
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!(back, l);
+        assert!(l.to_text().unwrap().contains("\"window\""));
+        l.delete_wall(second);
+        assert_eq!(l.openings.keys().copied().collect::<Vec<_>>(), vec![near]);
+        // a level without any doesn't mention them
+        l.delete_opening(near);
+        assert!(!l.to_text().unwrap().contains("openings"));
+        let lost = r#"{"eza_level": 5, "next_id": 9, "vertices": [{"id": 1, "x": 0, "z": 0}, {"id": 2, "x": 4, "z": 0}],
+            "walls": [{"id": 3, "a": 1, "b": 2, "height": 3, "thickness": 0.2}],
+            "openings": [{"id": 4, "wall": 7, "kind": "door", "along": 1, "width": 0.9, "height": 2.1, "sill": 0}]}"#;
+        assert!(Level::from_text(lost).unwrap_err().contains("isn't there"));
     }
 }

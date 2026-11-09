@@ -61,6 +61,11 @@ const FLOOR_THICKNESS_STEP: f64 = 0.05;
 const MIN_FLOOR_THICKNESS: f64 = 0.02;
 const METAL_STEP: f64 = 0.25;
 const LAMP_COLOR: Color = Color::srgb(1.0, 0.86, 0.45);
+/// how far a door or window moves or grows a step at a time, in meters
+const OPENING_STEP: f64 = 0.05;
+/// doors in the 2D plan, and windows
+const DOOR_COLOR: Color = Color::srgb(0.95, 0.6, 0.35);
+const WINDOW_COLOR: Color = Color::srgb(0.45, 0.8, 1.0);
 /// How many problems the panel lists at once.
 const ISSUE_ROWS: usize = 8;
 const TILE_STEP: f64 = 0.25;
@@ -141,6 +146,8 @@ enum View {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Draw,
+    Door,
+    Window,
     Lamp,
     Floor,
     Ceiling,
@@ -210,6 +217,9 @@ enum Drag {
     Lamp { id: u64, grab: P, at: [f64; 3] },
     /// a floor or ceiling drawn as a box, from one corner
     FloorBox { start: P, ceiling: bool },
+    /// a door or window slid along its wall: where along the wall it was grabbed, and where its
+    /// middle was then
+    Opening { id: u64, grab: f64, along: f64 },
 }
 
 #[derive(Resource)]
@@ -236,6 +246,9 @@ struct Ed {
     /// the selected floor or ceiling, and the one under the pointer. Only one thing is selected.
     floor: Option<u64>,
     floor_hover: Option<u64>,
+    /// the selected door or window, and the one under the pointer
+    opening: Option<u64>,
+    opening_hover: Option<u64>,
     /// ceilings show in 3D; off, they're out of the way to look into rooms from above
     ceilings: bool,
     /// the hierarchy: its lines, the walls of each part, what's closed, the folder picked in it,
@@ -369,11 +382,45 @@ impl Ed {
         if self.floor.is_some_and(|id| !self.doc.floors.contains_key(&id)) {
             self.floor = None;
         }
+        if self.opening.is_some_and(|id| !self.doc.openings.contains_key(&id)) {
+            self.opening = None;
+        }
     }
 
     /// Selects one thing, or nothing: a wall, a lamp or a floor.
     fn select(&mut self, wall: Option<u64>, lamp: Option<u64>, floor: Option<u64>) {
-        (self.selected, self.lamp, self.floor) = (wall, lamp, floor);
+        (self.selected, self.lamp, self.floor, self.opening) = (wall, lamp, floor, None);
+    }
+
+    /// Selects a door or window, and nothing else.
+    fn select_opening(&mut self, id: Option<u64>) {
+        self.select(None, None, None);
+        self.opening = id;
+    }
+
+    /// Changes the selected door or window as one undo step, keeping it inside its wall.
+    fn change_opening(&mut self, f: impl FnOnce(&mut Opening)) {
+        let Some(id) = self.opening else { return };
+        self.edit(|doc| {
+            let Some(mut o) = doc.openings.get(&id).cloned() else { return };
+            f(&mut o);
+            doc.fit_opening(&mut o);
+            doc.openings.insert(id, o);
+        });
+    }
+
+    /// Brings a door or window into the middle of the view.
+    fn frame_opening(&mut self, id: u64) {
+        let (Some(o), Some((at, _))) = (self.doc.openings.get(&id), self.doc.opening_at(id)) else { return };
+        let middle = Vec3::new(at[0] as f32, (o.sill + o.height / 2.0) as f32, at[1] as f32);
+        match self.view {
+            View::Top => self.top_center = Vec2::new(middle.x, middle.z),
+            View::Walk => {
+                let ahead = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+                self.eye = middle - ahead * 5.0;
+            }
+        }
+        self.relight();
     }
 
     /// Changes the selected floor as one undo step.
@@ -703,6 +750,8 @@ struct Look {
     picked: Handle<StandardMaterial>,
     /// under the pointer, or moving along with the wall being dragged
     lit: Handle<StandardMaterial>,
+    /// windows' panes
+    glass: Handle<StandardMaterial>,
     cube: Handle<Mesh>,
 }
 
@@ -813,6 +862,14 @@ enum Btn {
     /// the level's time of day, an hour at a time, and its weather, one kind at a time
     Time(i8),
     Weather(i8),
+    Door,
+    Window,
+    OpeningWidth(i8),
+    OpeningHeight(i8),
+    OpeningSill(i8),
+    OpeningAlong(i8),
+    Glass,
+    DeleteOpening,
 }
 
 /// A piece of text worked out from the editor's state.
@@ -839,6 +896,11 @@ enum Field {
     FloorMetal,
     FloorTexture,
     FloorTile,
+    OpeningKind,
+    OpeningWidth,
+    OpeningHeight,
+    OpeningSill,
+    OpeningAlong,
     Time,
     Weather,
     FlipLabel,
@@ -861,6 +923,7 @@ enum Show {
     LampSelected,
     FloorSelected,
     FloorTextured,
+    OpeningSelected,
     NothingSelected,
     Textured,
     Problems,
@@ -910,6 +973,8 @@ enum Item {
     Lamp(u64),
     Floors,
     Floor(u64),
+    Openings,
+    Opening(u64),
     /// a group of joined walls, known by its lowest wall
     Part(u64),
     Wall(u64),
@@ -1003,6 +1068,8 @@ pub fn run(file: &str) -> i32 {
         lamp_hover: None,
         floor: None,
         floor_hover: None,
+        opening: None,
+        opening_hover: None,
         ceilings: true,
         tree: vec![],
         groups: vec![],
@@ -1047,7 +1114,7 @@ pub fn run(file: &str) -> i32 {
             primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
             ..default()
         }))
-        .add_plugins(crate::render::QualityPlugin)
+        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin))
         .init_gizmo_group::<Overlay>()
         .init_gizmo_group::<Thin>()
         .insert_resource(ed)
@@ -1084,7 +1151,8 @@ fn setup(
     let picked = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.62, 0.25), perceptual_roughness: 0.9, ..default() });
     let lit = mats.add(StandardMaterial { base_color: Color::srgb(0.90, 0.84, 0.70), perceptual_roughness: 0.9, ..default() });
     let floor = mats.add(StandardMaterial { base_color: Color::srgb(0.56, 0.54, 0.51), perceptual_roughness: 0.9, ..default() });
-    commands.insert_resource(Look { wall, floor, picked, lit, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
+    let glass = mats.add(crate::engine::glass_material(None));
+    commands.insert_resource(Look { wall, floor, picked, lit, glass, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
     let (ask, asked) = channel::<String>();
     let (tell, answers) = channel();
     let level = ed.path.clone();
@@ -1146,6 +1214,8 @@ fn setup(
         ))
         .with_children(|p| {
             button(p, &fonts, Btn::Draw, "Draw Wall", None);
+            button(p, &fonts, Btn::Door, "Door", None);
+            button(p, &fonts, Btn::Window, "Window", None);
             button(p, &fonts, Btn::Lamp, "Lamp", None);
             button(p, &fonts, Btn::Floor, "Floor", None);
             button(p, &fonts, Btn::Ceiling, "Ceiling", None);
@@ -1286,6 +1356,19 @@ fn setup(
                             });
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
                                 button(r, &fonts, Btn::DeleteFloor, "Delete Floor", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::OpeningSelected))
+                        .with_children(|w| {
+                            section(w, &fonts, "Opening");
+                            property(w, &fonts, "Type", Field::OpeningKind, None);
+                            property(w, &fonts, "Width", Field::OpeningWidth, Some((Btn::OpeningWidth(-1), Btn::OpeningWidth(1))));
+                            property(w, &fonts, "Height", Field::OpeningHeight, Some((Btn::OpeningHeight(-1), Btn::OpeningHeight(1))));
+                            property(w, &fonts, "Sill", Field::OpeningSill, Some((Btn::OpeningSill(-1), Btn::OpeningSill(1))));
+                            property(w, &fonts, "Along", Field::OpeningAlong, Some((Btn::OpeningAlong(-1), Btn::OpeningAlong(1))));
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::Glass, "Glass", None);
+                                button(r, &fonts, Btn::DeleteOpening, "Delete Opening", None);
                             });
                         });
                     section(c, &fonts, "Level");
@@ -1492,6 +1575,18 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
         match *btn {
             Btn::Draw => ed.tool = Tool::Draw,
             Btn::Lamp => ed.tool = Tool::Lamp,
+            Btn::Door => ed.tool = Tool::Door,
+            Btn::Window => ed.tool = Tool::Window,
+            Btn::OpeningWidth(d) => ed.change_opening(|o| o.width = step(o.width + d as f64 * OPENING_STEP, OPENING_STEP)),
+            Btn::OpeningHeight(d) => ed.change_opening(|o| o.height = step(o.height + d as f64 * OPENING_STEP, OPENING_STEP)),
+            Btn::OpeningSill(d) => ed.change_opening(|o| o.sill = step(o.sill + d as f64 * OPENING_STEP, OPENING_STEP).max(0.0)),
+            Btn::OpeningAlong(d) => ed.change_opening(|o| o.along = step(o.along + d as f64 * OPENING_STEP, OPENING_STEP)),
+            Btn::Glass => ed.change_opening(|o| o.glass = !o.glass),
+            Btn::DeleteOpening => {
+                if let Some(id) = ed.opening {
+                    ed.edit(|doc| doc.delete_opening(id));
+                }
+            }
             Btn::Floor => ed.tool = Tool::Floor,
             Btn::Ceiling => ed.tool = Tool::Ceiling,
             Btn::Ceilings => {
@@ -1617,6 +1712,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         if let Some(id) = ed.floor {
             ed.frame_floor(id);
         }
+        if let Some(id) = ed.opening {
+            ed.frame_opening(id);
+        }
     }
     if input.just_pressed(KeyCode::Escape) {
         if ed.dragging() {
@@ -1637,6 +1735,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         }
         if let Some(id) = ed.floor {
             ed.edit(|doc| doc.delete_floor(id));
+        }
+        if let Some(id) = ed.opening {
+            ed.edit(|doc| doc.delete_opening(id));
         }
     }
 }
@@ -1924,6 +2025,20 @@ fn mouse(
             }
         }
         Drag::Texture { .. } | Drag::FloorBox { .. } => {}
+        Drag::Opening { id, grab, along } => {
+            let wall = ed.doc.openings.get(&id).map(|o| o.wall);
+            if let (Some(wall), Some(mut o)) = (wall, ed.doc.openings.get(&id).cloned()) {
+                if let Some(now) = pointer_along(&ed.doc, wall, ed.view, ground, ray) {
+                    let to = along + now - grab;
+                    o.along = if rules.grid { step(to, OPENING_STEP) } else { to };
+                    ed.doc.fit_opening(&mut o);
+                    if ed.doc.openings.get(&id) != Some(&o) {
+                        ed.doc.openings.insert(id, o);
+                        ed.moved(&[], &[wall]);
+                    }
+                }
+            }
+        }
         Drag::Lamp { id, grab, at } => {
             if let Some(g) = ground {
                 let mut to = [at[0] + g[0] - grab[0], at[2] + g[1] - grab[1]];
@@ -2042,8 +2157,15 @@ fn mouse(
                 .min_by(|x, y| x.1.total_cmp(&y.1))
                 .map(|x| x.0)
         });
-        let wall = if lamp.is_some() { None } else { wall };
-        let floor = if lamp.is_some() { None } else { floor };
+        // a door or window comes before the wall it's in, except to the tools that make them
+        let making = matches!(ed.tool, Tool::Door | Tool::Window) || (ed.view == View::Top && ed.tool == Tool::Draw);
+        let opening = spot.filter(|_| !painting && !making && part.is_none() && grip.is_none() && lamp.is_none()).and_then(|_| opening_under(ed, ground, ray, per_pixel));
+        let wall = if lamp.is_some() || opening.is_some() { None } else { wall };
+        let floor = if lamp.is_some() || opening.is_some() { None } else { floor };
+        if ed.opening_hover != opening {
+            ed.opening_hover = opening;
+            ed.relight();
+        }
         if ed.floor_hover != floor {
             ed.floor_hover = floor;
             ed.relight();
@@ -2077,9 +2199,9 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling) {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window) {
         SystemCursorIcon::Crosshair
-    } else if ed.hover.is_some() || ed.lamp_hover.is_some() {
+    } else if ed.hover.is_some() || ed.lamp_hover.is_some() || ed.opening_hover.is_some() {
         SystemCursorIcon::Move
     } else {
         SystemCursorIcon::Default
@@ -2119,6 +2241,45 @@ fn mouse(
             Grip::Side | Grip::Corner(_) => Drag::Thickness { id },
         };
         ed.touch();
+        return;
+    }
+
+    // the door and window tools cut one into the wall clicked on, where it's clicked
+    if matches!(ed.tool, Tool::Door | Tool::Window) {
+        let kind = if ed.tool == Tool::Door { OpeningKind::Door } else { OpeningKind::Window };
+        let name = if kind == OpeningKind::Door { "door" } else { "window" };
+        let spot = ed.hover.and_then(|wall| Some((wall, wall_point(ed, wall, ground, ray)?)));
+        match spot {
+            Some((wall, p)) => {
+                let p = match (rules.grid, ed.doc.ends(wall)) {
+                    // along the wall in steps, measured from its first corner
+                    (true, Some((a, b))) => {
+                        let len = ((b[0] - a[0]).hypot(b[1] - a[1])).max(1e-9);
+                        let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+                        let along = step((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1], OPENING_STEP * 2.0);
+                        [a[0] + d[0] * along, a[1] + d[1] * along]
+                    }
+                    _ => p,
+                };
+                let mut made = None;
+                ed.edit(|doc| made = doc.add_opening(wall, kind, p));
+                ed.select_opening(made);
+                ed.message = format!("{}{} added", name[..1].to_uppercase(), &name[1..]);
+            }
+            None => ed.message = format!("Click on a wall to put a {} in it", name),
+        }
+        return;
+    }
+
+    if let Some(id) = ed.opening_hover {
+        ed.select_opening(Some(id));
+        ed.message.clear();
+        ed.touch();
+        let grab = ed.doc.openings.get(&id).and_then(|o| Some((o.along, pointer_along(&ed.doc, o.wall, ed.view, ground, ray)?)));
+        if let Some((along, grab)) = grab {
+            ed.before = Some(ed.doc.clone());
+            ed.drag = Drag::Opening { id, grab, along };
+        }
         return;
     }
 
@@ -2190,6 +2351,81 @@ fn mouse(
         if let Some((a, b)) = ed.doc.ends(id) {
             ed.before = Some(ed.doc.clone());
             ed.drag = Drag::Wall { id, grab: g, a, b };
+        }
+    }
+}
+
+/// How far along a wall the pointer is, from the wall's first corner: on the ground in 2D, and
+/// where the pointer's ray meets the wall's middle in 3D.
+fn pointer_along(doc: &Level, wall: u64, view: View, ground: Option<P>, ray: Option<Ray3d>) -> Option<f64> {
+    let (a, b) = doc.ends(wall)?;
+    let len = ((b[0] - a[0]).hypot(b[1] - a[1])).max(1e-9);
+    let d = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    let p = match view {
+        View::Top => ground?,
+        View::Walk => {
+            let r = ray?;
+            // the upright plane down the middle of the wall
+            let n = [-d[1], d[0]];
+            let (o, dir) = (r.origin, *r.direction);
+            let facing = dir.x as f64 * n[0] + dir.z as f64 * n[1];
+            if facing.abs() < 1e-6 {
+                return None;
+            }
+            let t = ((a[0] - o.x as f64) * n[0] + (a[1] - o.z as f64) * n[1]) / facing;
+            if t <= 0.0 {
+                return None;
+            }
+            [o.x as f64 + dir.x as f64 * t, o.z as f64 + dir.z as f64 * t]
+        }
+    };
+    Some((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1])
+}
+
+/// Where on the ground the pointer is on a wall: the ground point in 2D, and in 3D the point on
+/// the wall's face the pointer's ray reaches.
+fn wall_point(ed: &Ed, wall: u64, ground: Option<P>, ray: Option<Ray3d>) -> Option<P> {
+    match ed.view {
+        View::Top => ground,
+        View::Walk => {
+            let r = ray?;
+            let (o, d) = ([r.origin.x as f64, r.origin.y as f64, r.origin.z as f64], [r.direction.x as f64, r.direction.y as f64, r.direction.z as f64]);
+            let b = ed.boxes.get(&wall)?;
+            let (_, t) = Level::ray_into(&BTreeMap::from([(wall, *b)]), o, d)?;
+            Some([o[0] + d[0] * t, o[2] + d[2] * t])
+        }
+    }
+}
+
+/// The door or window under the pointer.
+fn opening_under(ed: &Ed, ground: Option<P>, ray: Option<Ray3d>, per_pixel: f32) -> Option<u64> {
+    match ed.view {
+        View::Top => {
+            let g = ground?;
+            let reach = (PICK_REACH * per_pixel) as f64;
+            ed.doc
+                .openings
+                .iter()
+                .filter_map(|(id, o)| {
+                    let ((at, d), w) = (ed.doc.opening_at(*id)?, ed.doc.walls.get(&o.wall)?);
+                    let rel = [g[0] - at[0], g[1] - at[1]];
+                    let along = rel[0] * d[0] + rel[1] * d[1];
+                    let across = (rel[1] * d[0] - rel[0] * d[1]).abs();
+                    (along.abs() <= o.width / 2.0 && across <= w.thickness / 2.0 + reach).then_some((*id, across))
+                })
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .map(|x| x.0)
+        }
+        View::Walk => {
+            let r = ray?;
+            let (o, d) = ([r.origin.x as f64, r.origin.y as f64, r.origin.z as f64], [r.direction.x as f64, r.direction.y as f64, r.direction.z as f64]);
+            let (wall, t) = Level::ray_into(&ed.boxes, o, d)?;
+            // a floor in front of it hides it
+            if ed.doc.pick_floor_ray(o, d, ed.ceilings).is_some_and(|f| f.1 < t) {
+                return None;
+            }
+            let at = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+            ed.doc.opening_hit(wall, ed.boxes.get(&wall)?, at)
         }
     }
 }
@@ -2479,7 +2715,7 @@ fn sync_lamps(ed: Res<Ed>, mut commands: Commands, mut lights: Query<(Entity, &L
 fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
     let open = |item: Item| !ed.tree_closed.contains(&item);
     let name = ed.path.file_name().map_or("Level".to_string(), |n| n.to_string_lossy().to_string());
-    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty() || !ed.doc.floors.is_empty();
+    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty() || !ed.doc.floors.is_empty() || !ed.doc.openings.is_empty();
     let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: has_any.then(|| open(Item::Level)) }];
     if !open(Item::Level) {
         return out;
@@ -2504,6 +2740,16 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
             }
         }
     }
+    if !ed.doc.openings.is_empty() {
+        let item = Item::Openings;
+        out.push(TreeLine { depth: 1, item, label: "Doors & Windows".to_string(), detail: ed.doc.openings.len().to_string(), open: Some(open(item)) });
+        if open(item) {
+            for (id, o) in &ed.doc.openings {
+                let label = format!("{} {}", if o.kind == OpeningKind::Door { "Door" } else { "Window" }, id);
+                out.push(TreeLine { depth: 2, item: Item::Opening(*id), label, detail: format!("Wall {}", o.wall), open: None });
+            }
+        }
+    }
     if !ed.doc.lamps.is_empty() {
         out.push(TreeLine { depth: 1, item: Item::Lamps, label: "Lamps".to_string(), detail: ed.doc.lamps.len().to_string(), open: Some(open(Item::Lamps)) });
         if open(Item::Lamps) {
@@ -2518,7 +2764,9 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
 /// The walls an item in the hierarchy stands for.
 fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
     match item {
-        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Floor(_) => vec![],
+        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Floor(_) | Item::Openings => vec![],
+        // a door or window lights up the wall it's in
+        Item::Opening(id) => ed.doc.openings.get(&id).map_or(vec![], |o| vec![o.wall]),
         Item::Wall(id) => vec![id],
         Item::Part(first) => ed.groups.iter().find(|g| g[0] == first).cloned().unwrap_or_default(),
     }
@@ -2623,6 +2871,15 @@ fn hierarchy(
                     ed.frame_floor(id);
                 }
             }
+            Item::Opening(id) => {
+                ed.select_opening(Some(id));
+                *followed = None;
+                ed.tree_pick = None;
+                ed.tool = Tool::Select;
+                if double {
+                    ed.frame_opening(id);
+                }
+            }
             item => {
                 if !ed.tree_closed.remove(&item) {
                     ed.tree_closed.insert(item);
@@ -2659,6 +2916,7 @@ fn hierarchy(
         Item::Wall(id) => ed.selected == Some(id),
         Item::Lamp(id) => ed.lamp == Some(id),
         Item::Floor(id) => ed.floor == Some(id),
+        Item::Opening(id) => ed.opening == Some(id),
         other => ed.tree_pick == Some(other),
     };
     shown.resize(TREE_ROWS, String::new());
@@ -2709,9 +2967,9 @@ fn hierarchy(
                 let (regular, filled) = match line.item {
                     Item::Level => icon::DOCUMENT,
                     Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps | Item::Floors if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps | Item::Floors => icon::FOLDER,
-                    Item::Wall(_) => icon::CUBE,
+                    Item::Part(_) | Item::Lamps | Item::Floors | Item::Openings if line.open == Some(true) => icon::FOLDER_OPEN,
+                    Item::Part(_) | Item::Lamps | Item::Floors | Item::Openings => icon::FOLDER,
+                    Item::Wall(_) | Item::Opening(_) => icon::CUBE,
                     Item::Lamp(_) => icon::LIGHTBULB,
                     Item::Floor(_) => icon::LAYER,
                 };
@@ -2726,6 +2984,62 @@ fn hierarchy(
         }
         color.0 = ink;
     }
+}
+
+/// Where a unit cube goes to stand where a box is.
+fn box_transform(b: &WallBox) -> Transform {
+    Transform {
+        translation: Vec3::new(b.center[0] as f32, b.center[1] as f32, b.center[2] as f32),
+        rotation: Quat::from_rotation_y((b.yaw as f32).to_radians()),
+        scale: Vec3::new(b.size[0] as f32, b.size[1] as f32, b.size[2] as f32),
+    }
+}
+
+/// Boxes joined into one mesh where they stand, a texture laid out on each the way it would be on
+/// the whole wall.
+fn boxes_mesh(boxes: &[WallBox], layout: Option<(f64, bool)>) -> Mesh {
+    let mut out: Option<Mesh> = None;
+    for b in boxes {
+        let mut cube: Mesh = Cuboid::new(1.0, 1.0, 1.0).into();
+        if let Some((tile, fit)) = layout {
+            set_box_uvs(&mut cube, b, tile, fit);
+        }
+        let cube = cube.transformed_by(box_transform(b));
+        match &mut out {
+            Some(m) => {
+                let _ = m.merge(&cube);
+            }
+            None => out = Some(cube),
+        }
+    }
+    out.unwrap_or_else(|| Cuboid::new(0.0, 0.0, 0.0).into())
+}
+
+/// A wall's own mesh of the pieces round its doors and windows.
+fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &[WallBox], layout: Option<(f64, bool)>) -> Handle<Mesh> {
+    let mesh = boxes_mesh(pieces, layout);
+    if let Some(h) = own.clone() {
+        if let Some(mut m) = meshes.get_mut(&h) {
+            *m = mesh;
+            return h;
+        }
+    }
+    let h = meshes.add(mesh);
+    *own = Some(h.clone());
+    h
+}
+
+/// A wall's windows' glass, made, changed or taken away to match `panes`. Glass casts no shadow,
+/// so the sun comes through.
+fn show_glass(commands: &mut Commands, meshes: &mut Assets<Mesh>, look: &Look, had: Option<Entity>, panes: &[WallBox]) -> Option<Entity> {
+    if let Some(e) = had {
+        commands.entity(e).despawn();
+    }
+    if panes.is_empty() {
+        return None;
+    }
+    let mesh = meshes.add(boxes_mesh(panes, None));
+    Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(look.glass.clone()), Transform::IDENTITY, bevy::light::NotShadowCaster)).id())
 }
 
 /// A wall's own cube with its texture laid out on it.
@@ -2752,6 +3066,9 @@ struct Shown {
     finish: Finish,
     /// which pictures had arrived when it was last looked at
     version: u64,
+    /// what's left of it round its doors and windows, and its windows' glass
+    pieces: Pieces,
+    glass: Option<Entity>,
 }
 
 /// Brings the 3D walls in line with the document, touching only what changed. Swapping one
@@ -2801,6 +3118,9 @@ fn sync_walls(
                 let keep = ed.doc.walls.contains_key(id);
                 if !keep {
                     commands.entity(shown.entity).despawn();
+                    if let Some(g) = shown.glass {
+                        commands.entity(g).despawn();
+                    }
                 }
                 keep
             });
@@ -2828,8 +3148,11 @@ fn sync_walls(
             Surface { file: file.clone(), tile, fit }
         });
         let surface = held_here.as_ref().or(wall.surface.as_ref());
+        let pieces = ed.doc.pieces(*id, &b);
+        // a wall with doors or windows is drawn as the pieces round them, all in one mesh
+        let cut = pieces.solid.len() != 1 || !pieces.glass.is_empty();
         if let Some(shown) = made.get(id) {
-            if shown.at == b && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish {
+            if shown.at == b && shown.pieces == pieces && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish {
                 continue;
             }
         }
@@ -2838,25 +3161,30 @@ fn sync_walls(
         // a wall with its own finish gets the material changed to match
         let material = with_finish(&mut mats, &mut finished, material, &wall.finish, look_now);
         let layout = surface.map(|s| (s.tile, s.fit));
-        let at = Transform {
-            translation: Vec3::new(b.center[0] as f32, b.center[1] as f32, b.center[2] as f32),
-            rotation: Quat::from_rotation_y((b.yaw as f32).to_radians()),
-            scale: Vec3::new(b.size[0] as f32, b.size[1] as f32, b.size[2] as f32),
-        };
+        let at = if cut { Transform::IDENTITY } else { box_transform(&b) };
         match made.get_mut(id) {
             Some(shown) => {
                 let Ok((mut tf, mut m, mut mesh)) = walls.get_mut(shown.entity) else { continue };
-                if shown.at != b || shown.layout != layout {
+                if shown.at != b || shown.layout != layout || shown.pieces != pieces {
                     *tf = at;
                     mesh.0 = match layout {
-                        Some((tile, fit)) => laid_out(&mut meshes, &mut shown.mesh, &b, tile, fit),
+                        _ if cut => cut_mesh(&mut meshes, &mut shown.mesh, &pieces.solid, layout),
+                        Some((tile, fit)) => {
+                            // a wall that had openings had its own mesh of their shape
+                            if shown.pieces.solid.len() != 1 || !shown.pieces.glass.is_empty() {
+                                shown.mesh = None;
+                            }
+                            laid_out(&mut meshes, &mut shown.mesh, &b, tile, fit)
+                        }
                         None => {
                             shown.mesh = None;
                             look.cube.clone()
                         }
                     };
+                    shown.glass = show_glass(&mut commands, &mut meshes, &look, shown.glass, &pieces.glass);
                     shown.at = b;
                     shown.layout = layout;
+                    shown.pieces = pieces.clone();
                 }
                 if shown.material != material {
                     m.0 = material.clone();
@@ -2869,9 +3197,14 @@ fn sync_walls(
             }
             None => {
                 let mut own = None;
-                let mesh = layout.map_or(look.cube.clone(), |(tile, fit)| laid_out(&mut meshes, &mut own, &b, tile, fit));
+                let mesh = match layout {
+                    _ if cut => cut_mesh(&mut meshes, &mut own, &pieces.solid, layout),
+                    Some((tile, fit)) => laid_out(&mut meshes, &mut own, &b, tile, fit),
+                    None => look.cube.clone(),
+                };
                 let entity = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), at, WallMark)).id();
-                made.insert(*id, Shown { entity, at: b, layout, material, mesh: own, look: look_now, surface: surface.cloned(), finish: wall.finish.clone(), version: library.version });
+                let glass = show_glass(&mut commands, &mut meshes, &look, None, &pieces.glass);
+                made.insert(*id, Shown { entity, at: b, layout, material, mesh: own, look: look_now, surface: surface.cloned(), finish: wall.finish.clone(), version: library.version, pieces, glass });
             }
         }
     }
@@ -3090,7 +3423,53 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
                     let texture = ed.doc.walls[id].surface.as_ref().and_then(|s| ed.average.get(&s.file));
                     texture.map_or(WALL_LINE, |c| Color::srgb(0.35 + c[0] * 0.65, 0.35 + c[1] * 0.65, 0.35 + c[2] * 0.65))
                 };
-                top.line(at(a), at(b), color);
+                // broken where its doors and windows are, which draw themselves
+                let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+                let along = |x: f64| [a[0] + (b[0] - a[0]) * x / len, a[1] + (b[1] - a[1]) * x / len];
+                let mut from = 0.0;
+                for o in ed.doc.openings_in(*id).iter().filter_map(|o| ed.doc.openings.get(o)) {
+                    let (start, end) = ((o.along - o.width / 2.0).clamp(0.0, len), (o.along + o.width / 2.0).clamp(0.0, len));
+                    if start > from {
+                        top.line(at(along(from)), at(along(start)), color);
+                    }
+                    from = from.max(end);
+                }
+                if from < len {
+                    top.line(at(along(from)), at(b), color);
+                }
+            }
+        }
+        // doors and windows across their walls' lines: a door as a gap with its edges marked, a
+        // window as a pane between them
+        for (id, o) in &ed.doc.openings {
+            let (Some((mid, d)), Some(w)) = (ed.doc.opening_at(*id), ed.doc.walls.get(&o.wall)) else { continue };
+            let color = if ed.opening == Some(*id) {
+                PICKED
+            } else if ed.opening_hover == Some(*id) {
+                HOVERED_LINE
+            } else if o.kind == OpeningKind::Door {
+                DOOR_COLOR
+            } else {
+                WINDOW_COLOR
+            };
+            // the marks across its ends stay big enough to see however far out the view is
+            let (h, t) = (o.width / 2.0, (w.thickness / 2.0).max(size as f64 * 2.5));
+            let p = |along: f64, side: f64| at([mid[0] + d[0] * along - d[1] * side, mid[1] + d[1] * along + d[0] * side]);
+            for end in [-h, h] {
+                top.line(p(end, -t), p(end, t), color);
+            }
+            top.line(p(-h, 0.0), p(h, 0.0), color);
+            // a door shows which way it swings, the way plans draw them
+            if o.kind == OpeningKind::Door {
+                let r = o.width;
+                let arc = |i: usize| {
+                    let a = i as f64 / 12.0 * std::f64::consts::FRAC_PI_2;
+                    p(-h + r * a.cos(), r * a.sin())
+                };
+                for i in 0..12 {
+                    thin.line(arc(i), arc(i + 1), color.with_alpha(0.7));
+                }
+                thin.line(p(-h, 0.0), p(-h, r), color.with_alpha(0.7));
             }
         }
         for p in ed.doc.verts.values() {
@@ -3099,6 +3478,23 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
         if !ed.dragging() {
             for issue in &ed.issues {
                 mark(&mut top, at(issue.at), size * 2.0, PROBLEM);
+            }
+        }
+    }
+
+    // in 3D, the door or window picked or pointed at is outlined on both faces of its wall
+    if ed.view == View::Walk {
+        for (id, color) in ed.opening.map(|id| (id, PICKED)).into_iter().chain(ed.opening_hover.filter(|h| Some(*h) != ed.opening).map(|id| (id, HOVERED_LINE))) {
+            let (Some(o), Some((mid, d))) = (ed.doc.openings.get(&id), ed.doc.opening_at(id)) else { continue };
+            let Some(w) = ed.doc.walls.get(&o.wall) else { continue };
+            let t = w.thickness / 2.0 + 0.005;
+            for side in [-t, t] {
+                let c = |along: f64, y: f64| Vec3::new((mid[0] + d[0] * along - d[1] * side) as f32, y as f32, (mid[1] + d[1] * along + d[0] * side) as f32);
+                let (h, y0, y1) = (o.width / 2.0, o.sill, o.sill + o.height);
+                let corners = [c(-h, y0), c(h, y0), c(h, y1), c(-h, y1)];
+                for i in 0..4 {
+                    top.line(corners[i], corners[(i + 1) % 4], color);
+                }
             }
         }
     }
@@ -3229,6 +3625,10 @@ fn status(ed: &Ed) -> String {
         Drag::Lamp { .. } => "Moving lamp".to_string(),
         Drag::FloorBox { ceiling: true, .. } => "Drawing ceiling".to_string(),
         Drag::FloorBox { .. } => "Drawing floor".to_string(),
+        Drag::Opening { id, .. } => match ed.doc.openings.get(&id).map(|o| o.kind) {
+            Some(OpeningKind::Door) => "Moving door".to_string(),
+            _ => "Moving window".to_string(),
+        },
     }
 }
 
@@ -3251,6 +3651,7 @@ fn measure(ed: &Ed) -> String {
         Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
         Drag::Lamp { id, .. } => ed.doc.lamps.get(&id).map_or(String::new(), |l| at([l.at[0], l.at[2]])),
         Drag::FloorBox { start, .. } => ed.cursor.map_or(String::new(), |end| format!("{:.2} x {:.2} m", (end[0] - start[0]).abs(), (end[1] - start[1]).abs())),
+        Drag::Opening { id, .. } => ed.doc.openings.get(&id).map_or(String::new(), |o| format!("{:.2} m along", o.along)),
         Drag::Idle | Drag::Texture { .. } => String::new(),
     }
 }
@@ -3311,6 +3712,22 @@ fn show_text(
                     _ => f.surface.as_ref().map_or(String::new(), |s| format!("{:.2} m", s.tile)),
                 }
             }
+            (Field::OpeningKind | Field::OpeningWidth | Field::OpeningHeight | Field::OpeningSill | Field::OpeningAlong, _) => {
+                let Some(o) = ed.opening.and_then(|id| ed.doc.openings.get(&id)) else { continue };
+                match field {
+                    Field::OpeningKind => match (o.kind, o.glass) {
+                        (OpeningKind::Door, false) => "Door",
+                        (OpeningKind::Door, true) => "Glass door",
+                        (OpeningKind::Window, true) => "Window",
+                        (OpeningKind::Window, false) => "Open window",
+                    }
+                    .to_string(),
+                    Field::OpeningWidth => format!("{:.2} m", o.width),
+                    Field::OpeningHeight => format!("{:.2} m", o.height),
+                    Field::OpeningSill => format!("{:.2} m", o.sill),
+                    _ => format!("{:.2} m", o.along),
+                }
+            }
             (Field::Time, _) => ed.doc.time.map_or("Default".to_string(), crate::sky::clock),
             (Field::Weather, _) => ed.doc.weather.map_or("Default".to_string(), |w| {
                 let n = w.name();
@@ -3345,7 +3762,8 @@ fn show_text(
             Show::LampSelected => ed.lamp.is_some_and(|id| ed.doc.lamps.contains_key(&id)),
             Show::FloorSelected => ed.floor.is_some_and(|id| ed.doc.floors.contains_key(&id)),
             Show::FloorTextured => ed.floor.and_then(|id| ed.doc.floors.get(&id)).is_some_and(|f| f.surface.is_some()),
-            Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none(),
+            Show::OpeningSelected => ed.opening.is_some_and(|id| ed.doc.openings.contains_key(&id)),
+            Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none() && ed.opening.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
             Show::Issue(i) => i < ed.issues.len(),
@@ -3367,6 +3785,9 @@ fn show_text(
         let on = match btn {
             Btn::Draw => ed.tool == Tool::Draw,
             Btn::Lamp => ed.tool == Tool::Lamp,
+            Btn::Door => ed.tool == Tool::Door,
+            Btn::Window => ed.tool == Tool::Window,
+            Btn::Glass => ed.opening.and_then(|id| ed.doc.openings.get(&id)).is_some_and(|o| o.glass),
             Btn::Floor => ed.tool == Tool::Floor,
             Btn::Ceiling => ed.tool == Tool::Ceiling,
             Btn::Ceilings => ed.ceilings,
@@ -3394,6 +3815,7 @@ fn show_text(
             (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
             (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
+            (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
         };
@@ -3851,6 +4273,112 @@ fn drive(
     // pictures of it in both views
     // `floor`: fills the house with a floor and a ceiling, changes the ceiling in the panel,
     // draws a floor of its own outside, undoes, deletes, picks a floor, and takes pictures
+    // `opening`: cuts a door and a window into the house, changes the window in the panel,
+    // slides it along its wall, undoes, deletes, picks one in 3D, and takes pictures
+    if mode == "opening" {
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
+        *frame += 1;
+        let ed = &mut *ed;
+        let to = |ed: &mut Ed, at: Vec3| ed.fake_pointer = cam.world_to_viewport(cam_at, at).ok();
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        let mut press_btn = |btn: Btn| {
+            if let Some((.., mut interaction)) = press.iter_mut().find(|(b, ..)| *b == Some(&btn)) {
+                *interaction = Interaction::Pressed;
+            }
+        };
+        let opening = |ed: &Ed| {
+            ed.opening.and_then(|id| ed.doc.openings.get(&id)).map(|o| {
+                format!("{} in wall {} at {:.2}, {:.2} x {:.2}, sill {:.2}, glass {}", o.kind.name(), o.wall, o.along, o.width, o.height, o.sill, o.glass)
+            })
+        };
+        let lines = |ed: &Ed| ed.tree.iter().map(|l| format!("{}{}", "  ".repeat(l.depth as usize), l.label)).collect::<Vec<_>>().join(" | ");
+        let left = MouseButton::Left;
+        let on_back = Vec3::new(-1.5, 0.0, 5.0);
+        match *frame {
+            10 => {
+                ed.tool = Tool::Door;
+                to(ed, Vec3::new(5.0, 0.0, -1.0));
+            }
+            12 => buttons.press(left),
+            14 => buttons.release(left),
+            16 => println!("door: openings {} selected {} / {} / undo steps {}", ed.doc.openings.len(), opening(ed).unwrap_or_default(), status(ed), ed.undo.len()),
+            18 => {
+                ed.tool = Tool::Window;
+                to(ed, on_back);
+            }
+            20 => buttons.press(left),
+            22 => buttons.release(left),
+            24 => println!("window: openings {} selected {} / {}", ed.doc.openings.len(), opening(ed).unwrap_or_default(), status(ed)),
+            26 => press_btn(Btn::OpeningWidth(1)),
+            28 => press_btn(Btn::OpeningSill(1)),
+            30 => press_btn(Btn::Glass),
+            32 => println!("changed in the panel: {} / undo steps {}", opening(ed).unwrap_or_default(), ed.undo.len()),
+            34 => to(ed, Vec3::new(1.0, 0.0, 0.5)),
+            36 => buttons.press(left),
+            38 => buttons.release(left),
+            40 => println!("off any wall: openings {} / {}", ed.doc.openings.len(), status(ed)),
+            42 => {
+                ed.tool = Tool::Select;
+                ed.select(None, None, None);
+                to(ed, on_back);
+            }
+            44 => buttons.press(left),
+            46 => to(ed, Vec3::new(-3.0, 0.0, 5.0)),
+            48 => println!("dragging: {} / {}", status(ed), measure(ed)),
+            50 => buttons.release(left),
+            52 => println!("dragged: {}", opening(ed).unwrap_or_default()),
+            54 => {
+                ed.undo();
+                println!("undone: {}", ed.doc.openings.values().map(|o| format!("{:.2}", o.along)).collect::<Vec<_>>().join(" "));
+                ed.redo();
+            }
+            56 => {
+                ed.select_opening(ed.doc.openings.keys().next().copied());
+                keyboard.press(KeyCode::Delete);
+            }
+            57 => keyboard.release(KeyCode::Delete),
+            58 => {
+                println!("deleted: openings {}", ed.doc.openings.len());
+                ed.undo();
+            }
+            62 => println!("hierarchy: {}", lines(ed)),
+            240 => {
+                ed.select(None, None, None);
+                shot(&mut commands, "opening_2d.png");
+            }
+            242 => {
+                ed.fake_pointer = None;
+                ed.flip();
+            }
+            250 => {
+                // looking at the back wall from inside the house
+                ed.eye = Vec3::new(-2.0, 1.6, 0.5);
+                (ed.yaw, ed.pitch) = (std::f32::consts::PI, 0.0);
+            }
+            300 => {
+                let w = ed.doc.openings.values().find(|o| o.kind == OpeningKind::Window).cloned();
+                let at = w.and_then(|w| ed.doc.openings.iter().find(|(_, o)| **o == w).map(|(id, _)| *id)).and_then(|id| ed.doc.opening_at(id));
+                if let Some((p, _)) = at {
+                    to(ed, Vec3::new(p[0] as f32, 1.6, p[1] as f32 - 0.1));
+                }
+            }
+            302 => buttons.press(left),
+            304 => buttons.release(left),
+            306 => println!("picked in 3D: {}", opening(ed).unwrap_or_default()),
+            440 => shot(&mut commands, "opening_3d.png"),
+            450 => {
+                closing.write(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
     if mode == "floor" {
         if window.physical_cursor_position().is_some() {
             window.set_physical_cursor_position(None);

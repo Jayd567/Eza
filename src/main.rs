@@ -32,6 +32,7 @@ mod nav;
 mod walk;
 mod physics;
 mod render;
+mod views;
 mod value;
 
 #[global_allocator]

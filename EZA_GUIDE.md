@@ -2573,6 +2573,16 @@ Ceilings aren't shown in the 2D view, which looks down from above. In 3D, the **
 
 In a game, floors are solid: a player walks on an upstairs floor and is stopped by a ceiling.
 
+### Doors and windows
+
+Press **Door** or **Window** in the toolbar and click on a wall, in 2D or 3D, to cut one into it where you clicked. A door is 0.9 by 2.1 meters and goes down to the ground; a window is 1.2 by 1.2 meters, starts 0.9 meters up and has glass in it. In the 2D plan a door shows the way it swings and a window shows as a run along its wall.
+
+Click a door or window to select it and drag it to slide it along its wall. In the panel, **Width**, **Height**, **Sill** (how far up its bottom is) and **Along** (where its middle is, from the wall's first corner) change it, **Glass** puts glass in it or takes it out, and **Delete Opening** (or **Delete**) takes it away. It always stays inside its wall. Doors and windows are listed in the **Hierarchy** under **Doors & Windows**, and **F** brings the selected one into view.
+
+A door or window belongs to its wall: it moves when the wall moves, goes with whichever half it's in if the wall is cut in two, and goes when the wall is deleted. If a wall is made too short or too low for one, or two overlap, **Problems** says so and **Fix** puts it right.
+
+In a game you can walk through a door but not through glass, and the sun shines in through windows onto the floor.
+
 ### Lamps and finishes
 
 Press **Lamp** in the toolbar and click anywhere on the floor to put a lamp there, 2.5 meters up. It lights everything around it in every direction and casts shadows. Click a lamp to select it, drag it to move it, and press **Delete** (or **Delete Lamp** in the panel) to take it away. In the panel, **Height** raises or lowers it, **Brightness** makes it stronger or weaker, and **Range** sets how far its light reaches. Lamps show in the **Hierarchy** under **Lamps**, and **F** brings the selected one into view.
@@ -2643,6 +2653,8 @@ What each quality adds:
 | shadows that blur the further they fall from a wall | | | yes |
 
 Lamps show as small glowing bulbs, and on a clear day the sun shows in the sky (dimly through cloud, not at all in rain, snow or fog). Reflections need a wall's **Roughness** low, about 0.4 or less, or **Metal** up; rougher walls show the sky's light softly instead. A game's first moment is drawn without some of these while the graphics card gets ready for them.
+
+To see why something looks the way it does, press **F3** in a game or the editor. It steps through views of what makes up the picture, named in the top corner: **Lighting only** (every surface plain grey), **Base color**, **Normals** (which way surfaces face, as colors), **Roughness** and **Metal** (black for 0, white for 1), **Depth** (darker is nearer), **Direct light only** (the sun, moon and lamps, without the sky's light) and **Sky light only**. **Shift+F3** goes back a view, and once round brings the ordinary picture back. To start in a view, set `EZA_VIEW` to `light`, `color`, `normals`, `roughness`, `metal`, `depth`, `direct` or `sky`.
 
 ### Checking a level before you share it
 
