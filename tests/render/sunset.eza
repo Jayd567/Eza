@@ -1,0 +1,7 @@
+# The test room late on a clear afternoon, looking toward the low sun, for checking the sun's glow,
+# the sky's light and the shadows it casts. tests\render_check.ps1 takes its picture.
+
+scene time=17 weather="clear"
+    camera position=5,2.5,4 look_at=-10,3.5,1
+    plane width=30 height=30
+    level "room.level"

@@ -86,6 +86,15 @@ pub struct Settings {
     pub lamp_shadow: usize,
     /// at most this many lamps cast shadows at once, the ones nearest the camera
     pub shadow_lamps: usize,
+    /// edges smoothed over several frames, which also steadies the effects below; without it,
+    /// `msaa` smooths them, or a quick blur of the edges if that's off
+    pub taa: bool,
+    /// darkening in corners and where surfaces meet: 0 is off, 1 to 3 look harder for them
+    pub ssao: u8,
+    /// shiny and metal surfaces reflect what's on screen (the scene is then drawn deferred)
+    pub ssr: bool,
+    /// shadows that blur the further they fall from what casts them
+    pub soft_shadows: bool,
 }
 
 /// The quality for a card, unless one is asked for.
@@ -105,10 +114,138 @@ pub fn pick(gpu: &Gpu, asked: Option<Tier>) -> Tier {
 
 pub fn settings(tier: Tier) -> Settings {
     match tier {
-        Tier::Low => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 2, lamp_shadow: 256, shadow_lamps: 2 },
-        Tier::Medium => Settings { tier, msaa: 4, sun_shadow: 2048, sun_cascades: 3, lamp_shadow: 512, shadow_lamps: 6 },
-        Tier::High => Settings { tier, msaa: 4, sun_shadow: 4096, sun_cascades: 4, lamp_shadow: 1024, shadow_lamps: 16 },
+        Tier::Low => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 2, lamp_shadow: 256, shadow_lamps: 2, taa: false, ssao: 0, ssr: false, soft_shadows: false },
+        Tier::Medium => Settings { tier, msaa: 4, sun_shadow: 2048, sun_cascades: 3, lamp_shadow: 512, shadow_lamps: 6, taa: true, ssao: 2, ssr: false, soft_shadows: false },
+        Tier::High => Settings { tier, msaa: 4, sun_shadow: 4096, sun_cascades: 4, lamp_shadow: 1024, shadow_lamps: 16, taa: true, ssao: 3, ssr: true, soft_shadows: true },
     }
+}
+
+/// The light that reaches a surface from the sky and the ground round it, coming from a direction
+/// `up` (1 straight down from overhead, -1 up from the ground). Overhead it is brighter and takes
+/// the sky's tint; from the ground it is darker. Averaged over every direction it is about
+/// `ambient`, so a scene lit this way is as bright as one lit evenly.
+pub fn sky_light(ambient: [f32; 3], sky: [f32; 3], up: f32) -> [f32; 3] {
+    let most = sky[0].max(sky[1]).max(sky[2]);
+    let tint = if most > 1e-3 { [sky[0] / most, sky[1] / most, sky[2] / most] } else { [1.0; 3] };
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    let scale = |a: [f32; 3], k: f32| [a[0] * k, a[1] * k, a[2] * k];
+    // the sky's tint is kept to the ambient's brightness, so it colors the light without adding any
+    let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let tinted = scale(tint, lum(ambient) / lum(tint).max(1e-3));
+    let overhead = scale(mix(ambient, tinted, 0.5), 1.4);
+    let horizon = scale(ambient, 1.05);
+    let ground = scale(ambient, 0.45);
+    let up = up.clamp(-1.0, 1.0);
+    if up >= 0.0 {
+        mix(horizon, overhead, up.sqrt())
+    } else {
+        mix(horizon, ground, (-up).sqrt())
+    }
+}
+
+/// Which way a texel of a cube's face looks, faces in the order +x, -x, +y, -y, +z, -z and
+/// `u`, `v` from -1 to 1 across and down the face.
+pub fn cube_direction(face: usize, u: f32, v: f32) -> [f32; 3] {
+    let d = match face {
+        0 => [1.0, -v, -u],
+        1 => [-1.0, -v, u],
+        2 => [u, 1.0, v],
+        3 => [u, -1.0, -v],
+        4 => [u, -v, 1.0],
+        _ => [-u, -v, -1.0],
+    };
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    [d[0] / l, d[1] / l, d[2] / l]
+}
+
+/// A cube of `size` texels a side of the light from round about, face after face.
+pub fn sky_cube(ambient: [f32; 3], sky: [f32; 3], size: usize) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(6 * size * size);
+    for face in 0..6 {
+        for y in 0..size {
+            for x in 0..size {
+                out.push(sky_light(ambient, sky, cube_direction(face, across(x, size), across(y, size))[1]));
+            }
+        }
+    }
+    out
+}
+
+/// Where texel `i` of a cube face `size` across sits, from -1 to 1.
+fn across(i: usize, size: usize) -> f32 {
+    (i as f32 + 0.5) / size as f32 * 2.0 - 1.0
+}
+
+/// The light a surface facing each way gets from a cube of light all round (`size` across), as a
+/// cube `out` across: what lights rough surfaces.
+pub fn irradiance(src: &[[f32; 3]], size: usize, out: usize) -> Vec<[f32; 3]> {
+    // each texel of the light, which way it is and how much of the sphere it covers
+    let mut lights = Vec::with_capacity(src.len());
+    for face in 0..6 {
+        for y in 0..size {
+            for x in 0..size {
+                let (u, v) = (across(x, size), across(y, size));
+                let share = (2.0 / size as f32).powi(2) / (1.0 + u * u + v * v).powf(1.5);
+                lights.push((cube_direction(face, u, v), src[(face * size + y) * size + x], share));
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(6 * out * out);
+    for face in 0..6 {
+        for y in 0..out {
+            for x in 0..out {
+                let n = cube_direction(face, across(x, out), across(y, out));
+                let mut sum = [0.0f32; 3];
+                for (d, c, share) in &lights {
+                    let k = (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]).max(0.0) * share;
+                    for i in 0..3 {
+                        sum[i] += c[i] * k;
+                    }
+                }
+                let pi = std::f32::consts::PI;
+                result.push([sum[0] / pi, sum[1] / pi, sum[2] / pi]);
+            }
+        }
+    }
+    result
+}
+
+/// A cube made smaller and smaller by halves, down to one texel a face: blurrier copies for
+/// rougher surfaces to reflect. Each comes with its size.
+pub fn halvings(src: &[[f32; 3]], size: usize) -> Vec<(usize, Vec<[f32; 3]>)> {
+    let mut chain = vec![(size, src.to_vec())];
+    while chain.last().unwrap().0 > 1 {
+        let (n, prev) = chain.last().unwrap();
+        let (n, h) = (*n, *n / 2);
+        let mut next = Vec::with_capacity(6 * h * h);
+        for face in 0..6 {
+            for y in 0..h {
+                for x in 0..h {
+                    let at = |dx: usize, dy: usize| prev[(face * n + y * 2 + dy) * n + x * 2 + dx];
+                    let q = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                    next.push([0, 1, 2].map(|i| (q[0][i] + q[1][i] + q[2][i] + q[3][i]) / 4.0));
+                }
+            }
+        }
+        chain.push((h, next));
+    }
+    chain
+}
+
+/// A number as a half-size float, the way graphics cards keep light: positive and no bigger than
+/// a half can hold.
+pub fn half(x: f32) -> u16 {
+    let x = x.clamp(0.0, 65504.0);
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    if exp <= 0 {
+        // too small to matter for light
+        return 0;
+    }
+    let mant = bits & 0x7f_ffff;
+    // rounded to the nearest
+    let h = ((exp as u32) << 10 | (mant >> 13)) + ((mant >> 12) & 1);
+    h.min(0x7bff) as u16
 }
 
 /// The quality asked for with `EZA_QUALITY`, if any. A misspelt one is said, not ignored quietly.
@@ -209,9 +346,16 @@ pub use plugin::*;
 #[cfg(feature = "engine")]
 mod plugin {
     use super::*;
-    use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, PointLightShadowMap};
+    use bevy::anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing};
+    use bevy::asset::RenderAssetUsages;
+    use bevy::camera::Hdr;
+    use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass};
+    use bevy::light::{AmbientLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster, PointLightShadowMap, ShadowFilteringMethod};
+    use bevy::pbr::{DefaultOpaqueRendererMethod, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel, ScreenSpaceReflections};
+    use bevy::post_process::bloom::Bloom;
     use bevy::prelude::*;
-    use bevy::render::render_resource::WgpuFeatures;
+    use bevy::render::camera::{MipBias, TemporalJitter};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension, WgpuFeatures};
     use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
     /// The quality in use, and the card it was picked for.
@@ -221,15 +365,58 @@ mod plugin {
         pub gpu: Option<Gpu>,
     }
 
+    /// A 3D camera drawn without the lighting effects: the editor's flat plan, where crisp lines
+    /// matter more than light.
+    #[derive(Component)]
+    pub struct Plain;
+
+    /// The sky's sun (or moon). `disc` is how plainly it shows in the sky: 1 on a clear day, less
+    /// through cloud, 0 when it can't be seen.
+    #[derive(Component, Clone, Copy)]
+    pub struct Sun {
+        pub disc: f32,
+    }
+
+    /// Whether a camera has the effects on, as they were last put on it.
+    #[derive(Component, PartialEq)]
+    struct Effects(bool);
+
+    /// The disc drawn in the sky where the sun is.
+    #[derive(Component)]
+    struct SunDisc;
+
+    /// A lamp's glowing bulb.
+    #[derive(Component)]
+    struct Bulb;
+
+    /// The light from round about, as pictures all round: kept in step with the sky's color and
+    /// the ambient light, and lighting every camera with the effects on. Worked out here rather
+    /// than on the card, since it's small and only changes with the sky.
+    #[derive(Resource)]
+    struct SkyCube {
+        /// what lights rough surfaces, from every way
+        diffuse: Handle<Image>,
+        /// what shiny surfaces reflect, blurrier at each smaller size for rougher ones
+        specular: Handle<Image>,
+    }
+
+    const SKY_CUBE: usize = 32;
+    const SKY_DIFFUSE: usize = 8;
+    /// how far off the sun's disc is drawn, inside the camera's farthest reach
+    const SUN_DISTANCE: f32 = 800.0;
+
     pub struct QualityPlugin;
 
     impl Plugin for QualityPlugin {
         fn build(&self, app: &mut App) {
-            app.add_systems(PreStartup, choose).add_systems(Update, (smooth_cameras, sun_cascades, lamp_shadows));
+            app.add_systems(PreStartup, choose)
+                .add_systems(Update, (camera_effects, match_msaa).chain())
+                .add_systems(Update, (sky_cube, sun_cascades, lamp_shadows, lamp_bulbs))
+                .add_systems(PostUpdate, sun_disc.after(TransformSystems::Propagate));
         }
     }
 
-    fn choose(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>, device: Option<Res<RenderDevice>>) {
+    fn choose(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>, device: Option<Res<RenderDevice>>, mut images: ResMut<Assets<Image>>) {
         let gpu = match (info, device) {
             (Some(info), Some(device)) => Some(Gpu {
                 name: info.name.clone(),
@@ -244,34 +431,194 @@ mod plugin {
             Some(g) => pick(g, asked()),
             None => asked().unwrap_or(Tier::Medium),
         };
-        let settings = super::settings(tier);
+        let mut settings = super::settings(tier);
+        // developer switch for telling effects apart: EZA_EFFECTS_OFF=ssr,soft,ssao,taa
+        let off = std::env::var("EZA_EFFECTS_OFF").unwrap_or_default();
+        for name in off.split(',').map(str::trim) {
+            match name {
+                "ssr" => settings.ssr = false,
+                "soft" => settings.soft_shadows = false,
+                "ssao" => settings.ssao = 0,
+                "taa" => settings.taa = false,
+                _ => {}
+            }
+        }
         match &gpu {
             Some(g) => info!("{} ({:?}, {}): {} quality", g.name, g.device, g.backend, tier.name()),
             None => info!("no graphics card found out about: {} quality", tier.name()),
         }
         commands.insert_resource(DirectionalLightShadowMap { size: settings.sun_shadow });
         commands.insert_resource(PointLightShadowMap { size: settings.lamp_shadow });
+        if settings.ssr {
+            // reflections are worked out from what deferred drawing leaves behind
+            commands.insert_resource(DefaultOpaqueRendererMethod::deferred());
+        }
+        let cube = |size: usize, mips: u32| {
+            let mut c = Image::new_fill(
+                Extent3d { width: size as u32, height: size as u32, depth_or_array_layers: 6 },
+                TextureDimension::D2,
+                &[0; 8],
+                TextureFormat::Rgba16Float,
+                RenderAssetUsages::all(),
+            );
+            c.texture_descriptor.mip_level_count = mips;
+            c.data = None;
+            c.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), mip_level_count: Some(mips), ..default() });
+            c
+        };
+        let mips = SKY_CUBE.trailing_zeros() + 1;
+        commands.insert_resource(SkyCube { diffuse: images.add(cube(SKY_DIFFUSE, 1)), specular: images.add(cube(SKY_CUBE, mips)) });
         commands.insert_resource(Quality { settings, gpu });
     }
 
-    /// Every camera gets the same, so cameras drawing over each other agree.
-    fn smooth_cameras(mut commands: Commands, quality: Res<Quality>, cams: Query<Entity, Added<Camera>>) {
-        let msaa = match quality.settings.msaa {
-            1 => Msaa::Off,
-            2 => Msaa::Sample2,
-            8 => Msaa::Sample8,
-            _ => Msaa::Sample4,
-        };
-        for e in &cams {
-            commands.entity(e).try_insert(msaa);
+    /// Puts the lighting effects the quality allows on each 3D camera, or takes them off one made
+    /// plain.
+    fn camera_effects(mut commands: Commands, quality: Res<Quality>, sky: Res<SkyCube>, cams: Query<(Entity, Has<Plain>, Option<&Effects>), With<Camera3d>>) {
+        let s = &quality.settings;
+        for (e, plain, had) in &cams {
+            let on = !plain;
+            if had == Some(&Effects(on)) {
+                continue;
+            }
+            let mut c = commands.entity(e);
+            c.try_insert(Effects(on));
+            if on {
+                c.try_insert((
+                    Hdr,
+                    Bloom { intensity: 0.12, ..Bloom::NATURAL },
+                    EnvironmentMapLight { diffuse_map: sky.diffuse.clone(), specular_map: sky.specular.clone(), intensity: 1.0, ..default() },
+                    // the sky's light takes the place of the even ambient light
+                    AmbientLight { brightness: 0.0, ..default() },
+                ));
+                let off = std::env::var("EZA_EFFECTS_OFF").unwrap_or_default();
+                if off.contains("sky") {
+                    c.remove::<(EnvironmentMapLight, AmbientLight)>();
+                }
+                if off.contains("bloom") {
+                    c.remove::<Bloom>();
+                }
+                if s.taa {
+                    c.remove::<Fxaa>().try_insert((TemporalAntiAliasing::default(), ShadowFilteringMethod::Temporal));
+                } else if s.msaa == 1 || s.ssr {
+                    c.try_insert(Fxaa::default());
+                }
+                if s.ssao > 0 {
+                    let quality_level = match s.ssao {
+                        1 => ScreenSpaceAmbientOcclusionQualityLevel::Low,
+                        2 => ScreenSpaceAmbientOcclusionQualityLevel::Medium,
+                        _ => ScreenSpaceAmbientOcclusionQualityLevel::High,
+                    };
+                    c.try_insert(ScreenSpaceAmbientOcclusion { quality_level, ..default() });
+                }
+                if s.ssr {
+                    // only fairly smooth surfaces: rougher ones show the sky's blurred light instead,
+                    // which is steadier than tracing blurry reflections on screen
+                    c.try_insert(ScreenSpaceReflections { max_perceptual_roughness: 0.35..0.45, edge_fadeout: 0.0..0.08, ..default() });
+                }
+            } else {
+                c.remove::<(Hdr, Bloom, EnvironmentMapLight, AmbientLight)>();
+                c.remove::<(TemporalAntiAliasing, TemporalJitter, MipBias, ShadowFilteringMethod, MotionVectorPrepass)>();
+                c.remove::<(ScreenSpaceAmbientOcclusion, NormalPrepass, ScreenSpaceReflections)>();
+                if s.ssr {
+                    // everything solid is drawn deferred, so the camera still needs that pass
+                    // and can't smooth edges with samples: a quick blur of them instead
+                    c.try_insert((DepthPrepass, DeferredPrepass, Fxaa::default()));
+                } else {
+                    c.remove::<(DepthPrepass, DeferredPrepass, Fxaa)>();
+                }
+            }
         }
     }
 
-    fn sun_cascades(mut commands: Commands, quality: Res<Quality>, suns: Query<Entity, Added<DirectionalLight>>) {
-        for e in &suns {
-            commands.entity(e).try_insert(CascadeShadowConfigBuilder { num_cascades: quality.settings.sun_cascades, ..default() }.build());
+    /// Every camera gets the same smoothing and the same kind of picture as the 3D one, so cameras
+    /// drawing over each other draw into the same picture: a 2D camera on top of a 3D one that
+    /// isn't alike would cover it.
+    fn match_msaa(
+        quality: Res<Quality>,
+        mut cams: Query<(Option<&Effects>, &mut Msaa)>,
+        others: Query<(Entity, Has<Hdr>), (With<Camera>, Without<Camera3d>)>,
+        mut commands: Commands,
+    ) {
+        let s = &quality.settings;
+        let lead = cams.iter().find_map(|(e, _)| e.map(|e| e.0));
+        let effects = lead.unwrap_or(true);
+        // with no 3D camera, 2D ones are left as they are
+        let hdr = lead == Some(true);
+        let want = if (effects && s.taa) || s.ssr {
+            Msaa::Off
+        } else {
+            match s.msaa {
+                1 => Msaa::Off,
+                2 => Msaa::Sample2,
+                8 => Msaa::Sample8,
+                _ => Msaa::Sample4,
+            }
+        };
+        for (_, mut m) in &mut cams {
+            if *m != want {
+                *m = want;
+            }
+        }
+        for (e, has) in &others {
+            if has != hdr {
+                if hdr {
+                    commands.entity(e).try_insert(Hdr);
+                } else {
+                    commands.entity(e).remove::<Hdr>();
+                }
+            }
         }
     }
+
+    /// The light from round about follows the sky's color and the ambient light, whoever sets them.
+    fn sky_cube(sky: Res<SkyCube>, clear: Res<ClearColor>, ambient: Res<GlobalAmbientLight>, mut images: ResMut<Assets<Image>>, mut done: Local<Option<[f32; 7]>>) {
+        let a = ambient.color.to_linear();
+        let c = clear.0.to_linear();
+        let key = [a.red, a.green, a.blue, ambient.brightness, c.red, c.green, c.blue];
+        if *done == Some(key) {
+            return;
+        }
+        let b = ambient.brightness;
+        let light = super::sky_cube([a.red * b, a.green * b, a.blue * b], [c.red, c.green, c.blue], SKY_CUBE);
+        let chain = halvings(&light, SKY_CUBE);
+        // the card wants each face whole, every size of it, before the next face
+        let texels = |out: &mut Vec<u8>, t: &[[f32; 3]]| {
+            for t in t {
+                for v in [t[0], t[1], t[2], 1.0] {
+                    out.extend_from_slice(&half(v).to_le_bytes());
+                }
+            }
+        };
+        let mut specular = Vec::new();
+        for face in 0..6 {
+            for (n, mip) in &chain {
+                texels(&mut specular, &mip[face * n * n..(face + 1) * n * n]);
+            }
+        }
+        // the diffuse light is worked out from a smaller copy: it's a blur of it anyway
+        let (n16, small) = chain.iter().find(|(n, _)| *n <= 16).unwrap();
+        let mut diffuse = Vec::new();
+        texels(&mut diffuse, &irradiance(small, *n16, SKY_DIFFUSE));
+        if let Some(mut image) = images.get_mut(&sky.specular) {
+            image.data = Some(specular);
+        }
+        if let Some(mut image) = images.get_mut(&sky.diffuse) {
+            image.data = Some(diffuse);
+        }
+        *done = Some(key);
+    }
+
+    fn sun_cascades(mut commands: Commands, quality: Res<Quality>, mut suns: Query<(Entity, &mut DirectionalLight), Added<DirectionalLight>>) {
+        for (e, mut light) in &mut suns {
+            commands.entity(e).try_insert(CascadeShadowConfigBuilder { num_cascades: quality.settings.sun_cascades, ..default() }.build());
+            if quality.settings.soft_shadows {
+                light.soft_shadow_size = Some(SUN_SOFTNESS);
+            }
+        }
+    }
+
+    /// How soft the sun's shadows are: the bigger, the more they blur away from what casts them.
+    const SUN_SOFTNESS: f32 = 2.0;
 
     /// Lamp shadows are the dearest thing to draw, so only the nearest few cast them. Lamps the
     /// script or level turned shadows off for stay off.
@@ -306,12 +653,110 @@ mod plugin {
             if light.shadow_maps_enabled != cast {
                 light.shadow_maps_enabled = cast;
             }
+            let soft = cast && quality.settings.soft_shadows;
+            if light.soft_shadows_enabled != soft {
+                light.soft_shadows_enabled = soft;
+                // a lamp's shadows soften with the size of its bulb
+                light.radius = light.radius.max(BULB / 2.0);
+            }
         }
     }
 
     /// Whether a lamp was made to cast shadows, before the quality had its say.
     #[derive(Component)]
     pub struct Wanted(pub bool);
+
+    /// The size of a lamp's bulb, in meters across.
+    const BULB: f32 = 0.12;
+
+    /// How bright a lamp's bulb looks, from its light: kept within what glows nicely rather than
+    /// what a real bulb that size would be, which would wash the picture out.
+    fn bulb_glow(light: &PointLight) -> LinearRgba {
+        let c = light.color.to_linear();
+        let k = (light.intensity / 300_000.0).sqrt().clamp(0.05, 3.0) * 60_000.0;
+        LinearRgba::rgb(c.red * k, c.green * k, c.blue * k)
+    }
+
+    /// Each lamp shows as a small glowing bulb, so it has something to glow round. The bulb lets
+    /// its own lamp's light through.
+    fn lamp_bulbs(
+        mut commands: Commands,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mut mats: ResMut<Assets<StandardMaterial>>,
+        lamps: Query<(Entity, &PointLight, Option<&Children>), Changed<PointLight>>,
+        bulbs: Query<&MeshMaterial3d<StandardMaterial>, With<Bulb>>,
+        mut mesh: Local<Option<Handle<Mesh>>>,
+    ) {
+        for (e, light, kids) in &lamps {
+            let glow = bulb_glow(light);
+            match kids.and_then(|k| k.iter().find_map(|c| bulbs.get(c).ok())) {
+                Some(m) => {
+                    if mats.get(&m.0).is_some_and(|mat| mat.emissive != glow) {
+                        if let Some(mut mat) = mats.get_mut(&m.0) {
+                            mat.emissive = glow;
+                        }
+                    }
+                }
+                None => {
+                    let mesh = mesh.get_or_insert_with(|| meshes.add(Sphere::new(BULB / 2.0).mesh().ico(2).unwrap())).clone();
+                    let mat = mats.add(StandardMaterial { base_color: Color::BLACK, emissive: glow, ..default() });
+                    commands.entity(e).with_child((Mesh3d(mesh), MeshMaterial3d(mat), NotShadowCaster, Bulb));
+                }
+            }
+        }
+    }
+
+    /// The sun's disc in the sky, kept far off in its direction from the camera. The bloom makes
+    /// it glow.
+    #[allow(clippy::type_complexity)]
+    fn sun_disc(
+        mut commands: Commands,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mut mats: ResMut<Assets<StandardMaterial>>,
+        suns: Query<(&DirectionalLight, &GlobalTransform, &Sun)>,
+        cams: Query<(&Camera, &GlobalTransform, Has<Plain>), With<Camera3d>>,
+        mut discs: Query<(&mut Transform, &mut GlobalTransform, &MeshMaterial3d<StandardMaterial>, &mut Visibility), (With<SunDisc>, Without<Camera3d>, Without<Sun>)>,
+    ) {
+        let sun = suns.iter().next();
+        let eye = cams.iter().filter(|(c, ..)| c.is_active).max_by_key(|(c, ..)| c.order).map(|(_, t, plain)| (t.translation(), plain));
+        let Ok((mut tf, mut global, mat, mut vis)) = discs.single_mut() else {
+            if sun.is_some() {
+                let mesh = meshes.add(Sphere::new(1.0).mesh().ico(3).unwrap());
+                let mat = mats.add(StandardMaterial { base_color: Color::BLACK, ..default() });
+                commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), Transform::default(), Visibility::Hidden, NotShadowCaster, SunDisc));
+            }
+            return;
+        };
+        let hide = |vis: &mut Visibility| {
+            if *vis != Visibility::Hidden {
+                *vis = Visibility::Hidden;
+            }
+        };
+        let (Some((light, place, sun)), Some((eye, false))) = (sun, eye) else {
+            return hide(&mut vis);
+        };
+        let toward = -place.forward().as_vec3();
+        if sun.disc <= 0.0 || toward.y < -0.05 {
+            return hide(&mut vis);
+        }
+        // placed after the camera has moved this frame, so it doesn't lag behind it
+        let at = Transform::from_translation(eye + toward * SUN_DISTANCE).with_scale(Vec3::splat(SUN_DISTANCE * 0.02));
+        if *tf != at {
+            *tf = at;
+            *global = GlobalTransform::from(at);
+        }
+        if *vis != Visibility::Visible {
+            *vis = Visibility::Visible;
+        }
+        let c = light.color.to_linear();
+        let k = sun.disc * 60_000.0 * (light.illuminance / 10_000.0).clamp(0.02, 1.0);
+        let glow = LinearRgba::rgb(c.red * k, c.green * k, c.blue * k);
+        if mats.get(&mat.0).is_some_and(|m| m.emissive != glow) {
+            if let Some(mut m) = mats.get_mut(&mat.0) {
+                m.emissive = glow;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -341,7 +786,12 @@ mod tests {
         for w in tiers.windows(2) {
             assert!(w[0].msaa <= w[1].msaa && w[0].sun_shadow <= w[1].sun_shadow && w[0].lamp_shadow <= w[1].lamp_shadow && w[0].shadow_lamps <= w[1].shadow_lamps);
         }
+        for w in tiers.windows(2) {
+            assert!(w[0].taa <= w[1].taa && w[0].ssao <= w[1].ssao && w[0].ssr <= w[1].ssr && w[0].soft_shadows <= w[1].soft_shadows);
+        }
         for s in &tiers {
+            // reflections need the effects TAA steadies, and SSAO is noisy without it
+            assert!(!(s.ssr || s.ssao > 0) || s.taa);
             assert!(s.sun_shadow.is_power_of_two() && s.lamp_shadow.is_power_of_two() && [1, 2, 4, 8].contains(&s.msaa));
         }
     }
@@ -370,6 +820,49 @@ mod tests {
         assert_eq!(d.changed, 0.05);
         assert!(!d.same());
         assert_eq!(compare(&a, (10, 10), &b, (5, 20)), None);
+    }
+
+    #[test]
+    fn sky_light_is_brighter_overhead() {
+        let (ambient, sky) = ([0.5, 0.6, 1.0], [0.42, 0.62, 0.95]);
+        let lum = |c: [f32; 3]| c[0] + c[1] + c[2];
+        assert!(lum(sky_light(ambient, sky, 1.0)) > lum(sky_light(ambient, sky, 0.0)));
+        assert!(lum(sky_light(ambient, sky, 0.0)) > lum(sky_light(ambient, sky, -1.0)));
+        // over the whole cube it is about as bright as the ambient it stands for
+        let cube = sky_cube(ambient, sky, 16);
+        assert_eq!(cube.len(), 6 * 16 * 16);
+        let mean = cube.iter().map(|c| lum(*c)).sum::<f32>() / cube.len() as f32;
+        assert!((mean / lum(ambient) - 1.0).abs() < 0.2, "{}", mean / lum(ambient));
+        // a black sky leaves the light white rather than dark
+        assert!(sky_light([1.0; 3], [0.0; 3], 1.0).iter().all(|c| *c > 1.0));
+        // the top face looks up, the bottom one down
+        assert!(cube_direction(2, 0.0, 0.0)[1] > 0.99 && cube_direction(3, 0.3, -0.2)[1] < -0.8);
+    }
+
+    #[test]
+    fn even_light_stays_even() {
+        let even = vec![[2.0, 1.0, 0.5]; 6 * 8 * 8];
+        for c in irradiance(&even, 8, 4) {
+            assert!((c[0] - 2.0).abs() < 0.05 && (c[2] - 0.5).abs() < 0.02, "{:?}", c);
+        }
+        let chain = halvings(&even, 8);
+        assert_eq!(chain.iter().map(|(n, c)| (*n, c.len())).collect::<Vec<_>>(), vec![(8, 384), (4, 96), (2, 24), (1, 6)]);
+        // light from overhead lights what faces up more than what faces down
+        let sky = sky_cube([1.0; 3], [0.4, 0.6, 1.0], 8);
+        let lit = irradiance(&sky, 8, 2);
+        let sum = |c: [f32; 3]| c[0] + c[1] + c[2];
+        assert!(sum(lit[2 * 4]) > sum(lit[3 * 4]));
+    }
+
+    #[test]
+    fn halves() {
+        assert_eq!(half(1.0), 0x3c00);
+        assert_eq!(half(0.5), 0x3800);
+        assert_eq!(half(2.0), 0x4000);
+        assert_eq!(half(0.0), 0);
+        assert_eq!(half(-3.0), 0);
+        assert_eq!(half(1e9), 0x7bff);
+        assert_eq!(half(400.0), 0x5e40);
     }
 
     #[test]

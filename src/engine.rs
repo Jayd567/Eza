@@ -1990,8 +1990,9 @@ fn auto_screenshot(mut commands: Commands, mut frames: Local<u32>, mut exit: Mes
         rt.debug = true;
         rt.it.scrub(-30);
     }
-    // EZA_SCREENSHOT_FRAME=60 takes it earlier or later
-    let at = std::env::var("EZA_SCREENSHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(90u32);
+    // EZA_SCREENSHOT_FRAME=60 takes it earlier or later. The default leaves time for the lighting
+    // effects' shaders to be made, which the first frames go without.
+    let at = std::env::var("EZA_SCREENSHOT_FRAME").ok().and_then(|f| f.parse().ok()).unwrap_or(200u32);
     if *frames == at {
         let mut shot = commands.spawn(Screenshot::primary_window());
         shot.observe(save_to_disk(path));

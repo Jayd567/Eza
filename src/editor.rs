@@ -2301,7 +2301,7 @@ fn editor_sky(
     mut commands: Commands,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
-    mut suns: Query<(&mut DirectionalLight, &mut Transform)>,
+    mut suns: Query<(Entity, &mut DirectionalLight, &mut Transform)>,
     cams: Query<Entity, With<Camera3d>>,
     mut seen: Local<Option<(bool, Option<u64>, Option<crate::sky::Weather>)>>,
 ) {
@@ -2314,9 +2314,10 @@ fn editor_sky(
     if !on {
         clear.0 = Color::srgb(0.055, 0.058, 0.066);
         *ambient = GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() };
-        for (mut light, mut tf) in &mut suns {
+        for (e, mut light, mut tf) in &mut suns {
             (light.illuminance, light.color) = (8000.0, Color::WHITE);
             *tf = Transform::from_xyz(8.0, 14.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y);
+            commands.entity(e).remove::<crate::render::Sun>();
         }
         for e in &cams {
             commands.entity(e).remove::<bevy::pbr::DistanceFog>();
@@ -2328,9 +2329,10 @@ fn editor_sky(
     clear.0 = rgb(s.sky_color);
     *ambient = GlobalAmbientLight { color: rgb(s.ambient_color), brightness: s.ambient, ..default() };
     let dir = Vec3::new(s.light_dir[0], s.light_dir[1], s.light_dir[2]);
-    for (mut light, mut tf) in &mut suns {
+    for (e, mut light, mut tf) in &mut suns {
         (light.illuminance, light.color) = (s.light_lux, rgb(s.light_color));
         *tf = Transform::from_translation(-dir * 50.0).looking_to(dir, if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
+        commands.entity(e).try_insert(crate::render::Sun { disc: s.disc });
     }
     for e in &cams {
         match s.fog {
@@ -2878,12 +2880,13 @@ fn sync_walls(
 /// Points the one camera. This is the whole flip between 2D and 3D.
 fn apply_view(
     ed: Res<Ed>,
-    mut cams: Query<(&mut Camera, &mut Transform, &mut Projection), With<Camera3d>>,
+    mut cams: Query<(Entity, &mut Camera, &mut Transform, &mut Projection), With<Camera3d>>,
     mut suns: Query<&mut DirectionalLight>,
     mut shown: Local<Option<(View, f32)>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut commands: Commands,
 ) {
-    let Ok((mut cam, mut tf, mut projection)) = cams.single_mut() else { return };
+    let Ok((cam_id, mut cam, mut tf, mut projection)) = cams.single_mut() else { return };
     if let Ok(window) = windows.single() {
         let scale = window.scale_factor();
         // the picture is laid out as if the gap between the panels were all there is, then drawn
@@ -2919,6 +2922,11 @@ fn apply_view(
     for mut sun in &mut suns {
         sun.shadow_maps_enabled = ed.view == View::Walk;
     }
+    // the plan is for drawing: crisp lines, no lighting effects
+    match ed.view {
+        View::Top => commands.entity(cam_id).try_insert(crate::render::Plain),
+        View::Walk => commands.entity(cam_id).remove::<crate::render::Plain>(),
+    };
 }
 
 /// A lamp's mark: a small circle with rays, flat on the ground or facing every way.

@@ -64,6 +64,8 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog: Option<Fog>,
     pub fall: Fall,
+    /// how plainly the sun or moon shows in the sky: 1 on a clear day, 0 behind thick cloud
+    pub disc: f32,
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -108,12 +110,14 @@ pub fn sky(hours: f64, weather: Weather) -> Sky {
     let mut ambient_color = mix([0.5, 0.6, 1.0], sky_color, 0.5);
 
     let dull = |c: [f32; 3], grey: [f32; 3], t: f32| mix(c, [grey[0] * (0.08 + 0.92 * daylight), grey[1] * (0.08 + 0.92 * daylight), grey[2] * (0.08 + 0.92 * daylight)], t);
+    let mut disc = if day { 1.0 } else { 0.3 };
     let (fog, fall) = match weather {
         Weather::Clear => (None, Fall::Nothing),
         Weather::Cloudy => {
             light_lux *= 0.35;
             sky_color = dull(sky_color, [0.62, 0.65, 0.7], 0.8);
             ambient *= 1.1;
+            disc *= 0.12;
             (None, Fall::Nothing)
         }
         Weather::Rain => {
@@ -134,6 +138,9 @@ pub fn sky(hours: f64, weather: Weather) -> Sky {
             (Some((2.0, 45.0)), Fall::Nothing)
         }
     };
+    if !matches!(weather, Weather::Clear | Weather::Cloudy) {
+        disc = 0.0;
+    }
     if weather != Weather::Clear {
         // under clouds the light is whiter and comes more from everywhere
         light_color = mix(light_color, [0.9, 0.92, 0.95], 0.5);
@@ -148,6 +155,7 @@ pub fn sky(hours: f64, weather: Weather) -> Sky {
         sky_color,
         fog: fog.map(|(start, end)| Fog { color: sky_color, start, end }),
         fall,
+        disc,
     }
 }
 
@@ -191,6 +199,8 @@ mod tests {
         }
         assert_eq!(sky(12.0, Weather::Rain).fall, Fall::Rain);
         assert_eq!(sky(12.0, Weather::Snow).fall, Fall::Snow);
+        // the sun shows on a clear day, dimly through cloud, and not at all in rain
+        assert!(clear.disc == 1.0 && sky(12.0, Weather::Cloudy).disc < 0.5 && sky(12.0, Weather::Rain).disc == 0.0);
         assert!(clear.fog.is_none() && sky(12.0, Weather::Fog).fog.unwrap().end < 50.0);
         for w in WEATHERS {
             assert_eq!(Weather::from_name(w.name()), Some(w));

@@ -2631,6 +2631,19 @@ set EZA_QUALITY=low
 eza game.eza
 ```
 
+What each quality adds:
+
+| | low | medium | high |
+|---|---|---|---|
+| glow round lamps and the sun | yes | yes | yes |
+| light from the sky, colored by the time of day and weather | yes | yes | yes |
+| smooth edges | a quick blur of them | steady, even while moving | steady, even while moving |
+| darkening in corners and where walls meet floors | | yes | yes |
+| shiny and metal walls reflect what's round them | | | yes |
+| shadows that blur the further they fall from a wall | | | yes |
+
+Lamps show as small glowing bulbs, and on a clear day the sun shows in the sky (dimly through cloud, not at all in rain, snow or fog). Reflections need a wall's **Roughness** low, about 0.4 or less, or **Metal** up; rougher walls show the sky's light softly instead. A game's first moment is drawn without some of these while the graphics card gets ready for them.
+
 ### Checking a level before you share it
 
 ```

@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tests\render_check.ps1 [path\to\eza.exe] [-Seconds 5] [-Remake]
 #
-# For each scene it takes a picture at low and high quality and compares it with the one taken
+# For each scene it takes a picture at low, medium and high quality and compares it with the one taken
 # last time on this computer, in tests\render\local (graphics cards draw a little differently,
 # so pictures aren't shared). The first run, or -Remake after a change on purpose, keeps the new
 # pictures as the ones to match. Then each scene is played as fast as it'll go for a few seconds
@@ -21,6 +21,7 @@ if (-not (Test-Path $Eza)) {
 $scenes = @(
     (Join-Path $PSScriptRoot "render\room.eza"),
     (Join-Path $PSScriptRoot "render\dusk.eza"),
+    (Join-Path $PSScriptRoot "render\sunset.eza"),
     (Join-Path $root "examples\walk_level.eza")
 )
 $keep = Join-Path $PSScriptRoot "render\local"
@@ -30,7 +31,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $failed = $false
 
 function Clear-Env {
-    foreach ($v in "EZA_SCREENSHOT", "EZA_SCREENSHOT_EXPECT", "EZA_QUALITY", "EZA_BENCH") {
+    foreach ($v in "EZA_SCREENSHOT", "EZA_SCREENSHOT_EXPECT", "EZA_QUALITY", "EZA_BENCH", "EZA_EFFECTS_OFF") {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
 }
@@ -39,7 +40,7 @@ try {
     $env:EZA_NO_RELOAD = "1"
     foreach ($scene in $scenes) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($scene)
-        foreach ($quality in "low", "high") {
+        foreach ($quality in "low", "medium", "high") {
             Clear-Env
             $shot = Join-Path $work "$name-$quality.png"
             $match = Join-Path $keep "$name-$quality.png"

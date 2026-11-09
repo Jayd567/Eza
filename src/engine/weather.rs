@@ -107,14 +107,16 @@ pub(super) fn sky_sync(
     }
     let dir = Vec3::new(s.light_dir[0], s.light_dir[1], s.light_dir[2]);
     let place = Transform::from_translation(-dir * 50.0).looking_to(dir, if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
+    let sun = crate::render::Sun { disc: s.disc };
     match suns.single_mut() {
-        Ok((_, mut light, mut tf)) => {
+        Ok((e, mut light, mut tf)) => {
             light.illuminance = s.light_lux;
             light.color = color(s.light_color);
             *tf = place;
+            commands.entity(e).try_insert(sun);
         }
         Err(_) => {
-            commands.spawn((DirectionalLight { illuminance: s.light_lux, color: color(s.light_color), shadow_maps_enabled: true, ..default() }, place, SkySun));
+            commands.spawn((DirectionalLight { illuminance: s.light_lux, color: color(s.light_color), shadow_maps_enabled: true, ..default() }, place, SkySun, sun));
         }
     }
     clear.0 = color(s.sky_color);
