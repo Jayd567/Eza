@@ -325,7 +325,7 @@ fn benchmark(
     frames.push(time.delta_secs() * 1000.0);
     if now - from >= seconds {
         if let Some(q) = &quality {
-            let card = q.gpu.as_ref().map_or("unknown card".to_string(), |g| format!("{} ({:?}, {}, ray queries {})", g.name, g.device, g.backend, if g.ray_query { "yes" } else { "no" }));
+            let card = q.gpu.as_ref().map_or("unknown card".to_string(), |g| format!("{} ({:?}, {}, ray tracing {})", g.name, g.device, g.backend, if g.ray_tracing { "yes" } else { "no" }));
             println!("card: {}", card);
             println!("quality: {}", q.settings.tier.name());
         }

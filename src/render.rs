@@ -4,8 +4,9 @@
 //! and what it can do, and everything that depends on that (shadow detail, smoothed edges, how
 //! many lamps cast shadows) reads it from here. `EZA_QUALITY=low|medium|high` picks one by hand.
 //!
-//! What the card can do is also kept for later: a renderer that traces light needs ray queries,
-//! and this is where the choice between it and the ordinary one will be made.
+//! What the card can do is also kept: ray-traced lighting needs ray queries and arrays of
+//! textures and buffers a shader can pick from freely, and this is where the choice between it
+//! and the ordinary lighting is made.
 
 /// The kinds of graphics device a computer can report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +43,9 @@ pub struct Gpu {
     pub backend: String,
     /// the widest picture it can hold
     pub max_texture: u32,
-    /// it can trace rays through the scene from a shader
-    pub ray_query: bool,
+    /// it has everything ray-traced lighting needs: tracing rays from a shader, and reaching any
+    /// mesh's buffers and any material's textures from there
+    pub ray_tracing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -355,7 +357,7 @@ mod plugin {
     use bevy::post_process::bloom::Bloom;
     use bevy::prelude::*;
     use bevy::render::camera::{MipBias, TemporalJitter};
-    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension, WgpuFeatures};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
     use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 
     /// The quality in use, and the card it was picked for.
@@ -423,7 +425,7 @@ mod plugin {
                 device: Device::from_name(&format!("{:?}", info.device_type)),
                 backend: format!("{:?}", info.backend),
                 max_texture: device.limits().max_texture_dimension_2d,
-                ray_query: device.features().contains(WgpuFeatures::EXPERIMENTAL_RAY_QUERY),
+                ray_tracing: device.features().contains(bevy::solari::SolariPlugins::required_wgpu_features()),
             }),
             _ => None,
         };
@@ -764,7 +766,7 @@ mod tests {
     use super::*;
 
     fn gpu(device: Device, max_texture: u32) -> Gpu {
-        Gpu { name: "test".into(), device, backend: "Vulkan".into(), max_texture, ray_query: false }
+        Gpu { name: "test".into(), device, backend: "Vulkan".into(), max_texture, ray_tracing: false }
     }
 
     #[test]
