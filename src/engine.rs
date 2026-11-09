@@ -358,7 +358,11 @@ fn compare_with(expected: std::path::PathBuf) -> impl FnMut(On<bevy::render::vie
                 return;
             }
         };
-        match crate::render::compare(got.as_raw(), got.dimensions(), &want.data, (want.width, want.height)) {
+        // traced light is compared a little blurred, as its fine grain is new every run
+        let grainy = crate::render::asked() == Some(crate::render::Tier::RayTraced);
+        let (n, w, h) = (if grainy { 4 } else { 1 }, want.width, want.height);
+        let ((a, a_size), (b, b_size)) = (crate::render::blocks(got.as_raw(), got.dimensions(), n), crate::render::blocks(&want.data, (w, h), n));
+        match crate::render::compare(&a, a_size, &b, b_size) {
             Some(d) if d.same() => println!("looks the same: {:.2}% of pixels changed, by {:.2} on average", d.changed * 100.0, d.mean),
             Some(d) => {
                 println!("looks different: {:.2}% of pixels changed, by {:.2} on average", d.changed * 100.0, d.mean);

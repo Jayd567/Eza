@@ -2,7 +2,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tests\render_check.ps1 [path\to\eza.exe] [-Seconds 5] [-Remake]
 #
-# For each scene it takes a picture at low, medium and high quality and compares it with the one taken
+# For each scene it takes a picture at low, medium and high quality (and ray-traced, on a card that
+# can trace light) and compares it with the one taken
 # last time on this computer, in tests\render\local (graphics cards draw a little differently,
 # so pictures aren't shared). The first run, or -Remake after a change on purpose, keeps the new
 # pictures as the ones to match. Then each scene is played as fast as it'll go for a few seconds
@@ -32,17 +33,26 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $failed = $false
 
 function Clear-Env {
-    foreach ($v in "EZA_SCREENSHOT", "EZA_SCREENSHOT_EXPECT", "EZA_QUALITY", "EZA_BENCH", "EZA_EFFECTS_OFF") {
+    foreach ($v in "EZA_SCREENSHOT", "EZA_SCREENSHOT_EXPECT", "EZA_SCREENSHOT_FRAME", "EZA_QUALITY", "EZA_BENCH", "EZA_EFFECTS_OFF") {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
 }
 
 try {
     $env:EZA_NO_RELOAD = "1"
+    # whether this card can trace light, from what a game says about it
+    Clear-Env
+    $env:EZA_BENCH = "1"
+    $traces = [bool](& $Eza $scenes[0] 2>$null | Where-Object { $_ -match "^card: .*ray tracing yes" })
+    $qualities = @("low", "medium", "high")
+    if ($traces) { $qualities += "raytraced" } else { Write-Host "This card can't trace light: ray-traced pictures skipped" }
     foreach ($scene in $scenes) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($scene)
-        foreach ($quality in "low", "medium", "high") {
+        foreach ($quality in $qualities) {
             Clear-Env
+            # traced light settles over a few frames and the picture's brightness adapts to it,
+            # which takes a second or two
+            if ($quality -eq "raytraced") { $env:EZA_SCREENSHOT_FRAME = "1000" }
             $shot = Join-Path $work "$name-$quality.png"
             $match = Join-Path $keep "$name-$quality.png"
             $env:EZA_SCREENSHOT = $shot
@@ -68,13 +78,19 @@ try {
         }
     }
     Write-Host ""
+    $benched = @("")
+    if ($traces) { $benched += "raytraced" }
     foreach ($scene in $scenes) {
-        Clear-Env
         $name = [System.IO.Path]::GetFileNameWithoutExtension($scene)
-        $env:EZA_BENCH = "$Seconds"
-        $out = & $Eza $scene 2>$null
-        Write-Host "$name" -ForegroundColor Cyan
-        $out | Where-Object { $_ -match "^(card|quality|scene|\d+ frames)" } | ForEach-Object { Write-Host "  $_" }
+        foreach ($quality in $benched) {
+            Clear-Env
+            # the quality the card gets by itself, then traced light
+            if ($quality) { $env:EZA_QUALITY = $quality }
+            $env:EZA_BENCH = "$Seconds"
+            $out = & $Eza $scene 2>$null
+            Write-Host "$name" -ForegroundColor Cyan
+            $out | Where-Object { $_ -match "^(card|quality|scene|\d+ frames)" } | ForEach-Object { Write-Host "  $_" }
+        }
     }
 } catch {
     $failed = $true

@@ -87,7 +87,9 @@ mod plugin {
     use bevy::core_pipeline::tonemapping::Tonemapping;
     use bevy::light::{AmbientLight, EnvironmentMapLight};
     use bevy::pbr::{DistanceFog, FogFalloff, Material, MaterialPlugin, ScreenSpaceReflections};
+    use bevy::post_process::auto_exposure::AutoExposure;
     use bevy::post_process::bloom::Bloom;
+    use bevy::solari::prelude::SolariLighting;
     use bevy::prelude::*;
     use bevy::render::render_resource::AsBindGroup;
     use bevy::shader::{Shader, ShaderRef};
@@ -140,6 +142,10 @@ fn fragment(in: In) -> @location(0) vec4<f32> {
         /// screen-space reflections, which the views showing numbers take off: they tint even
         /// unlit surfaces
         reflections: Option<ScreenSpaceReflections>,
+        /// traced light, which lights even unlit surfaces, and the brightness adapting to the
+        /// picture: both taken off by the views showing numbers
+        traced: Option<SolariLighting>,
+        exposure: Option<AutoExposure>,
     }
 
     /// A light a view put out, and whether it was showing before.
@@ -311,16 +317,16 @@ fn fragment(in: In) -> @location(0) vec4<f32> {
     fn cameras(
         showing: Res<Showing>,
         mut commands: Commands,
-        mut cams: Query<(Entity, Option<&DistanceFog>, Option<&Tonemapping>, Option<&Bloom>, Option<&mut EnvironmentMapLight>, Option<&AmbientLight>, Option<&ScreenSpaceReflections>, Option<&CameraKept>), With<Camera3d>>,
+        mut cams: Query<(Entity, Option<&DistanceFog>, Option<&Tonemapping>, Option<&Bloom>, Option<&mut EnvironmentMapLight>, Option<&AmbientLight>, Option<&ScreenSpaceReflections>, (Option<&SolariLighting>, Option<&AutoExposure>), Option<&CameraKept>), With<Camera3d>>,
         mut last: Local<Option<Look>>,
     ) {
         let look = showing.0;
-        let fresh = cams.iter().any(|c| c.7.is_none()) && look != Look::Lit;
+        let fresh = cams.iter().any(|c| c.8.is_none()) && look != Look::Lit;
         if *last == Some(look) && !fresh {
             return;
         }
         *last = Some(look);
-        for (e, fog, tone, bloom, mut env, ambient, reflections, kept) in &mut cams {
+        for (e, fog, tone, bloom, mut env, ambient, reflections, (traced, exposure), kept) in &mut cams {
             // first put the camera back as it was
             if let Some(k) = kept {
                 let mut c = commands.entity(e);
@@ -347,13 +353,19 @@ fn fragment(in: In) -> @location(0) vec4<f32> {
                 if let Some(r) = &k.reflections {
                     c.insert(r.clone());
                 }
+                if let Some(t) = &k.traced {
+                    c.insert(t.clone());
+                }
+                if let Some(x) = &k.exposure {
+                    c.insert(x.clone());
+                }
                 c.remove::<CameraKept>();
             }
             if look == Look::Lit {
                 continue;
             }
             let k = match kept {
-                Some(k) => CameraKept { fog: k.fog.clone(), tonemapping: k.tonemapping, bloom: k.bloom.clone(), sky: k.sky, ambient: k.ambient.clone(), reflections: k.reflections.clone() },
+                Some(k) => CameraKept { fog: k.fog.clone(), tonemapping: k.tonemapping, bloom: k.bloom.clone(), sky: k.sky, ambient: k.ambient.clone(), reflections: k.reflections.clone(), traced: k.traced.clone(), exposure: k.exposure.clone() },
                 None => CameraKept {
                     fog: fog.cloned(),
                     tonemapping: tone.copied(),
@@ -361,12 +373,14 @@ fn fragment(in: In) -> @location(0) vec4<f32> {
                     sky: env.as_deref().map(|e| e.intensity),
                     ambient: ambient.cloned(),
                     reflections: reflections.cloned(),
+                    traced: traced.cloned(),
+                    exposure: exposure.cloned(),
                 },
             };
             let mut c = commands.entity(e);
             let numbers = matches!(look, Look::Color | Look::Normals | Look::Roughness | Look::Metal | Look::Depth);
             if numbers {
-                c.insert(Tonemapping::None).remove::<(Bloom, ScreenSpaceReflections)>();
+                c.insert(Tonemapping::None).remove::<(Bloom, ScreenSpaceReflections, SolariLighting, AutoExposure)>();
             }
             match look {
                 Look::Depth => {

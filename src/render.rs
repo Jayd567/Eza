@@ -53,6 +53,9 @@ pub enum Tier {
     Low,
     Medium,
     High,
+    /// light traced through the scene, bouncing off walls and floors: only when asked for, on a
+    /// card that can
+    RayTraced,
 }
 
 impl Tier {
@@ -61,6 +64,7 @@ impl Tier {
             "low" => Some(Tier::Low),
             "medium" => Some(Tier::Medium),
             "high" => Some(Tier::High),
+            "raytraced" | "ray-traced" | "ray_traced" | "rt" => Some(Tier::RayTraced),
             _ => None,
         }
     }
@@ -70,6 +74,7 @@ impl Tier {
             Tier::Low => "low",
             Tier::Medium => "medium",
             Tier::High => "high",
+            Tier::RayTraced => "raytraced",
         }
     }
 }
@@ -97,10 +102,17 @@ pub struct Settings {
     pub ssr: bool,
     /// shadows that blur the further they fall from what casts them
     pub soft_shadows: bool,
+    /// light traced through the scene in place of shadow pictures, the sky's even light, SSAO and
+    /// SSR: it bounces off what it reaches, and shadows and corners darken by themselves
+    pub ray_traced: bool,
 }
 
 /// The quality for a card, unless one is asked for.
 pub fn pick(gpu: &Gpu, asked: Option<Tier>) -> Tier {
+    // traced light only where the card can trace rays; the best of the rest otherwise
+    if asked == Some(Tier::RayTraced) && !gpu.ray_tracing {
+        return Tier::High;
+    }
     if let Some(t) = asked {
         return t;
     }
@@ -116,9 +128,12 @@ pub fn pick(gpu: &Gpu, asked: Option<Tier>) -> Tier {
 
 pub fn settings(tier: Tier) -> Settings {
     match tier {
-        Tier::Low => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 2, lamp_shadow: 256, shadow_lamps: 2, taa: false, ssao: 0, ssr: false, soft_shadows: false },
-        Tier::Medium => Settings { tier, msaa: 4, sun_shadow: 2048, sun_cascades: 3, lamp_shadow: 512, shadow_lamps: 6, taa: true, ssao: 2, ssr: false, soft_shadows: false },
-        Tier::High => Settings { tier, msaa: 4, sun_shadow: 4096, sun_cascades: 4, lamp_shadow: 1024, shadow_lamps: 16, taa: true, ssao: 3, ssr: true, soft_shadows: true },
+        Tier::Low => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 2, lamp_shadow: 256, shadow_lamps: 2, taa: false, ssao: 0, ssr: false, soft_shadows: false, ray_traced: false },
+        Tier::Medium => Settings { tier, msaa: 4, sun_shadow: 2048, sun_cascades: 3, lamp_shadow: 512, shadow_lamps: 6, taa: true, ssao: 2, ssr: false, soft_shadows: false, ray_traced: false },
+        Tier::High => Settings { tier, msaa: 4, sun_shadow: 4096, sun_cascades: 4, lamp_shadow: 1024, shadow_lamps: 16, taa: true, ssao: 3, ssr: true, soft_shadows: true, ray_traced: false },
+        // the traced light makes its own shadows: the shadow pictures are left small and unused,
+        // except by glass, which is drawn the ordinary way over the traced picture
+        Tier::RayTraced => Settings { tier, msaa: 1, sun_shadow: 1024, sun_cascades: 1, lamp_shadow: 256, shadow_lamps: 0, taa: true, ssao: 0, ssr: false, soft_shadows: false, ray_traced: true },
     }
 }
 
@@ -255,9 +270,17 @@ pub fn asked() -> Option<Tier> {
     let v = std::env::var("EZA_QUALITY").ok()?;
     let t = Tier::from_name(&v);
     if t.is_none() {
-        eprintln!("EZA_QUALITY={} isn't a quality: it can be low, medium or high", v);
+        eprintln!("EZA_QUALITY={} isn't a quality: it can be low, medium, high or raytraced", v);
     }
     t
+}
+
+/// How bright the surface of a round bulb `radius` across has to be to give out `lumens`: in
+/// candela a square meter, what a glowing material's color is measured in. Each bit of a glowing
+/// surface sends out pi times its brightness, and a ball has 4 pi r squared of surface.
+pub fn bulb_brightness(lumens: f32, radius: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    lumens / (4.0 * pi * pi * radius * radius).max(1e-9)
 }
 
 /// Which lamps cast shadows: the `n` nearest `eye`, by index into `lamps`.
@@ -334,6 +357,30 @@ pub fn compare(a: &[u8], a_size: (u32, u32), b: &[u8], b_size: (u32, u32)) -> Op
     Some(Difference { changed: changed as f64 / n as f64, mean: total as f64 / (n * 3) as f64 })
 }
 
+/// An RGBA picture made `n` times smaller each way, each pixel the average of the block it
+/// covers: traced light leaves a fine grain that differs every run, and this evens it out while
+/// keeping anything big enough to matter.
+pub fn blocks(rgba: &[u8], size: (u32, u32), n: u32) -> (Vec<u8>, (u32, u32)) {
+    let n = n.max(1);
+    let (w, h) = (size.0 / n, size.1 / n);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for by in 0..h {
+        for bx in 0..w {
+            let mut sum = [0u32; 4];
+            for y in by * n..(by + 1) * n {
+                for x in bx * n..(bx + 1) * n {
+                    let i = ((y * size.0 + x) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += rgba.get(i + c).copied().unwrap_or(0) as u32;
+                    }
+                }
+            }
+            out.extend(sum.map(|v| (v / (n * n)) as u8));
+        }
+    }
+    (out, (w, h))
+}
+
 impl Difference {
     /// Close enough to call the same: a few stray pixels or a slight shift in shading pass,
     /// a missing wall or a light gone out don't.
@@ -359,6 +406,12 @@ mod plugin {
     use bevy::render::camera::{MipBias, TemporalJitter};
     use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
     use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
+    use bevy::camera::CameraMainTextureUsages;
+    use bevy::render::render_resource::TextureUsages;
+    use bevy::post_process::auto_exposure::{AutoExposure, AutoExposurePlugin};
+    use bevy::solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins};
+    use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+    use std::collections::HashSet;
 
     /// The quality in use, and the card it was picked for.
     #[derive(Resource, Clone, Debug)]
@@ -411,6 +464,11 @@ mod plugin {
 
     impl Plugin for QualityPlugin {
         fn build(&self, app: &mut App) {
+            // the tracing is only set up when asked for: it makes everything solid draw deferred,
+            // and sets meshes up to be traced, both of which cost the other qualities
+            if asked() == Some(Tier::RayTraced) {
+                app.add_plugins((SolariPlugins, AutoExposurePlugin)).add_systems(PostUpdate, traced_meshes);
+            }
             app.add_systems(PreStartup, choose)
                 .add_systems(Update, (camera_effects, match_msaa).chain())
                 .add_systems(Update, (sky_cube, sun_cascades, lamp_shadows, lamp_bulbs))
@@ -444,6 +502,9 @@ mod plugin {
                 "taa" => settings.taa = false,
                 _ => {}
             }
+        }
+        if asked() == Some(Tier::RayTraced) && tier != Tier::RayTraced {
+            eprintln!("this graphics card can't trace light: {} quality instead", tier.name());
         }
         match &gpu {
             Some(g) => info!("{} ({:?}, {}): {} quality", g.name, g.device, g.backend, tier.name()),
@@ -517,11 +578,20 @@ mod plugin {
                     // which is steadier than tracing blurry reflections on screen
                     c.try_insert(ScreenSpaceReflections { max_perceptual_roughness: 0.35..0.45, edge_fadeout: 0.0..0.08, ..default() });
                 }
+                if s.ray_traced {
+                    // the tracing writes its light straight into the picture; the sky's light comes
+                    // from the same cube as the other qualities
+                    c.try_insert((SolariLighting { restir: !std::env::var("EZA_EFFECTS_OFF").unwrap_or_default().contains("restir"), ..default() }, CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING)));
+                    // with light found honestly, a room lit through a window is far darker than
+                    // the sunlit floor in it, as it is to a camera: the picture adapts to what's
+                    // in view the way an eye does
+                    c.try_insert(AutoExposure::default());
+                }
             } else {
-                c.remove::<(Hdr, Bloom, EnvironmentMapLight, AmbientLight)>();
+                c.remove::<(Hdr, Bloom, EnvironmentMapLight, AmbientLight, SolariLighting, AutoExposure, CameraMainTextureUsages)>();
                 c.remove::<(TemporalAntiAliasing, TemporalJitter, MipBias, ShadowFilteringMethod, MotionVectorPrepass)>();
                 c.remove::<(ScreenSpaceAmbientOcclusion, NormalPrepass, ScreenSpaceReflections)>();
-                if s.ssr {
+                if s.ssr || s.ray_traced {
                     // everything solid is drawn deferred, so the camera still needs that pass
                     // and can't smooth edges with samples: a quick blur of them instead
                     c.try_insert((DepthPrepass, DeferredPrepass, Fxaa::default()));
@@ -538,7 +608,7 @@ mod plugin {
     fn match_msaa(
         quality: Res<Quality>,
         mut cams: Query<(Option<&Effects>, &mut Msaa)>,
-        others: Query<(Entity, Has<Hdr>), (With<Camera>, Without<Camera3d>)>,
+        others: Query<(Entity, Has<Hdr>, Option<&CameraMainTextureUsages>), (With<Camera>, Without<Camera3d>)>,
         mut commands: Commands,
     ) {
         let s = &quality.settings;
@@ -546,7 +616,7 @@ mod plugin {
         let effects = lead.unwrap_or(true);
         // with no 3D camera, 2D ones are left as they are
         let hdr = lead == Some(true);
-        let want = if (effects && s.taa) || s.ssr {
+        let want = if (effects && s.taa) || s.ssr || s.ray_traced {
             Msaa::Off
         } else {
             match s.msaa {
@@ -561,7 +631,7 @@ mod plugin {
                 *m = want;
             }
         }
-        for (e, has) in &others {
+        for (e, has, usage) in &others {
             if has != hdr {
                 if hdr {
                     commands.entity(e).try_insert(Hdr);
@@ -569,7 +639,97 @@ mod plugin {
                     commands.entity(e).remove::<Hdr>();
                 }
             }
+            // traced light is written into the picture as storage, which the 3D camera's picture
+            // allows; these share it, so they ask the same of it. Only a picture with room for
+            // bright light can be used that way, so it changes along with that
+            if s.ray_traced && lead.is_some() {
+                let want = if hdr { CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING) } else { CameraMainTextureUsages::default() };
+                if usage.map_or(CameraMainTextureUsages::default().0, |u| u.0) != want.0 {
+                    commands.entity(e).try_insert(want);
+                }
+            }
         }
+    }
+
+    /// Everything solid is traced as well as drawn, once its mesh is in the form tracing needs.
+    /// Glass is left out, so light comes in through windows, and so is the sun's disc, which isn't
+    /// really there.
+    #[allow(clippy::type_complexity)]
+    fn traced_meshes(
+        mut commands: Commands,
+        quality: Res<Quality>,
+        mut meshes: ResMut<Assets<Mesh>>,
+        mats: Res<Assets<StandardMaterial>>,
+        things: Query<
+            (Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&RaytracingMesh3d>),
+            (Without<SunDisc>, Or<(Changed<Mesh3d>, Changed<MeshMaterial3d<StandardMaterial>>, Without<Traced>)>),
+        >,
+        mut ready: Local<HashSet<AssetId<Mesh>>>,
+        mut unfit: Local<HashSet<AssetId<Mesh>>>,
+    ) {
+        if !quality.settings.ray_traced {
+            return;
+        }
+        for (e, mesh, mat, traced) in &things {
+            let Some(m) = mats.get(&mat.0) else { continue };
+            let solid = matches!(m.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
+            let id = mesh.0.id();
+            if solid && !ready.contains(&id) && !unfit.contains(&id) {
+                let Some(mut asset) = meshes.get_mut(&mesh.0) else { continue };
+                if traceable(&mut asset) {
+                    ready.insert(id);
+                } else {
+                    unfit.insert(id);
+                }
+            }
+            let want = solid && ready.contains(&id);
+            let mut c = commands.entity(e);
+            match (want, traced) {
+                (true, Some(t)) if t.0 == mesh.0 => {}
+                (true, _) => {
+                    c.try_insert(RaytracingMesh3d(mesh.0.clone()));
+                }
+                (false, Some(_)) => {
+                    c.remove::<RaytracingMesh3d>();
+                }
+                (false, None) => {}
+            }
+            c.try_insert(Traced);
+        }
+    }
+
+    /// Something that has been looked at for tracing, whether or not it is traced.
+    #[derive(Component)]
+    struct Traced;
+
+    /// Puts a mesh in the form tracing needs, if it can be: triangles, numbered with 32 bits, with
+    /// positions, normals, texture coordinates and tangents and nothing else.
+    fn traceable(mesh: &mut Mesh) -> bool {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList || mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_none() {
+            return false;
+        }
+        if mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_none() {
+            let n = mesh.count_vertices();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, VertexAttributeValues::Float32x2(vec![[0.0, 0.0]; n]));
+        }
+        let wanted = [Mesh::ATTRIBUTE_POSITION.id, Mesh::ATTRIBUTE_NORMAL.id, Mesh::ATTRIBUTE_UV_0.id, Mesh::ATTRIBUTE_TANGENT.id];
+        let extra: Vec<_> = mesh.attributes().map(|(a, _)| a.id).filter(|id| !wanted.contains(id)).collect();
+        for id in extra {
+            mesh.remove_attribute(id);
+        }
+        if mesh.attribute(Mesh::ATTRIBUTE_TANGENT).is_none() && mesh.generate_tangents().is_err() {
+            return false;
+        }
+        let wide = match mesh.indices() {
+            Some(Indices::U32(_)) => None,
+            Some(Indices::U16(v)) => Some(v.iter().map(|&i| i as u32).collect()),
+            None => Some((0..mesh.count_vertices() as u32).collect()),
+        };
+        if let Some(v) = wide {
+            mesh.insert_indices(Indices::U32(v));
+        }
+        mesh.enable_raytracing = true;
+        true
     }
 
     /// The light from round about follows the sky's color and the ambient light, whoever sets them.
@@ -612,6 +772,10 @@ mod plugin {
 
     fn sun_cascades(mut commands: Commands, quality: Res<Quality>, mut suns: Query<(Entity, &mut DirectionalLight), Added<DirectionalLight>>) {
         for (e, mut light) in &mut suns {
+            if quality.settings.ray_traced {
+                // the traced light finds its own shadows
+                light.shadow_maps_enabled = false;
+            }
             commands.entity(e).try_insert(CascadeShadowConfigBuilder { num_cascades: quality.settings.sun_cascades, ..default() }.build());
             if quality.settings.soft_shadows {
                 light.soft_shadow_size = Some(SUN_SOFTNESS);
@@ -673,15 +837,23 @@ mod plugin {
 
     /// How bright a lamp's bulb looks, from its light: kept within what glows nicely rather than
     /// what a real bulb that size would be, which would wash the picture out.
-    fn bulb_glow(light: &PointLight) -> LinearRgba {
+    ///
+    /// When light is traced, the lamp's own light isn't drawn: the bulb is the light, as bright
+    /// as it takes to give out the lamp's light.
+    fn bulb_glow(light: &PointLight, traced: bool) -> LinearRgba {
         let c = light.color.to_linear();
-        let k = (light.intensity / 300_000.0).sqrt().clamp(0.05, 3.0) * 60_000.0;
+        let k = if traced {
+            bulb_brightness(light.intensity, BULB / 2.0)
+        } else {
+            (light.intensity / 300_000.0).sqrt().clamp(0.05, 3.0) * 60_000.0
+        };
         LinearRgba::rgb(c.red * k, c.green * k, c.blue * k)
     }
 
     /// Each lamp shows as a small glowing bulb, so it has something to glow round. The bulb lets
     /// its own lamp's light through.
     fn lamp_bulbs(
+        quality: Res<Quality>,
         mut commands: Commands,
         mut meshes: ResMut<Assets<Mesh>>,
         mut mats: ResMut<Assets<StandardMaterial>>,
@@ -690,7 +862,7 @@ mod plugin {
         mut mesh: Local<Option<Handle<Mesh>>>,
     ) {
         for (e, light, kids) in &lamps {
-            let glow = bulb_glow(light);
+            let glow = bulb_glow(light, quality.settings.ray_traced);
             match kids.and_then(|k| k.iter().find_map(|c| bulbs.get(c).ok())) {
                 Some(m) => {
                     if mats.get(&m.0).is_some_and(|mat| mat.emissive != glow) {
@@ -780,11 +952,45 @@ mod tests {
         assert_eq!(Device::from_name("something new"), Device::Unknown);
         assert_eq!(Tier::from_name(" High "), Some(Tier::High));
         assert_eq!(Tier::from_name("ultra"), None);
+        assert_eq!(Tier::from_name("RayTraced"), Some(Tier::RayTraced));
+    }
+
+    #[test]
+    fn blocks_even_out_grain() {
+        // a checkerboard of black and white averages to grey, a flat picture stays as it is
+        let size = (4, 4);
+        let checker: Vec<u8> = (0..16).flat_map(|i| { let v = if (i % 4 + i / 4) % 2 == 0 { 0 } else { 200 }; [v, v, v, 255] }).collect();
+        let (small, s) = blocks(&checker, size, 2);
+        assert_eq!(s, (2, 2));
+        assert!(small.chunks(4).all(|p| p == [100, 100, 100, 255]));
+        let flat = vec![7u8; 64];
+        assert_eq!(blocks(&flat, size, 1).0, flat);
+    }
+
+    #[test]
+    fn traced_light_only_where_the_card_can() {
+        let mut g = gpu(Device::Discrete, 16384);
+        // never picked unasked, even on a card that could
+        g.ray_tracing = true;
+        assert_eq!(pick(&g, None), Tier::High);
+        assert_eq!(pick(&g, Some(Tier::RayTraced)), Tier::RayTraced);
+        g.ray_tracing = false;
+        assert_eq!(pick(&g, Some(Tier::RayTraced)), Tier::High);
+    }
+
+    #[test]
+    fn a_bulb_gives_out_its_lamps_light() {
+        // a ball glowing evenly gives out pi times its brightness from each bit of its surface
+        let (lumens, r) = (800.0, 0.06);
+        let given = bulb_brightness(lumens, r) * std::f32::consts::PI * 4.0 * std::f32::consts::PI * r * r;
+        assert!((given - lumens).abs() < 0.01);
+        assert!(bulb_brightness(800.0, 0.03) > bulb_brightness(800.0, 0.06));
     }
 
     #[test]
     fn better_quality_never_draws_less() {
         let tiers = [Tier::Low, Tier::Medium, Tier::High].map(settings);
+        assert!(tiers.iter().all(|s| !s.ray_traced) && settings(Tier::RayTraced).ray_traced);
         for w in tiers.windows(2) {
             assert!(w[0].msaa <= w[1].msaa && w[0].sun_shadow <= w[1].sun_shadow && w[0].lamp_shadow <= w[1].lamp_shadow && w[0].shadow_lamps <= w[1].shadow_lamps);
         }

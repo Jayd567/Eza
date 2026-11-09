@@ -2654,6 +2654,10 @@ What each quality adds:
 
 Lamps show as small glowing bulbs, and on a clear day the sun shows in the sky (dimly through cloud, not at all in rain, snow or fog). Reflections need a wall's **Roughness** low, about 0.4 or less, or **Metal** up; rougher walls show the sky's light softly instead. A game's first moment is drawn without some of these while the graphics card gets ready for them.
 
+#### Ray-traced light
+
+On a graphics card that can trace rays (NVIDIA RTX 20 series or newer, AMD RX 6000 or newer, recent Intel Arc), set `EZA_QUALITY=raytraced` to light the scene by tracing light the way it really travels. Sunlight coming through a window lands on the floor and bounces from there onto the walls and ceiling, colored by what it bounced off. Rooms are lit only by what reaches them, so corners and the far side of a room darken by themselves, with no separate shadow or corner-darkening effects. Lamps light the room through their glowing bulbs. Because a room lit this way can be far darker than a sunlit floor, the picture's brightness adapts to what's in view, the way your eyes do, over a second or so. Glass is left out of the tracing so light comes through windows. Ray-traced light is never picked by itself: on a card that can't trace rays you get **high** quality instead, and Eza says so. Fog doesn't show yet in this mode.
+
 To see why something looks the way it does, press **F3** in a game or the editor. It steps through views of what makes up the picture, named in the top corner: **Lighting only** (every surface plain grey), **Base color**, **Normals** (which way surfaces face, as colors), **Roughness** and **Metal** (black for 0, white for 1), **Depth** (darker is nearer), **Direct light only** (the sun, moon and lamps, without the sky's light) and **Sky light only**. **Shift+F3** goes back a view, and once round brings the ordinary picture back. To start in a view, set `EZA_VIEW` to `light`, `color`, `normals`, `roughness`, `metal`, `depth`, `direct` or `sky`.
 
 ### Checking a level before you share it
