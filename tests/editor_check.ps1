@@ -152,7 +152,25 @@ try {
         Write-Host "Hotspots: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 8. flipping between the views over and over doesn't stall
+    # 8. the knife: cutting shapes through walls with lines, a lasso round a corner and presets
+    Copy-Item -Recurse (Join-Path $PSScriptRoot "editor\knife") (Join-Path $work "knife")
+    $env:EZA_EDIT_DRIVE = "knife"
+    $knife = & $Eza edit (Join-Path $work "knife\knife.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\knife.expected")
+    $diff = Compare-Object $expected $knife
+    if ($diff) {
+        $failed = $true
+        Write-Host "Knife: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Knife: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 9. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS

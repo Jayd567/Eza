@@ -1,0 +1,15 @@
+﻿knife: Knife - Line / tool knife true
+four corners: Cutting - 4 corners / 1.50 x 1.50 m
+line cut: wall 4 2.00,0.50 to 3.50,2.00 / Cut through 1 wall / undo steps 1
+two corners: Cutting - 2 corners
+one taken back: Cutting - 1 corner
+let go: Knife - Line / cuts 1
+lasso: wall 4 2.00,0.50 to 3.50,2.00 | wall 4 6.80,1.00 to 8.12,2.20 | wall 5 -0.13,1.00 to 1.20,2.20 / Cut through 2 walls
+stamped: 19 corners / Arched Doorway cut
+kept: Saved the shape as Shape 1 / presets 6 / in the file ["Shape 1"]
+a built-in one: Arched Doorway is one of the editor's own shapes
+deleted: Deleted Shape 1 / presets 5 / in the file 0
+picked: a cut in wall 4 with 4 corners
+deleted it: cuts 3
+undone: cuts 4
+in the hierarchy: Cut 7 (Wall 4), Cut 8 (Wall 4), Cut 9 (Wall 5), Cut 10 (Wall 4)

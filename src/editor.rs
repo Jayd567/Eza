@@ -3,7 +3,7 @@
 //! Nothing is rebuilt. Walls are unit cubes, so moving a wall only changes its transform; plain
 //! walls share one, and a wall with a texture has its own copy that differs only in how the
 //! texture lies on it.
-use crate::engine::{clickable, missing_image, set_box_uvs, surface_image};
+use crate::engine::{clickable, cut_wall_mesh, missing_image, set_box_uvs, surface_image};
 use crate::history::{self, Found, Rescue};
 use crate::level::*;
 use crate::texture::{self, Decoded};
@@ -66,6 +66,16 @@ const OPENING_STEP: f64 = 0.05;
 /// doors in the 2D plan, and windows
 const DOOR_COLOR: Color = Color::srgb(0.95, 0.6, 0.35);
 const WINDOW_COLOR: Color = Color::srgb(0.45, 0.8, 1.0);
+/// How close in pixels to the knife's first corner a click must be to close its outline.
+const KNIFE_CLOSE: f32 = 10.0;
+/// How far the pointer moves, in pixels, before the lasso takes another point.
+const LASSO_STEP: f32 = 5.0;
+/// With snapping on, the knife's corners and shapes go in steps of this many meters on the wall.
+const KNIFE_STEP: f64 = 0.05;
+/// Shapes cut with the knife, in the 2D plan, and the knife's outline as it's drawn.
+const CUT_COLOR: Color = Color::srgb(0.78, 0.55, 1.0);
+/// How many shapes the knife's panel can list.
+const MAX_PRESETS: usize = 16;
 /// How many problems the panel lists at once.
 const ISSUE_ROWS: usize = 8;
 const TILE_STEP: f64 = 0.25;
@@ -148,10 +158,119 @@ enum Tool {
     Draw,
     Door,
     Window,
+    Knife,
     Lamp,
     Floor,
     Ceiling,
     Select,
+}
+
+/// How the knife draws a shape: round it freehand, or a straight line from corner to corner.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum KnifeMode {
+    Lasso,
+    Line,
+}
+
+/// A shape the knife cuts with one click: its outline in meters across from its middle, and up
+/// from the ground.
+#[derive(Clone, PartialEq, Debug)]
+struct Preset {
+    name: String,
+    points: Vec<P>,
+    /// one of the editor's own, which can't be deleted
+    built_in: bool,
+}
+
+/// The knife: cuts shapes right through walls, in 3D.
+struct Knife {
+    mode: KnifeMode,
+    /// the outline being drawn: points on the faces of walls, and the wall each is on
+    points: Vec<(Vec3, u64)>,
+    /// the lasso is being dragged round
+    drawing: bool,
+    /// the shape a click cuts, if one's picked, by its place in `presets`
+    preset: Option<usize>,
+    presets: Vec<Preset>,
+    /// where the pointer is on a wall, and which wall
+    aim: Option<(Vec3, u64)>,
+}
+
+/// The shapes the knife always has.
+fn built_in_presets() -> Vec<Preset> {
+    use std::f64::consts::PI;
+    let rect = |w: f64, y0: f64, y1: f64| vec![[-w / 2.0, y0], [w / 2.0, y0], [w / 2.0, y1], [-w / 2.0, y1]];
+    // part of a circle, from one angle to another
+    let arc = |n: usize, r: f64, middle: f64, from: f64, to: f64| -> Vec<P> {
+        (0..=n).map(|i| {
+            let a = from + (to - from) * i as f64 / n as f64;
+            [r * a.cos(), middle + r * a.sin()]
+        }).collect()
+    };
+    let arched = |w: f64, sill: f64, top: f64| {
+        let r = w / 2.0;
+        let mut out = vec![[-r, sill], [r, sill]];
+        out.extend(arc(16, r, top - r, 0.0, PI));
+        out
+    };
+    let mut round = arc(32, 0.45, 1.5, 0.0, 2.0 * PI);
+    round.pop();
+    let shape = |name: &str, points: Vec<P>| Preset { name: name.to_string(), points, built_in: true };
+    vec![
+        shape("Doorway", rect(DOOR_WIDTH, 0.0, DOOR_HEIGHT)),
+        shape("Arched Doorway", arched(DOOR_WIDTH, 0.0, DOOR_HEIGHT + 0.1)),
+        shape("Window", rect(WINDOW_WIDTH, WINDOW_SILL, WINDOW_SILL + WINDOW_HEIGHT)),
+        shape("Arched Window", arched(1.0, WINDOW_SILL, WINDOW_SILL + 1.3)),
+        shape("Round Window", round),
+    ]
+}
+
+/// Where the shapes kept with the knife are: beside the level, for every level in its folder.
+fn presets_path(level: &Path) -> PathBuf {
+    level.parent().unwrap_or(Path::new("")).join("knife.presets")
+}
+
+/// The shapes kept with the knife. A missing or damaged file is none.
+fn read_presets(level: &Path) -> Vec<Preset> {
+    let Ok(text) = std::fs::read_to_string(presets_path(level)) else { return vec![] };
+    let Ok(crate::value::Value::Obj(doc)) = crate::json::from_json(&text) else { return vec![] };
+    let Some(crate::value::Value::List(list)) = doc.get("shapes") else { return vec![] };
+    let num = |v: &crate::value::Value| if let crate::value::Value::Num(n) = v { Some(*n) } else { None };
+    list.iter()
+        .filter_map(|v| {
+            let crate::value::Value::Obj(o) = v else { return None };
+            let Some(crate::value::Value::Str(name)) = o.get("name") else { return None };
+            let Some(crate::value::Value::List(pts)) = o.get("points") else { return None };
+            let points = pts
+                .iter()
+                .map(|p| match p {
+                    crate::value::Value::List(xy) if xy.len() == 2 => Some([num(&xy[0])?, num(&xy[1])?]),
+                    _ => None,
+                })
+                .collect::<Option<Vec<P>>>()?;
+            (points.len() >= 3).then(|| Preset { name: name.clone(), points, built_in: false })
+        })
+        .collect()
+}
+
+/// Keeps the shapes saved with the knife beside the level.
+fn write_presets(level: &Path, presets: &[Preset]) -> Result<(), String> {
+    use crate::value::{Obj, Value};
+    let shapes = presets.iter().filter(|p| !p.built_in).map(|p| {
+        let mut o = Obj::new("dict");
+        o.set("name", Value::Str(p.name.clone()));
+        o.set("points", Value::list(p.points.iter().map(|q| Value::list(vec![Value::Num(q[0]), Value::Num(q[1])])).collect()));
+        Value::obj(o)
+    });
+    let mut doc = Obj::new("dict");
+    doc.set("eza_knife", Value::Num(1.0));
+    doc.set("shapes", Value::list(shapes.collect()));
+    write_safely(&presets_path(level), &crate::json::to_json(&Value::obj(doc))?)
+}
+
+/// The smallest box round an outline: its lowest corner, then its highest.
+fn bounds_of(points: &[P]) -> (P, P) {
+    points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -308,6 +427,10 @@ struct Ed {
     fake_pointer: Option<Vec2>,
     /// the hotspots being marked on a texture, while their panel is open
     marking: Option<Marking>,
+    knife: Knife,
+    /// the selected cut shape, and the one under the pointer
+    cut: Option<u64>,
+    cut_hover: Option<u64>,
 }
 
 /// Marking hotspots on a texture: rectangles on its picture that faces snap to.
@@ -402,6 +525,9 @@ impl Ed {
         if self.opening.is_some_and(|id| !self.doc.openings.contains_key(&id) || !self.picks(Group::Openings) || !self.picks(Group::Walls)) {
             self.opening = None;
         }
+        if self.cut.is_some_and(|id| !self.doc.cuts.contains_key(&id) || !self.picks(Group::Openings) || !self.picks(Group::Walls)) {
+            self.cut = None;
+        }
     }
 
     /// Whether a group is in sight.
@@ -453,7 +579,128 @@ impl Ed {
 
     /// Selects one thing, or nothing: a wall, a lamp or a floor.
     fn select(&mut self, wall: Option<u64>, lamp: Option<u64>, floor: Option<u64>) {
-        (self.selected, self.lamp, self.floor, self.opening) = (wall, lamp, floor, None);
+        (self.selected, self.lamp, self.floor, self.opening, self.cut) = (wall, lamp, floor, None, None);
+    }
+
+    /// Selects a shape cut with the knife, and nothing else.
+    fn select_cut(&mut self, id: Option<u64>) {
+        self.select(None, None, None);
+        self.cut = id;
+    }
+
+    /// Brings a cut shape into the middle of the view.
+    fn frame_cut(&mut self, id: u64) {
+        let Some(c) = self.doc.cuts.get(&id) else { return };
+        let (lo, hi) = bounds_of(&c.points);
+        let Some(middle) = wall_spot(self, c.wall, (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, 0.0) else { return };
+        match self.view {
+            View::Top => self.top_center = Vec2::new(middle.x, middle.z),
+            View::Walk => {
+                let ahead = Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+                self.eye = middle - ahead * 5.0;
+            }
+        }
+        self.relight();
+    }
+
+    /// Lets go of the knife's outline without cutting anything.
+    fn drop_knife(&mut self) {
+        if !self.knife.points.is_empty() || self.knife.drawing {
+            self.knife.points.clear();
+            self.knife.drawing = false;
+            self.relight();
+        }
+    }
+
+    /// Cuts the knife's outline right through the walls it was drawn on, as one undo step. Each
+    /// wall gets the whole outline as it lies on that wall, so a shape drawn round a corner cuts
+    /// both walls.
+    fn finish_knife(&mut self) {
+        let points = std::mem::take(&mut self.knife.points);
+        self.knife.drawing = false;
+        self.relight();
+        if points.len() < 3 {
+            self.message = "A cut needs at least three corners".to_string();
+            return;
+        }
+        // a lasso cuts the walls a fair share of it was drawn on, so slipping onto the wall
+        // behind for a moment doesn't cut that one too
+        let mut count: BTreeMap<u64, usize> = BTreeMap::new();
+        for (_, w) in &points {
+            *count.entry(*w).or_default() += 1;
+        }
+        let need = if self.knife.mode == KnifeMode::Lasso { (points.len() / 7).clamp(1, 3) } else { 1 };
+        let walls: Vec<u64> = count.iter().filter(|(_, n)| **n >= need).map(|(w, _)| *w).collect();
+        let mut made = vec![];
+        let boxes = self.boxes.clone();
+        self.edit(|doc| {
+            for w in &walls {
+                let (Some(b), Some((a, _))) = (boxes.get(w), doc.ends(*w)) else { continue };
+                let d = wall_direction(b);
+                let bottom = b.center[1] - b.size[1] / 2.0;
+                let mut outline: Vec<P> = points.iter().map(|(p, _)| [(p.x as f64 - a[0]) * d[0] + (p.z as f64 - a[1]) * d[1], p.y as f64 - bottom]).collect();
+                outline.dedup_by(|x, y| (x[0] - y[0]).hypot(x[1] - y[1]) < 0.005);
+                if let Some(id) = doc.add_cut(*w, outline) {
+                    made.push(id);
+                }
+            }
+        });
+        self.select_cut(made.last().copied());
+        self.message = match made.len() {
+            0 => "That shape doesn't cut any wall".to_string(),
+            1 => "Cut through 1 wall".to_string(),
+            n => format!("Cut through {} walls", n),
+        };
+    }
+
+    /// Cuts the knife's picked shape through a wall, its middle where the pointer is on it.
+    fn stamp(&mut self, wall: u64, at: Vec3, snap: bool) {
+        let Some(shape) = self.knife.preset.and_then(|i| self.knife.presets.get(i)).cloned() else { return };
+        let (Some(b), Some((a, _))) = (self.boxes.get(&wall).copied(), self.doc.ends(wall)) else { return };
+        let d = wall_direction(&b);
+        let along = (at.x as f64 - a[0]) * d[0] + (at.z as f64 - a[1]) * d[1];
+        let along = if snap { step(along, KNIFE_STEP) } else { along };
+        let outline: Vec<P> = shape.points.iter().map(|q| [along + q[0], q[1]]).collect();
+        let mut made = None;
+        self.edit(|doc| made = doc.add_cut(wall, outline));
+        self.select_cut(made);
+        self.message = match made {
+            Some(_) => format!("{} cut", shape.name),
+            None => format!("{} doesn't fit on this wall", shape.name),
+        };
+    }
+
+    /// Keeps the selected cut's shape with the knife, to cut again with a click.
+    fn save_preset(&mut self) {
+        let Some(c) = self.cut.and_then(|id| self.doc.cuts.get(&id)) else { return };
+        if self.knife.presets.len() >= MAX_PRESETS {
+            self.message = format!("The knife keeps up to {} shapes: delete one first", MAX_PRESETS);
+            return;
+        }
+        let (lo, hi) = bounds_of(&c.points);
+        let middle = (lo[0] + hi[0]) / 2.0;
+        let points = c.points.iter().map(|p| [p[0] - middle, p[1]]).collect();
+        let name = (1..).map(|n| format!("Shape {}", n)).find(|n| !self.knife.presets.iter().any(|p| p.name == *n)).unwrap_or_default();
+        self.knife.presets.push(Preset { name: name.clone(), points, built_in: false });
+        self.message = match write_presets(&self.path, &self.knife.presets) {
+            Ok(()) => format!("Saved the shape as {}", name),
+            Err(why) => format!("{} is kept until the editor closes, but couldn't be saved: {}", name, why),
+        };
+    }
+
+    /// Takes the picked shape away from the knife.
+    fn delete_preset(&mut self) {
+        let Some(i) = self.knife.preset.filter(|i| *i < self.knife.presets.len()) else { return };
+        if self.knife.presets[i].built_in {
+            self.message = format!("{} is one of the editor's own shapes", self.knife.presets[i].name);
+            return;
+        }
+        let gone = self.knife.presets.remove(i);
+        self.knife.preset = None;
+        self.message = match write_presets(&self.path, &self.knife.presets) {
+            Ok(()) => format!("Deleted {}", gone.name),
+            Err(why) => format!("Couldn't save the shapes: {}", why),
+        };
     }
 
     /// Selects a door or window, and nothing else.
@@ -969,6 +1216,14 @@ enum Btn {
     Weather(i8),
     Door,
     Window,
+    Knife,
+    /// the knife draws with a lasso (false) or straight lines (true)
+    KnifeMode(bool),
+    /// one of the knife's shapes, by its place in the list
+    Preset(usize),
+    SavePreset,
+    DeletePreset,
+    DeleteCut,
     OpeningWidth(i8),
     OpeningHeight(i8),
     OpeningSill(i8),
@@ -1006,6 +1261,10 @@ enum Field {
     OpeningHeight,
     OpeningSill,
     OpeningAlong,
+    CutWall,
+    CutSize,
+    CutCorners,
+    PresetName(usize),
     Time,
     Weather,
     FlipLabel,
@@ -1029,6 +1288,9 @@ enum Show {
     FloorSelected,
     FloorTextured,
     OpeningSelected,
+    CutSelected,
+    KnifeTool,
+    Preset(usize),
     NothingSelected,
     Textured,
     Problems,
@@ -1087,6 +1349,8 @@ enum Item {
     Floor(u64),
     Openings,
     Opening(u64),
+    /// a shape cut with the knife
+    Cut(u64),
     /// a group of joined walls, known by its lowest wall
     Part(u64),
     Wall(u64),
@@ -1143,7 +1407,7 @@ fn group_in(ed: &Ed, item: Item) -> Option<Group> {
     match item {
         Item::Part(_) | Item::Wall(_) => Some(Group::Walls),
         Item::Lamp(_) => Some(Group::Lamps),
-        Item::Opening(_) => Some(Group::Openings),
+        Item::Opening(_) | Item::Cut(_) => Some(Group::Openings),
         Item::Floor(id) => ed.doc.floors.get(&id).map(Group::of_floor),
         other => group_of(other),
     }
@@ -1196,6 +1460,7 @@ pub fn run(file: &str) -> i32 {
         }
     };
     let set = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Settings::default, |t| Settings::from_text(&t));
+    let knife = Knife { mode: KnifeMode::Lasso, points: vec![], drawing: false, preset: None, presets: built_in_presets().into_iter().chain(read_presets(&path)).collect(), aim: None };
     let ed = Ed {
         saved,
         disk: None,
@@ -1254,6 +1519,9 @@ pub fn run(file: &str) -> i32 {
         eye_placed: false,
         fake_pointer: None,
         marking: None,
+        knife,
+        cut: None,
+        cut_hover: None,
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -1364,6 +1632,7 @@ fn setup(
             button(p, &fonts, Btn::Draw, "Draw Wall", None);
             button(p, &fonts, Btn::Door, "Door", None);
             button(p, &fonts, Btn::Window, "Window", None);
+            button(p, &fonts, Btn::Knife, "Knife", None);
             button(p, &fonts, Btn::Lamp, "Lamp", None);
             button(p, &fonts, Btn::Floor, "Floor", None);
             button(p, &fonts, Btn::Ceiling, "Ceiling", None);
@@ -1526,6 +1795,39 @@ fn setup(
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
                                 button(r, &fonts, Btn::Glass, "Glass", None);
                                 button(r, &fonts, Btn::DeleteOpening, "Delete Opening", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::CutSelected))
+                        .with_children(|w| {
+                            section(w, &fonts, "Cut");
+                            property(w, &fonts, "Wall", Field::CutWall, None);
+                            property(w, &fonts, "Size", Field::CutSize, None);
+                            property(w, &fonts, "Corners", Field::CutCorners, None);
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::SavePreset, "Save as Preset", None);
+                                button(r, &fonts, Btn::DeleteCut, "Delete Cut", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::KnifeTool))
+                        .with_children(|w| {
+                            section(w, &fonts, "Knife");
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), padding: UiRect::left(Val::Px(PAD_X)), ..default() }).with_children(|r| {
+                                r.spawn(Node { width: Val::Px(LABEL_WIDTH - PAD_X), ..default() }).with_children(|l| {
+                                    l.spawn((Text::new("Draw"), fonts.inter(), TextColor(TEXT)));
+                                });
+                                button(r, &fonts, Btn::KnifeMode(false), "Lasso", None);
+                                button(r, &fonts, Btn::KnifeMode(true), "Line", None);
+                            });
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), ..default() }).with_children(|r| {
+                                r.spawn((Text::new("Presets"), fonts.inter(), TextColor(TEXT)));
+                            });
+                            for i in 0..MAX_PRESETS {
+                                w.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::Preset(i))).with_children(|r| {
+                                    button(r, &fonts, Btn::Preset(i), "", Some(Field::PresetName(i)));
+                                });
+                            }
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::DeletePreset, "Delete Preset", None);
                             });
                         });
                     section(c, &fonts, "Level");
@@ -1767,6 +2069,23 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             Btn::Lamp => ed.tool = Tool::Lamp,
             Btn::Door => ed.tool = Tool::Door,
             Btn::Window => ed.tool = Tool::Window,
+            Btn::Knife => ed.tool = Tool::Knife,
+            Btn::KnifeMode(line) => {
+                ed.knife.mode = if line { KnifeMode::Line } else { KnifeMode::Lasso };
+                ed.knife.preset = None;
+                ed.drop_knife();
+            }
+            Btn::Preset(i) => {
+                ed.knife.preset = if ed.knife.preset == Some(i) { None } else { Some(i) };
+                ed.drop_knife();
+            }
+            Btn::SavePreset => ed.save_preset(),
+            Btn::DeletePreset => ed.delete_preset(),
+            Btn::DeleteCut => {
+                if let Some(id) = ed.cut {
+                    ed.edit(|doc| doc.delete_cut(id));
+                }
+            }
             Btn::OpeningWidth(d) => ed.change_opening(|o| o.width = step(o.width + d as f64 * OPENING_STEP, OPENING_STEP)),
             Btn::OpeningHeight(d) => ed.change_opening(|o| o.height = step(o.height + d as f64 * OPENING_STEP, OPENING_STEP)),
             Btn::OpeningSill(d) => ed.change_opening(|o| o.sill = step(o.sill + d as f64 * OPENING_STEP, OPENING_STEP).max(0.0)),
@@ -1890,6 +2209,22 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         }
         return;
     }
+    if input.just_pressed(KeyCode::KeyK) && !ctrl && !ed.dragging() {
+        ed.tool = Tool::Knife;
+    }
+    // while the knife's outline is being drawn, Enter cuts it, Backspace takes the last corner
+    // back and Esc lets go of it
+    if ed.tool == Tool::Knife && !ed.knife.points.is_empty() {
+        if input.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) && !ed.knife.drawing {
+            ed.finish_knife();
+        } else if input.any_just_pressed([KeyCode::Backspace, KeyCode::Delete]) && !ed.knife.drawing {
+            ed.knife.points.pop();
+            ed.relight();
+        } else if input.just_pressed(KeyCode::Escape) {
+            ed.drop_knife();
+        }
+        return;
+    }
     if input.just_pressed(KeyCode::Tab) {
         ed.flip();
     }
@@ -1919,6 +2254,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         if let Some(id) = ed.opening {
             ed.frame_opening(id);
         }
+        if let Some(id) = ed.cut {
+            ed.frame_cut(id);
+        }
     }
     if input.just_pressed(KeyCode::Escape) {
         if ed.dragging() {
@@ -1942,6 +2280,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
         }
         if let Some(id) = ed.opening {
             ed.edit(|doc| doc.delete_opening(id));
+        }
+        if let Some(id) = ed.cut {
+            ed.edit(|doc| doc.delete_cut(id));
         }
     }
 }
@@ -2147,6 +2488,36 @@ fn mouse(
         View::Top => ((GUIDE_PIXELS * per_pixel) as f64).min(GUIDE_MAX),
         View::Walk => GUIDE_3D,
     });
+
+    // the knife, in 3D: where on a wall it's aimed, and the lasso following the pointer while
+    // the button's held
+    if ed.tool != Tool::Knife || ed.view != View::Walk {
+        ed.drop_knife();
+        if ed.knife.aim.take().is_some() {
+            ed.relight();
+        }
+    } else {
+        let line = ed.knife.mode == KnifeMode::Line && ed.knife.preset.is_none();
+        let straight = line && input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let aim = ray.filter(|_| in_view && !buttons.pressed(MouseButton::Right)).and_then(|r| knife_point(ed, r, rules.grid && line, straight));
+        if aim != ed.knife.aim {
+            ed.knife.aim = aim;
+            ed.relight();
+        }
+        if ed.knife.drawing {
+            if buttons.pressed(MouseButton::Left) {
+                if let (Some((p, w)), Some(c)) = (aim, pointer) {
+                    let last = ed.knife.points.last().and_then(|(q, _)| cam.world_to_viewport(cam_at, *q).ok());
+                    if last.is_none_or(|l| l.distance(c) >= LASSO_STEP) {
+                        ed.knife.points.push((p, w));
+                        ed.relight();
+                    }
+                }
+            } else {
+                ed.finish_knife();
+            }
+        }
+    }
 
     // a drag in progress
     match ed.drag {
@@ -2371,10 +2742,16 @@ fn mouse(
                 .map(|x| x.0)
         });
         // a door or window comes before the wall it's in, except to the tools that make them
-        let making = matches!(ed.tool, Tool::Door | Tool::Window) || (ed.view == View::Top && ed.tool == Tool::Draw);
+        let making = matches!(ed.tool, Tool::Door | Tool::Window | Tool::Knife) || (ed.view == View::Top && ed.tool == Tool::Draw);
         let opening = spot.filter(|_| !painting && !making && part.is_none() && grip.is_none() && lamp.is_none() && ed.picks(Group::Openings) && ed.picks(Group::Walls)).and_then(|_| opening_under(ed, ground, ray, per_pixel));
-        let wall = if lamp.is_some() || opening.is_some() { None } else { wall };
-        let floor = if lamp.is_some() || opening.is_some() { None } else { floor };
+        // so does a shape cut in it, in 3D
+        let cut = spot.filter(|_| !painting && !making && ed.view == View::Walk && part.is_none() && grip.is_none() && lamp.is_none() && opening.is_none() && ed.picks(Group::Openings) && ed.picks(Group::Walls)).and_then(|_| cut_under(ed, ray));
+        let wall = if lamp.is_some() || opening.is_some() || cut.is_some() { None } else { wall };
+        let floor = if lamp.is_some() || opening.is_some() || cut.is_some() { None } else { floor };
+        if ed.cut_hover != cut {
+            ed.cut_hover = cut;
+            ed.relight();
+        }
         if ed.opening_hover != opening {
             ed.opening_hover = opening;
             ed.relight();
@@ -2412,8 +2789,10 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window) {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window | Tool::Knife) {
         SystemCursorIcon::Crosshair
+    } else if ed.cut_hover.is_some() {
+        SystemCursorIcon::Pointer
     } else if ed.hover.is_some() || ed.lamp_hover.is_some() || ed.opening_hover.is_some() {
         SystemCursorIcon::Move
     } else {
@@ -2421,6 +2800,44 @@ fn mouse(
     };
 
     if !buttons.just_pressed(MouseButton::Left) || !in_view || buttons.pressed(MouseButton::Right) || ed.dragging() {
+        return;
+    }
+
+    // the knife: a click cuts the picked shape, starts the lasso, or puts down a corner, and a
+    // click back on the first corner cuts the outline
+    if ed.tool == Tool::Knife {
+        if ed.view != View::Walk {
+            ed.message = "The knife cuts in 3D".to_string();
+            return;
+        }
+        if let Some(g) = [Group::Openings, Group::Walls].into_iter().find(|g| !ed.picks(*g)) {
+            ed.message = format!("{} are {}", group_title(g), if ed.shows(g) { "locked" } else { "hidden" });
+            return;
+        }
+        let Some((p, wall)) = ed.knife.aim else {
+            ed.message = "Click on a wall to cut it".to_string();
+            return;
+        };
+        if ed.knife.preset.is_some() {
+            ed.stamp(wall, p, rules.grid);
+            return;
+        }
+        ed.message.clear();
+        match ed.knife.mode {
+            KnifeMode::Lasso => {
+                ed.knife.points = vec![(p, wall)];
+                ed.knife.drawing = true;
+            }
+            KnifeMode::Line => {
+                let first = ed.knife.points.first().and_then(|(q, _)| cam.world_to_viewport(cam_at, *q).ok());
+                if ed.knife.points.len() >= 3 && first.zip(pointer).is_some_and(|(f, c)| f.distance(c) <= KNIFE_CLOSE) {
+                    ed.finish_knife();
+                } else {
+                    ed.knife.points.push((p, wall));
+                }
+            }
+        }
+        ed.relight();
         return;
     }
 
@@ -2495,6 +2912,13 @@ fn mouse(
             }
             None => ed.message = format!("Click on a wall to put a {} in it", name),
         }
+        return;
+    }
+
+    if let Some(id) = ed.cut_hover {
+        ed.select_cut(Some(id));
+        ed.message.clear();
+        ed.touch();
         return;
     }
 
@@ -2622,6 +3046,54 @@ fn wall_point(ed: &Ed, wall: u64, ground: Option<P>, ray: Option<Ray3d>) -> Opti
             Some([o[0] + d[0] * t, o[2] + d[2] * t])
         }
     }
+}
+
+/// A point on a wall's face: `along` it from its first corner, `up` from its bottom, and `side`
+/// meters out from its middle line.
+fn wall_spot(ed: &Ed, wall: u64, along: f64, up: f64, side: f64) -> Option<Vec3> {
+    let ((a, _), b) = (ed.doc.ends(wall)?, ed.boxes.get(&wall)?);
+    let d = wall_direction(b);
+    let n = [-d[1], d[0]];
+    let bottom = b.center[1] - b.size[1] / 2.0;
+    Some(Vec3::new((a[0] + d[0] * along + n[0] * side) as f32, (bottom + up) as f32, (a[1] + d[1] * along + n[1] * side) as f32))
+}
+
+/// Where a point is on a wall: along it from its first corner, up from its bottom, and out from
+/// its middle line.
+fn on_wall(ed: &Ed, wall: u64, p: Vec3) -> Option<[f64; 3]> {
+    let ((a, _), b) = (ed.doc.ends(wall)?, ed.boxes.get(&wall)?);
+    let d = wall_direction(b);
+    let rel = [p.x as f64 - a[0], p.z as f64 - a[1]];
+    Some([rel[0] * d[0] + rel[1] * d[1], p.y as f64 - (b.center[1] - b.size[1] / 2.0), rel[1] * d[0] - rel[0] * d[1]])
+}
+
+/// Where the knife is on a wall in sight, and which wall. With `snap`, the point goes in steps
+/// along the wall and up it; with `straight`, it stays level with or straight above the corner
+/// before, whichever it's nearer.
+fn knife_point(ed: &Ed, r: Ray3d, snap: bool, straight: bool) -> Option<(Vec3, u64)> {
+    let (o, d) = ([r.origin.x as f64, r.origin.y as f64, r.origin.z as f64], [r.direction.x as f64, r.direction.y as f64, r.direction.z as f64]);
+    let (wall, t) = wall_in_sight(ed, o, d)?;
+    let hit = Vec3::new((o[0] + d[0] * t) as f32, (o[1] + d[1] * t) as f32, (o[2] + d[2] * t) as f32);
+    let [mut along, mut up, side] = on_wall(ed, wall, hit)?;
+    if snap {
+        (along, up) = (step(along, KNIFE_STEP), step(up, KNIFE_STEP));
+    }
+    if let Some(before) = ed.knife.points.last().filter(|(_, w)| straight && *w == wall).and_then(|(q, _)| on_wall(ed, wall, *q)) {
+        if (along - before[0]).abs() > (up - before[1]).abs() {
+            up = before[1];
+        } else {
+            along = before[0];
+        }
+    }
+    Some((wall_spot(ed, wall, along, up, side)?, wall))
+}
+
+/// The shape cut in the wall under the pointer, in 3D.
+fn cut_under(ed: &Ed, ray: Option<Ray3d>) -> Option<u64> {
+    let r = ray?;
+    let (o, d) = ([r.origin.x as f64, r.origin.y as f64, r.origin.z as f64], [r.direction.x as f64, r.direction.y as f64, r.direction.z as f64]);
+    let (wall, t) = wall_in_sight(ed, o, d)?;
+    ed.doc.cut_hit(wall, ed.boxes.get(&wall)?, [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t])
 }
 
 /// The first wall in sight a ray meets, locked or not, with how far along the ray.
@@ -3013,10 +3485,13 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
             }
         }
     }
-    if folder(&mut out, Item::Openings, ed.doc.openings.len()) {
+    if folder(&mut out, Item::Openings, ed.doc.openings.len() + ed.doc.cuts.len()) {
         for (id, o) in &ed.doc.openings {
             let label = format!("{} {}", if o.kind == OpeningKind::Door { "Door" } else { "Window" }, id);
             out.push(TreeLine { depth: 2, item: Item::Opening(*id), label, detail: format!("Wall {}", o.wall), open: None });
+        }
+        for (id, c) in &ed.doc.cuts {
+            out.push(TreeLine { depth: 2, item: Item::Cut(*id), label: format!("Cut {}", id), detail: format!("Wall {}", c.wall), open: None });
         }
     }
     if folder(&mut out, Item::Lamps, ed.doc.lamps.len()) {
@@ -3034,6 +3509,7 @@ fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
         Item::Walls => ed.doc.walls.keys().copied().collect(),
         // a door or window lights up the wall it's in
         Item::Opening(id) => ed.doc.openings.get(&id).map_or(vec![], |o| vec![o.wall]),
+        Item::Cut(id) => ed.doc.cuts.get(&id).map_or(vec![], |c| vec![c.wall]),
         Item::Wall(id) => vec![id],
         Item::Part(first) => ed.groups.iter().find(|g| g[0] == first).cloned().unwrap_or_default(),
     }
@@ -3162,6 +3638,15 @@ fn hierarchy(
                     ed.frame_opening(id);
                 }
             }
+            Item::Cut(id) => {
+                ed.select_cut(Some(id));
+                *followed = None;
+                ed.tree_pick = None;
+                ed.tool = Tool::Select;
+                if double {
+                    ed.frame_cut(id);
+                }
+            }
             item => {
                 if !ed.tree_closed.remove(&item) {
                     ed.tree_closed.insert(item);
@@ -3199,6 +3684,7 @@ fn hierarchy(
         Item::Lamp(id) => ed.lamp == Some(id),
         Item::Floor(id) => ed.floor == Some(id),
         Item::Opening(id) => ed.opening == Some(id),
+        Item::Cut(id) => ed.cut == Some(id),
         other => ed.tree_pick == Some(other),
     };
     shown.resize(TREE_ROWS, String::new());
@@ -3255,7 +3741,7 @@ fn hierarchy(
                     Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
                     Item::Part(_) | Item::Walls | Item::Lamps | Item::Floors | Item::Ceilings | Item::Openings if line.open == Some(true) => icon::FOLDER_OPEN,
                     Item::Part(_) | Item::Walls | Item::Lamps | Item::Floors | Item::Ceilings | Item::Openings => icon::FOLDER,
-                    Item::Wall(_) | Item::Opening(_) => icon::CUBE,
+                    Item::Wall(_) | Item::Opening(_) | Item::Cut(_) => icon::CUBE,
                     Item::Lamp(_) => icon::LIGHTBULB,
                     Item::Floor(_) => icon::LAYER,
                 };
@@ -3320,9 +3806,17 @@ fn boxes_mesh(boxes: &[WallBox], layout: Option<&Layout>) -> Mesh {
     out.unwrap_or_else(|| Cuboid::new(0.0, 0.0, 0.0).into())
 }
 
-/// A wall's own mesh of the pieces round its doors and windows.
-fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &[WallBox], layout: Option<&Layout>) -> Handle<Mesh> {
-    let mesh = boxes_mesh(pieces, layout);
+/// A wall's own mesh of the pieces round its doors and windows, or of what's left of it round the
+/// shapes cut through it.
+fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &Pieces, b: &WallBox, layout: Option<&Layout>) -> Handle<Mesh> {
+    let mesh = match &pieces.strips {
+        Some(strips) => {
+            let (tile, fit, spots) = layout.map_or((DEFAULT_TILE, false, &[][..]), |l| (l.tile, l.fit, &l.spots[..]));
+            let at = Transform { scale: Vec3::ONE, ..box_transform(b) };
+            cut_wall_mesh(b, strips, tile, fit, spots).transformed_by(at)
+        }
+        None => boxes_mesh(&pieces.solid, layout),
+    };
     if let Some(h) = own.clone() {
         if let Some(mut m) = meshes.get_mut(&h) {
             *m = mesh;
@@ -3593,7 +4087,7 @@ fn sync_walls(
         let surface = held_here.as_ref().or(wall.surface.as_ref());
         let pieces = ed.doc.pieces(*id, &b);
         // a wall with doors or windows is drawn as the pieces round them, all in one mesh
-        let cut = pieces.solid.len() != 1 || !pieces.glass.is_empty();
+        let cut = pieces.solid.len() != 1 || !pieces.glass.is_empty() || pieces.strips.is_some();
         let layout = surface.map(|s| Layout { tile: s.tile, fit: s.fit, spots: library.hotspots(&ed.path, &s.file) });
         if let Some(shown) = made.get(id) {
             if shown.at == b && shown.pieces == pieces && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish && shown.layout == layout {
@@ -3611,10 +4105,10 @@ fn sync_walls(
                 if shown.at != b || shown.layout != layout || shown.pieces != pieces {
                     *tf = at;
                     mesh.0 = match &layout {
-                        _ if cut => cut_mesh(&mut meshes, &mut shown.mesh, &pieces.solid, layout.as_ref()),
+                        _ if cut => cut_mesh(&mut meshes, &mut shown.mesh, &pieces, &b, layout.as_ref()),
                         Some(l) => {
                             // a wall that had openings had its own mesh of their shape
-                            if shown.pieces.solid.len() != 1 || !shown.pieces.glass.is_empty() {
+                            if shown.pieces.solid.len() != 1 || !shown.pieces.glass.is_empty() || shown.pieces.strips.is_some() {
                                 shown.mesh = None;
                             }
                             laid_out(&mut meshes, &mut shown.mesh, &b, l)
@@ -3641,7 +4135,7 @@ fn sync_walls(
             None => {
                 let mut own = None;
                 let mesh = match &layout {
-                    _ if cut => cut_mesh(&mut meshes, &mut own, &pieces.solid, layout.as_ref()),
+                    _ if cut => cut_mesh(&mut meshes, &mut own, &pieces, &b, layout.as_ref()),
                     Some(l) => laid_out(&mut meshes, &mut own, &b, l),
                     None => look.cube.clone(),
                 };
@@ -3939,6 +4433,77 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
         }
     }
 
+    // cut shapes in the plan: across their wall where they reach along it
+    if ed.view == View::Top && ed.shows(Group::Openings) && ed.shows(Group::Walls) {
+        for (id, c) in &ed.doc.cuts {
+            let (Some(w), Some(_)) = (ed.doc.walls.get(&c.wall), ed.boxes.get(&c.wall)) else { continue };
+            let color = if ed.cut == Some(*id) { PICKED } else { faded(Group::Openings, CUT_COLOR) };
+            let (lo, hi) = bounds_of(&c.points);
+            let (lo, hi) = (lo[0].max(0.0), hi[0].min(ed.doc.length(c.wall)));
+            let t = (w.thickness / 2.0).max(size as f64 * 2.5);
+            let spot = |along: f64, side: f64| wall_spot(&ed, c.wall, along, 0.0, side).map(|p| Vec3::new(p.x, 0.012, p.z));
+            for (a, b) in [(spot(lo, -t), spot(lo, t)), (spot(hi, -t), spot(hi, t)), (spot(lo, 0.0), spot(hi, 0.0))] {
+                if let (Some(a), Some(b)) = (a, b) {
+                    top.line(a, b, color);
+                }
+            }
+        }
+    }
+
+    // in 3D: the knife's outline as it's drawn, the shape a click would cut, and the cuts picked
+    // or pointed at, outlined on both faces of their walls
+    if ed.view == View::Walk && ed.tool == Tool::Knife {
+        let k = &ed.knife;
+        for w in k.points.windows(2) {
+            top.line(w[0].0, w[1].0, CUT_COLOR);
+        }
+        if let Some(last) = k.points.last() {
+            if let (KnifeMode::Line, Some((aim, _))) = (k.mode, k.aim) {
+                top.line(last.0, aim, CUT_COLOR.with_alpha(0.6));
+            }
+            if k.points.len() >= 3 {
+                thin.line(last.0, k.points[0].0, CUT_COLOR.with_alpha(0.4));
+            }
+        }
+        let corner = |g: &mut Gizmos<Overlay>, p: Vec3, wall: u64, color: Color| {
+            let along = ed.boxes.get(&wall).map(wall_direction).map_or(Vec3::X, |d| Vec3::new(d[0] as f32, 0.0, d[1] as f32));
+            square(g, p, along, Vec3::Y, 0.03, color);
+        };
+        if k.mode == KnifeMode::Line && k.preset.is_none() {
+            for (i, (p, w)) in k.points.iter().enumerate() {
+                corner(&mut top, *p, *w, if i == 0 && k.points.len() >= 3 { ACTIVE } else { CUT_COLOR });
+            }
+            if let Some((p, w)) = k.aim {
+                corner(&mut top, p, w, CUT_COLOR.with_alpha(0.6));
+            }
+        }
+        if let (Some(shape), Some((p, wall))) = (k.preset.and_then(|i| k.presets.get(i)), k.aim) {
+            if let (Some(at), Some(w)) = (on_wall(&ed, wall, p), ed.doc.walls.get(&wall)) {
+                let along = if ed.set.grid_snap { step(at[0], KNIFE_STEP) } else { at[0] };
+                let t = w.thickness / 2.0 + 0.005;
+                for side in [-t, t] {
+                    let outline: Vec<Vec3> = shape.points.iter().filter_map(|q| wall_spot(&ed, wall, along + q[0], q[1], side)).collect();
+                    for i in 0..outline.len() {
+                        top.line(outline[i], outline[(i + 1) % outline.len()], CUT_COLOR);
+                    }
+                }
+            }
+        }
+    }
+    if ed.view == View::Walk {
+        for (id, color) in ed.cut.map(|id| (id, PICKED)).into_iter().chain(ed.cut_hover.filter(|h| Some(*h) != ed.cut).map(|id| (id, HOVERED_LINE))) {
+            let Some(c) = ed.doc.cuts.get(&id) else { continue };
+            let Some(w) = ed.doc.walls.get(&c.wall) else { continue };
+            let t = w.thickness / 2.0 + 0.005;
+            for side in [-t, t] {
+                let outline: Vec<Vec3> = c.points.iter().filter_map(|q| wall_spot(&ed, c.wall, q[0], q[1], side)).collect();
+                for i in 0..outline.len() {
+                    top.line(outline[i], outline[(i + 1) % outline.len()], color);
+                }
+            }
+        }
+    }
+
     // in 3D, the door or window picked or pointed at is outlined on both faces of its wall
     if ed.view == View::Walk {
         for (id, color) in ed.opening.map(|id| (id, PICKED)).into_iter().chain(ed.opening_hover.filter(|h| Some(*h) != ed.opening).map(|id| (id, HOVERED_LINE))) {
@@ -4047,6 +4612,17 @@ fn status(ed: &Ed) -> String {
     if !ed.message.is_empty() {
         return ed.message.clone();
     }
+    if ed.tool == Tool::Knife && !ed.dragging() {
+        let n = ed.knife.points.len();
+        return match (ed.knife.preset.and_then(|i| ed.knife.presets.get(i)), ed.knife.mode) {
+            (Some(p), _) => format!("Knife - {}", p.name),
+            (None, _) if n > 0 && ed.knife.mode == KnifeMode::Lasso => "Cutting".to_string(),
+            (None, KnifeMode::Line) if n == 1 => "Cutting - 1 corner".to_string(),
+            (None, _) if n > 0 => format!("Cutting - {} corners", n),
+            (None, KnifeMode::Lasso) => "Knife - Lasso".to_string(),
+            (None, KnifeMode::Line) => "Knife - Line".to_string(),
+        };
+    }
     let joining = match ed.target {
         Some(Snap::Vertex(_)) => " - joins the corner",
         Some(Snap::OnWall(..)) => " - joins the wall",
@@ -4091,6 +4667,12 @@ fn status(ed: &Ed) -> String {
 
 /// The number that matters for the drag in progress.
 fn measure(ed: &Ed) -> String {
+    // the size of the knife's outline, on the wall it was started on
+    if let Some((_, wall)) = ed.knife.points.first() {
+        let on: Vec<P> = ed.knife.points.iter().chain(&ed.knife.aim.filter(|_| ed.knife.mode == KnifeMode::Line)).filter_map(|(p, _)| on_wall(ed, *wall, *p)).map(|q| [q[0], q[1]]).collect();
+        let (lo, hi) = bounds_of(&on);
+        return format!("{:.2} x {:.2} m", hi[0] - lo[0], hi[1] - lo[1]);
+    }
     let middle = |id: u64| ed.doc.ends(id).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
     let at = |p: P| format!("x {:.2}  z {:.2}", p[0], p[1]);
     let height = |id: u64| ed.doc.walls.get(&id).map_or(0.0, |w| w.height);
@@ -4185,6 +4767,16 @@ fn show_text(
                     _ => format!("{:.2} m", o.along),
                 }
             }
+            (Field::CutWall | Field::CutSize | Field::CutCorners, _) => {
+                let Some(c) = ed.cut.and_then(|id| ed.doc.cuts.get(&id)) else { continue };
+                let (lo, hi) = bounds_of(&c.points);
+                match field {
+                    Field::CutWall => format!("Wall {}", c.wall),
+                    Field::CutSize => format!("{:.2} x {:.2} m", hi[0] - lo[0], hi[1] - lo[1]),
+                    _ => c.points.len().to_string(),
+                }
+            }
+            (Field::PresetName(i), _) => ed.knife.presets.get(i).map_or(String::new(), |p| p.name.clone()),
             (Field::Time, _) => ed.doc.time.map_or("Default".to_string(), crate::sky::clock),
             (Field::Weather, _) => ed.doc.weather.map_or("Default".to_string(), |w| {
                 let n = w.name();
@@ -4220,7 +4812,10 @@ fn show_text(
             Show::FloorSelected => ed.floor.is_some_and(|id| ed.doc.floors.contains_key(&id)),
             Show::FloorTextured => ed.floor.and_then(|id| ed.doc.floors.get(&id)).is_some_and(|f| f.surface.is_some()),
             Show::OpeningSelected => ed.opening.is_some_and(|id| ed.doc.openings.contains_key(&id)),
-            Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none() && ed.opening.is_none(),
+            Show::CutSelected => ed.cut.is_some_and(|id| ed.doc.cuts.contains_key(&id)),
+            Show::KnifeTool => ed.tool == Tool::Knife,
+            Show::Preset(i) => i < ed.knife.presets.len(),
+            Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none() && ed.opening.is_none() && ed.cut.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
             Show::Issue(i) => i < ed.issues.len(),
@@ -4244,6 +4839,9 @@ fn show_text(
             Btn::Lamp => ed.tool == Tool::Lamp,
             Btn::Door => ed.tool == Tool::Door,
             Btn::Window => ed.tool == Tool::Window,
+            Btn::Knife => ed.tool == Tool::Knife,
+            Btn::KnifeMode(line) => ed.knife.preset.is_none() && (ed.knife.mode == KnifeMode::Line) == *line,
+            Btn::Preset(i) => ed.knife.preset == Some(*i),
             Btn::Glass => ed.opening.and_then(|id| ed.doc.openings.get(&id)).is_some_and(|o| o.glass),
             Btn::Floor => ed.tool == Tool::Floor,
             Btn::Ceiling => ed.tool == Tool::Ceiling,
@@ -4263,6 +4861,7 @@ fn show_text(
             Btn::Undo => !ed.undo.is_empty(),
             Btn::Redo => !ed.redo.is_empty(),
             Btn::Save => unsaved,
+            Btn::DeletePreset => ed.knife.preset.and_then(|i| ed.knife.presets.get(i)).is_some_and(|p| !p.built_in),
             _ => true,
         };
         let hovered = enabled && *interaction != Interaction::None;
@@ -4274,6 +4873,7 @@ fn show_text(
             (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
+            (false, false, Btn::KnifeMode(_) | Btn::SavePreset | Btn::DeletePreset | Btn::DeleteCut) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
         };
@@ -4954,6 +5554,166 @@ fn drive(
     // `hotspot`: on a level whose walls have a texture, opens the hotspot panel, drags out a trim
     // across the top of the picture and a panel below it, picks and takes one away, and takes
     // pictures of the walls before, during and after
+    // `knife`: on two walls meeting at a corner, cuts a rectangle corner by corner with the line,
+    // takes a corner back, lassoes a shape round the corner so both walls are cut, stamps a preset,
+    // keeps a cut's shape as a preset of its own and deletes it, then picks a cut and deletes it
+    // and undoes that
+    if mode == "knife" {
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
+        *frame += 1;
+        let ed = &mut *ed;
+        let to = |ed: &mut Ed, at: Vec3| ed.fake_pointer = cam.world_to_viewport(cam_at, at).ok();
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        let mut press_btn = |btn: Btn| {
+            if let Some((.., mut interaction)) = press.iter_mut().find(|(b, ..)| *b == Some(&btn)) {
+                *interaction = Interaction::Pressed;
+            }
+        };
+        // the cuts so far: their wall, how many corners and how big
+        let cuts = |ed: &Ed| {
+            ed.doc
+                .cuts
+                .values()
+                .map(|c| {
+                    let (lo, hi) = bounds_of(&c.points);
+                    format!("wall {} {:.2},{:.2} to {:.2},{:.2}", c.wall, lo[0], lo[1], hi[0], hi[1])
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let left = MouseButton::Left;
+        // on the outside face of the first wall, and of the second
+        let on_a = |x: f32, y: f32| Vec3::new(x, y, -0.125);
+        let on_b = |z: f32, y: f32| Vec3::new(8.125, y, z);
+        let rect = [on_a(2.0, 0.5), on_a(3.5, 0.5), on_a(3.5, 2.0), on_a(2.0, 2.0)];
+        // a loop round the corner: back along the first wall and out along the second
+        let around: Vec<Vec3> = {
+            let corners = [on_a(6.8, 1.0), on_a(6.8, 2.2), on_a(8.0, 2.2), on_b(0.2, 2.2), on_b(1.2, 2.2), on_b(1.2, 1.0), on_b(0.2, 1.0), on_a(8.0, 1.0)];
+            (0..corners.len()).flat_map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+                (0..6).map(move |k| a.lerp(b, k as f32 / 6.0))
+            }).collect()
+        };
+        match *frame {
+            5 => {
+                ed.flip();
+                (ed.eye, ed.yaw, ed.pitch) = (Vec3::new(12.0, 1.6, -5.5), 2.51, -0.05);
+                ed.relight();
+            }
+            20 => keyboard.press(KeyCode::KeyK),
+            22 => keyboard.release(KeyCode::KeyK),
+            24 => press_btn(Btn::KnifeMode(true)),
+            26 => println!("knife: {} / tool knife {}", status(ed), ed.tool == Tool::Knife),
+            // the rectangle, a corner at a time, then a click back on the first
+            30..=59 => {
+                let n = (*frame - 30) / 6;
+                match (*frame - 30) % 6 {
+                    0 => to(ed, rect[n as usize % 4]),
+                    2 => buttons.press(left),
+                    4 => buttons.release(left),
+                    _ => {}
+                }
+                if *frame == 51 {
+                    println!("four corners: {} / {}", status(ed), measure(ed));
+                }
+            }
+            62 => println!("line cut: {} / {} / undo steps {}", cuts(ed), status(ed), ed.undo.len()),
+            // two corners, one taken back, then let go of
+            64..=75 => match *frame - 64 {
+                0 => to(ed, on_a(5.0, 1.0)),
+                2 | 8 => buttons.press(left),
+                4 | 10 => buttons.release(left),
+                6 => to(ed, on_a(6.0, 1.0)),
+                _ => {}
+            },
+            76 => {
+                println!("two corners: {}", status(ed));
+                keyboard.press(KeyCode::Backspace);
+            }
+            78 => {
+                keyboard.release(KeyCode::Backspace);
+                println!("one taken back: {}", status(ed));
+                keyboard.press(KeyCode::Escape);
+            }
+            80 => {
+                keyboard.release(KeyCode::Escape);
+                println!("let go: {} / cuts {}", status(ed), ed.doc.cuts.len());
+                press_btn(Btn::KnifeMode(false));
+            }
+            // the lasso round the corner, held down the whole way
+            84 => to(ed, around[0]),
+            86 => buttons.press(left),
+            87..=135 => {
+                let i = (*frame - 87) as usize;
+                if i < around.len() {
+                    to(ed, around[i]);
+                } else if i == around.len() {
+                    buttons.release(left);
+                }
+            }
+            137 => println!("lasso: {} / {}", cuts(ed), status(ed)),
+            // the arched doorway, stamped
+            138 => press_btn(Btn::Preset(1)),
+            140 => to(ed, on_a(5.5, 1.0)),
+            142 => buttons.press(left),
+            144 => buttons.release(left),
+            146 => {
+                println!("stamped: {} / {}", ed.cut.and_then(|id| ed.doc.cuts.get(&id)).map_or(String::new(), |c| format!("{} corners", c.points.len())), status(ed));
+                shot(&mut commands, "knife_cuts.png");
+            }
+            150 => press_btn(Btn::SavePreset),
+            152 => {
+                let kept = read_presets(&ed.path);
+                println!("kept: {} / presets {} / in the file {:?}", status(ed), ed.knife.presets.len(), kept.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+                ed.message.clear();
+                press_btn(Btn::DeletePreset);
+            }
+            154 => {
+                println!("a built-in one: {}", status(ed));
+                press_btn(Btn::Preset(5));
+            }
+            156 => press_btn(Btn::DeletePreset),
+            158 => println!("deleted: {} / presets {} / in the file {}", status(ed), ed.knife.presets.len(), read_presets(&ed.path).len()),
+            // picked with the select tool, deleted, and back again
+            160 => {
+                ed.tool = Tool::Select;
+                ed.select(None, None, None);
+                ed.message.clear();
+                to(ed, on_a(2.75, 1.25));
+            }
+            162 => buttons.press(left),
+            164 => buttons.release(left),
+            166 => {
+                println!("picked: {}", ed.cut.and_then(|id| ed.doc.cuts.get(&id)).map_or("nothing".to_string(), |c| format!("a cut in wall {} with {} corners", c.wall, c.points.len())));
+                keyboard.press(KeyCode::Delete);
+            }
+            168 => {
+                keyboard.release(KeyCode::Delete);
+                println!("deleted it: cuts {}", ed.doc.cuts.len());
+                ed.undo();
+                println!("undone: cuts {}", ed.doc.cuts.len());
+            }
+            172 => println!("in the hierarchy: {}", ed.tree.iter().filter(|l| matches!(l.item, Item::Cut(_))).map(|l| format!("{} ({})", l.label, l.detail)).collect::<Vec<_>>().join(", ")),
+            180 => {
+                ed.select(None, None, None);
+                ed.tool = Tool::Select;
+                ed.fake_pointer = None;
+                ed.relight();
+            }
+            190 => shot(&mut commands, "knife_after.png"),
+            200 => {
+                closing.write(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
     if mode == "hotspot" {
         if window.physical_cursor_position().is_some() {
             window.set_physical_cursor_position(None);

@@ -1,0 +1,13 @@
+{
+ "eza_level": 5,
+ "next_id": 6,
+ "vertices": [
+  {"id": 1, "x": 0, "z": 0},
+  {"id": 2, "x": 8, "z": 0},
+  {"id": 3, "x": 8, "z": 6}
+ ],
+ "walls": [
+  {"id": 4, "a": 1, "b": 2, "height": 3, "thickness": 0.25, "texture": "textures/trim.png", "tile": 2, "fit": false},
+  {"id": 5, "a": 2, "b": 3, "height": 3, "thickness": 0.25}
+ ]
+}

@@ -3131,7 +3131,28 @@ impl Interp {
             let Some(whole) = boxes.get(id) else { continue };
             let pieces = doc.pieces(*id, whole);
             glass.extend(pieces.glass);
-            for b in &pieces.solid {
+            // a wall with shapes cut through it is drawn whole from what's left of its face, and
+            // things bump into the boxes inside it, which aren't drawn
+            let drawn = match &pieces.strips {
+                Some(_) => vec![*whole],
+                None => pieces.solid.clone(),
+            };
+            if pieces.strips.is_some() {
+                for b in &pieces.solid {
+                    let mut o = Obj::new("cube");
+                    o.set("kind", Value::Str("cube".to_string()));
+                    o.set("position", list([b.center[0] + offset[0], b.center[1] + offset[1], b.center[2] + offset[2]]));
+                    o.set("rotation", list([0.0, b.yaw, 0.0]));
+                    o.set("scale", list([1.0; 3]));
+                    o.set("visible", Value::Bool(false));
+                    o.set("width", Value::Num(b.size[0]));
+                    o.set("height", Value::Num(b.size[1]));
+                    o.set("depth", Value::Num(b.size[2]));
+                    o.set("children", Value::list(vec![]));
+                    walls.push(Value::obj(o));
+                }
+            }
+            for b in &drawn {
             let mut o = Obj::new("cube");
             o.set("kind", Value::Str("cube".to_string()));
             o.set("position", list([b.center[0] + offset[0], b.center[1] + offset[1], b.center[2] + offset[2]]));
@@ -3141,6 +3162,10 @@ impl Interp {
             o.set("width", Value::Num(b.size[0]));
             o.set("height", Value::Num(b.size[1]));
             o.set("depth", Value::Num(b.size[2]));
+            if let Some(strips) = &pieces.strips {
+                o.set("cutout", crate::level::strips_value(strips));
+                o.set("solid", Value::Bool(false));
+            }
             if let Some(c) = root.get("color") {
                 o.set("color", c.clone());
             }

@@ -128,6 +128,15 @@ impl Opening {
     }
 }
 
+/// A shape cut right through a wall with the knife: any outline at all. Like a door, it stays
+/// where it is along its wall when the wall is moved.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Cut {
+    pub wall: u64,
+    /// its outline: meters along the wall from the wall's first corner, and meters up
+    pub points: Vec<P>,
+}
+
 pub const DOOR_WIDTH: f64 = 0.9;
 pub const DOOR_HEIGHT: f64 = 2.1;
 pub const WINDOW_WIDTH: f64 = 1.2;
@@ -144,6 +153,9 @@ const MIN_PIECE: f64 = 0.01;
 pub struct Pieces {
     pub solid: Vec<WallBox>,
     pub glass: Vec<WallBox>,
+    /// a wall with shapes cut in it is drawn as these strips of its face, and `solid` is only
+    /// boxes inside it for things to bump into
+    pub strips: Option<shape::Strips>,
 }
 
 /// A floor or a ceiling: a flat slab filling the outline its corners make. Its corners are
@@ -343,6 +355,8 @@ pub struct Level {
     pub floors: BTreeMap<u64, Floor>,
     /// doors and windows, each in a wall
     pub openings: BTreeMap<u64, Opening>,
+    /// shapes cut through walls with the knife
+    pub cuts: BTreeMap<u64, Cut>,
     /// the time of day (0 to 24) and the weather a game shows the level in, if it says
     pub time: Option<f64>,
     pub weather: Option<crate::sky::Weather>,
@@ -420,7 +434,7 @@ pub fn wall_direction(b: &WallBox) -> P {
 /// measured from. Holes are clipped to the box; one overlapping the hole before it is left out.
 fn cut_holes(b: &WallBox, a: P, holes: &[Hole]) -> Pieces {
     if holes.is_empty() {
-        return Pieces { solid: vec![*b], glass: vec![] };
+        return Pieces { solid: vec![*b], glass: vec![], strips: None };
     }
     let d = wall_direction(b);
     let (half, top) = (b.size[0] / 2.0, b.size[1]);
@@ -461,9 +475,37 @@ fn cut_holes(b: &WallBox, a: P, holes: &[Hole]) -> Pieces {
     out
 }
 
+/// Boxes inside what's left of a wall with shapes cut in it, for things to bump into: each strip's
+/// solid parts cut square, joined across strips where they line up.
+fn solid_boxes(b: &WallBox, strips: &shape::Strips) -> Vec<WallBox> {
+    let d = wall_direction(b);
+    let bottom = b.center[1] - b.size[1] / 2.0;
+    let mut parts: Vec<[f64; 4]> = strips
+        .iter()
+        .flat_map(|s| &s.2)
+        .map(|sp| [sp.x0, sp.x1, sp.bottom[0].max(sp.bottom[1]), sp.top[0].min(sp.top[1])])
+        .filter(|p| p[3] - p[2] > MIN_PIECE && p[1] - p[0] > 1e-6)
+        .collect();
+    parts.sort_by(|p, q| p[2].total_cmp(&q[2]).then(p[3].total_cmp(&q[3])).then(p[0].total_cmp(&q[0])));
+    let mut joined: Vec<[f64; 4]> = vec![];
+    for p in parts {
+        match joined.last_mut() {
+            Some(l) if (l[2] - p[2]).abs() < 1e-6 && (l[3] - p[3]).abs() < 1e-6 && (l[1] - p[0]).abs() < 1e-6 => l[1] = p[1],
+            _ => joined.push(p),
+        }
+    }
+    joined
+        .iter()
+        .map(|p| {
+            let mid = (p[0] + p[1]) / 2.0;
+            WallBox { center: [b.center[0] + d[0] * mid, bottom + (p[2] + p[3]) / 2.0, b.center[2] + d[1] * mid], size: [p[1] - p[0], p[3] - p[2], b.size[2]], yaw: b.yaw }
+        })
+        .collect()
+}
+
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.cuts == other.cuts && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.next_id == other.next_id
     }
 }
 
@@ -682,6 +724,18 @@ impl Level {
         for o in self.openings.values_mut().filter(|o| o.wall == wall && o.along > cut) {
             o.wall = id;
             o.along -= cut;
+        }
+        // shapes cut in it go with the half they're in, and one across the cut is in both
+        let shapes: Vec<(u64, Cut)> = self.cuts.iter().filter(|(_, c)| c.wall == wall).map(|(k, c)| (*k, c.clone())).collect();
+        for (k, c) in shapes {
+            let (lo, hi) = c.points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
+            let second = Cut { wall: id, points: c.points.iter().map(|p| [p[0] - cut, p[1]]).collect() };
+            if lo >= cut {
+                self.cuts.insert(k, second);
+            } else if hi > cut {
+                let k = self.new_id();
+                self.cuts.insert(k, second);
+            }
         }
         Some(v)
     }
@@ -1077,6 +1131,7 @@ impl Level {
         self.verts.retain(|id, _| used.contains(id));
         let walls = &self.walls;
         self.openings.retain(|_, o| walls.contains_key(&o.wall));
+        self.cuts.retain(|_, c| walls.contains_key(&c.wall));
     }
 
     /// Cuts a door or window into a wall, its middle as near `p` as fits. `None` if there's no
@@ -1126,9 +1181,10 @@ impl Level {
         Some(([a[0] + d[0] * o.along, a[1] + d[1] * o.along], d))
     }
 
-    /// The pieces a wall is drawn and made solid as, with its doors and windows cut out.
+    /// The pieces a wall is drawn and made solid as, with its doors, windows and cut shapes cut
+    /// out.
     pub fn pieces(&self, wall: u64, b: &WallBox) -> Pieces {
-        let Some((a, _)) = self.ends(wall) else { return Pieces { solid: vec![*b], glass: vec![] } };
+        let Some((a, _)) = self.ends(wall) else { return Pieces { solid: vec![*b], glass: vec![], strips: None } };
         let holes: Vec<Hole> = self
             .openings_in(wall)
             .iter()
@@ -1137,7 +1193,24 @@ impl Level {
                 Hole { along: o.along, width: o.width, sill: o.sill, height: o.height, glass: o.glass }
             })
             .collect();
-        cut_holes(b, a, &holes)
+        let cuts = self.cuts_in(wall);
+        if cuts.is_empty() {
+            return cut_holes(b, a, &holes);
+        }
+        // with shapes cut in it, the wall is the strips of its face left round them all, doors and
+        // windows included
+        let d = wall_direction(b);
+        let start = (a[0] - b.center[0]) * d[0] + (a[1] - b.center[2]) * d[1];
+        let outlines: Vec<Vec<P>> = holes
+            .iter()
+            .map(|h| {
+                let (x0, x1, y0, y1) = (start + h.along - h.width / 2.0, start + h.along + h.width / 2.0, h.sill, h.sill + h.height);
+                vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            })
+            .chain(cuts.iter().map(|id| self.cuts[id].points.iter().map(|p| [start + p[0], p[1]]).collect()))
+            .collect();
+        let strips = shape::cut_face(b.size[0], b.size[1], &outlines);
+        Pieces { solid: solid_boxes(b, &strips), glass: cut_holes(b, a, &holes).glass, strips: Some(strips) }
     }
 
     /// The door or window at a point on the face of a wall, if there's one there: how a click
@@ -1154,6 +1227,41 @@ impl Level {
 
     pub fn delete_opening(&mut self, id: u64) {
         self.openings.remove(&id);
+    }
+
+    /// Cuts a shape right through a wall: `points` are its outline, in meters along the wall from
+    /// its first corner and up. `None` if there's no such wall, or the shape has no area or misses
+    /// the wall.
+    pub fn add_cut(&mut self, wall: u64, points: Vec<P>) -> Option<u64> {
+        let (w, len) = (self.walls.get(&wall)?, self.length(wall));
+        if points.len() < 3 || points.iter().flatten().any(|x| !x.is_finite()) || shape::signed_area(&points).abs() < 2e-4 {
+            return None;
+        }
+        let (lo, hi) = points.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+        if hi[0] <= 0.0 || lo[0] >= len || hi[1] <= 0.0 || lo[1] >= w.height {
+            return None;
+        }
+        let id = self.new_id();
+        self.cuts.insert(id, Cut { wall, points });
+        Some(id)
+    }
+
+    /// The shapes cut in a wall, oldest first.
+    pub fn cuts_in(&self, wall: u64) -> Vec<u64> {
+        self.cuts.iter().filter(|(_, c)| c.wall == wall).map(|(id, _)| *id).collect()
+    }
+
+    /// The cut shape at a point on the face of a wall, if there's one there: the newest, if they
+    /// overlap.
+    pub fn cut_hit(&self, wall: u64, b: &WallBox, at: [f64; 3]) -> Option<u64> {
+        let (a, _) = self.ends(wall)?;
+        let d = wall_direction(b);
+        let along = (at[0] - a[0]) * d[0] + (at[2] - a[1]) * d[1];
+        self.cuts_in(wall).into_iter().rev().find(|id| shape::contains(&self.cuts[id].points, [along, at[1] - (b.center[1] - b.size[1] / 2.0)]))
+    }
+
+    pub fn delete_cut(&mut self, id: u64) {
+        self.cuts.remove(&id);
     }
 
     /// Where a floor's corners are, in order round it.
@@ -1457,6 +1565,14 @@ impl Level {
                 out.push(format!("opening {} has a size or place that can't be", id));
             }
         }
+        for (id, c) in &self.cuts {
+            if !self.walls.contains_key(&c.wall) {
+                out.push(format!("cut {} is in a wall that isn't there", id));
+            }
+            if c.points.len() < 3 || c.points.iter().flatten().any(|x| !x.is_finite()) {
+                out.push(format!("cut {} has an outline that can't be", id));
+            }
+        }
         if self.time.is_some_and(|t| !(0.0..24.0).contains(&t)) {
             out.push("the level's time of day isn't between 0 and 24".to_string());
         }
@@ -1526,6 +1642,13 @@ impl Level {
             o.set("glass", Value::Bool(op.glass));
             Value::obj(o)
         });
+        let cuts = self.cuts.iter().map(|(id, c)| {
+            let mut o = Obj::new("dict");
+            o.set("id", n(*id as f64));
+            o.set("wall", n(c.wall as f64));
+            o.set("points", Value::list(c.points.iter().map(|p| Value::list(vec![n(p[0]), n(p[1])])).collect()));
+            Value::obj(o)
+        });
         let mut doc = Obj::new("dict");
         doc.set("eza_level", n(FORMAT));
         doc.set("revision", n(self.revision as f64));
@@ -1540,6 +1663,9 @@ impl Level {
         }
         if !self.openings.is_empty() {
             doc.set("openings", Value::list(openings.collect()));
+        }
+        if !self.cuts.is_empty() {
+            doc.set("cuts", Value::list(cuts.collect()));
         }
         if let Some(t) = self.time {
             doc.set("time", n(t));
@@ -1660,7 +1786,27 @@ impl Level {
                 level.openings.insert(num(o, "id")? as u64, opening);
             }
         }
-        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).chain(level.openings.keys()).max().copied().unwrap_or(0);
+        // levels from before the knife have no cut shapes
+        if let Some(Value::List(cuts)) = doc.get("cuts") {
+            let damaged = || "a shape cut in a wall is damaged".to_string();
+            for v in cuts.iter() {
+                let Value::Obj(o) = v else { return Err(damaged()) };
+                let Some(Value::List(pts)) = o.get("points") else { return Err(damaged()) };
+                let points = pts
+                    .iter()
+                    .map(|p| match p {
+                        Value::List(xy) => match (xy.first(), xy.get(1)) {
+                            (Some(Value::Num(x)), Some(Value::Num(y))) => Some([*x, *y]),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<P>>>()
+                    .ok_or_else(damaged)?;
+                level.cuts.insert(num(o, "id")? as u64, Cut { wall: num(o, "wall")? as u64, points });
+            }
+        }
+        let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).chain(level.openings.keys()).chain(level.cuts.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);
         match level.problems().first() {
             Some(p) => Err(format!("the level is damaged: {}", p)),
@@ -1690,6 +1836,17 @@ impl Level {
 }
 
 /// Writes a texture and finish, only what differs from the usual so plain walls stay short.
+/// The strips of a cut wall's face, as a level gives them to a game: each strip is its two ends
+/// and then four numbers for each solid part of it.
+pub fn strips_value(strips: &shape::Strips) -> Value {
+    Value::list(
+        strips
+            .iter()
+            .map(|(x0, x1, spans)| Value::list([*x0, *x1].into_iter().chain(spans.iter().flat_map(|sp| [sp.bottom[0], sp.bottom[1], sp.top[0], sp.top[1]])).map(Value::Num).collect()))
+            .collect(),
+    )
+}
+
 fn write_look(o: &mut Obj, surface: &Option<Surface>, f: &Finish) {
     let n = |x: f64| Value::Num(x);
     if let Some(s) = surface {
@@ -2602,7 +2759,7 @@ mod tests {
         // with no openings a wall is its box
         let other = *l.walls.keys().nth(1).unwrap();
         let ob = l.wall_box(other).unwrap();
-        assert_eq!(l.pieces(other, &ob), Pieces { solid: vec![ob], glass: vec![] });
+        assert_eq!(l.pieces(other, &ob), Pieces { solid: vec![ob], glass: vec![], strips: None });
     }
 
     #[test]
@@ -2661,5 +2818,61 @@ mod tests {
             "walls": [{"id": 3, "a": 1, "b": 2, "height": 3, "thickness": 0.2}],
             "openings": [{"id": 4, "wall": 7, "kind": "door", "along": 1, "width": 0.9, "height": 2.1, "sill": 0}]}"#;
         assert!(Level::from_text(lost).unwrap_err().contains("isn't there"));
+    }
+
+    #[test]
+    fn cut_shapes_go_through_the_wall_and_with_their_half_of_it() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [8.0, 0.0]);
+        let wh = l.walls[&w].height;
+        // a triangle near the start, and a diamond right across the middle
+        let tri = l.add_cut(w, vec![[1.0, 1.0], [2.0, 1.0], [1.5, 2.0]]).unwrap();
+        let mid = l.add_cut(w, vec![[4.0, 0.5], [4.5, 1.0], [4.0, 1.5], [3.5, 1.0]]).unwrap();
+        assert!(l.add_cut(w, vec![[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]).is_none());
+        assert!(l.add_cut(w, vec![[9.0, 1.0], [10.0, 1.0], [9.5, 2.0]]).is_none());
+        let b = l.wall_box(w).unwrap();
+        let p = l.pieces(w, &b);
+        let strips = p.strips.clone().unwrap();
+        let left: f64 = strips.iter().flat_map(|s| &s.2).map(|sp| (sp.x1 - sp.x0) * ((sp.top[0] - sp.bottom[0]) + (sp.top[1] - sp.bottom[1])) / 2.0).sum();
+        assert!((left - (b.size[0] * wh - 0.5 - 0.5)).abs() < 1e-9, "{}", left);
+        // the boxes for bumping into stay inside the wall and out of the holes
+        assert!(p.solid.iter().map(volume).sum::<f64>() < volume(&b) - 1.0 * b.size[2]);
+        assert!(p.solid.iter().all(|x| x.size.iter().all(|s| *s > 0.0)));
+        // a click in a hole finds it
+        assert_eq!(l.cut_hit(w, &b, [1.5, 1.3, 0.0]), Some(tri));
+        assert_eq!(l.cut_hit(w, &b, [3.0, 1.3, 0.0]), None);
+        // cut in two at 4: the triangle stays, the diamond is in both halves
+        l.split_wall(w, [4.0, 0.0]).unwrap();
+        let second = l.walls.keys().copied().find(|k| *k != w).unwrap();
+        assert_eq!(l.cuts[&tri].wall, w);
+        assert_eq!(l.cuts[&mid].wall, w);
+        let copy: Vec<&Cut> = l.cuts.values().filter(|c| c.wall == second).collect();
+        assert_eq!(copy.len(), 1);
+        assert_eq!(copy[0].points[0], [0.0, 0.5]);
+        // saved and opened again, the same
+        let back = Level::from_text(&l.to_text().unwrap()).unwrap();
+        assert_eq!(back, l);
+        l.delete_wall(second);
+        assert_eq!(l.cuts.len(), 2);
+        // without any the file doesn't mention them, and a wall without any is one box again
+        for id in l.cuts.keys().copied().collect::<Vec<_>>() {
+            l.delete_cut(id);
+        }
+        assert!(!l.to_text().unwrap().contains("cuts"));
+        let b = l.wall_box(w).unwrap();
+        assert_eq!(l.pieces(w, &b), Pieces { solid: vec![b], glass: vec![], strips: None });
+    }
+
+    #[test]
+    fn a_cut_wall_keeps_its_windows_glass() {
+        let mut l = Level::default();
+        let w = wall(&mut l, [0.0, 0.0], [8.0, 0.0]);
+        l.add_opening(w, OpeningKind::Window, [2.0, 0.0]).unwrap();
+        l.add_cut(w, vec![[5.0, 1.0], [6.0, 1.0], [5.5, 2.0]]).unwrap();
+        let b = l.wall_box(w).unwrap();
+        let p = l.pieces(w, &b);
+        assert_eq!(p.glass.len(), 1);
+        let left: f64 = p.strips.unwrap().iter().flat_map(|s| &s.2).map(|sp| (sp.x1 - sp.x0) * ((sp.top[0] - sp.bottom[0]) + (sp.top[1] - sp.bottom[1])) / 2.0).sum();
+        assert!((left - (b.size[0] * l.walls[&w].height - WINDOW_WIDTH * WINDOW_HEIGHT - 0.5)).abs() < 1e-9, "{}", left);
     }
 }

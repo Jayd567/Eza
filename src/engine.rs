@@ -640,6 +640,44 @@ pub fn set_box_uvs(mesh: &mut Mesh, b: &crate::level::WallBox, tile: f64, fit: b
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
 }
 
+/// A wall's box with shapes cut through it, around the box's own middle and not turned: what's
+/// left of its face is `strips`. The texture lies on its faces as it would on the whole wall,
+/// hotspots and all; the edges inside the cuts are tiled by the meter.
+pub fn cut_wall_mesh(b: &crate::level::WallBox, strips: &crate::level::shape::Strips, tile: f64, fit: bool, spots: &[crate::texture::Hotspot]) -> Mesh {
+    let on_edge = |x: f32| (x.abs() - 0.5).abs() < 1e-4;
+    let uv = |p: [f32; 3], n: [f32; 3]| {
+        let outside = n[2].abs() > 0.5 || (n[1].abs() > 0.99 && on_edge(p[1])) || (n[0].abs() > 0.99 && on_edge(p[0]));
+        if outside {
+            crate::texture::box_uv_spots(b, p, n, tile, fit, spots)
+        } else {
+            crate::texture::box_uv(b, p, n, tile, false)
+        }
+    };
+    let s = crate::level::shape::cut_box(b.size, strips, &uv);
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, s.positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, s.normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, s.uvs);
+    mesh.insert_indices(Indices::U32(s.indices));
+    mesh
+}
+
+/// The strips of a cut wall's face back from what `strips_value` made.
+fn strips_of(v: &Value) -> Option<crate::level::shape::Strips> {
+    let Value::List(list) = v else { return None };
+    list.iter()
+        .map(|strip| {
+            let Value::List(n) = strip else { return None };
+            let n: Vec<f64> = n.iter().map(|x| if let Value::Num(x) = x { Some(*x) } else { None }).collect::<Option<_>>()?;
+            if n.len() < 2 || (n.len() - 2) % 4 != 0 {
+                return None;
+            }
+            let spans = n[2..].chunks(4).map(|c| crate::level::shape::Span { x0: n[0], x1: n[1], bottom: [c[0], c[1]], top: [c[2], c[3]] }).collect();
+            Some((n[0], n[1], spans))
+        })
+        .collect()
+}
+
 /// A picture for a 3D surface, smooth from any distance. `fit` pictures don't wrap round at their edges.
 pub fn surface_image(d: &crate::texture::Decoded, fit: bool) -> Image {
     surface_data(d, fit, false)
@@ -783,6 +821,23 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
         let mesh: Mesh = match kind {
             "plane" => plane_mesh(w, h, seg, noise),
             "sphere" => sphere_mesh(w / 2.0, seg, noise),
+            // a level's wall with shapes cut through it
+            "cube" if o.get("cutout").and_then(strips_of).is_some() => {
+                let depth = num(o, "depth", w);
+                let at = transform_of(o).translation;
+                let b = crate::level::WallBox {
+                    center: [at.x as f64, at.y as f64, at.z as f64],
+                    size: [w as f64, h as f64, depth as f64],
+                    yaw: vec3(o.get("rotation"), Vec3::ZERO).y as f64,
+                };
+                let strips = o.get("cutout").and_then(strips_of).unwrap_or_default();
+                let spots = picture.as_ref().map_or(vec![], |file| pictures.hotspots(file));
+                let mut mesh = cut_wall_mesh(&b, &strips, num(o, "tile", 1.0).max(0.01) as f64, fit, &spots);
+                if normal_map.is_some() {
+                    let _ = mesh.generate_tangents();
+                }
+                mesh
+            }
             // a cube with a texture tiles by the meter, the same as walls in the level editor
             "cube" if picture.is_some() || normal_map.is_some() => {
                 let depth = num(o, "depth", w);
@@ -1013,7 +1068,9 @@ fn spawn_node(
     } else if kind == crate::interp::LEVEL_NODE {
         // its walls and floors are drawn together; its lamps light the scene one by one
         let Some(Value::List(ch)) = o.get("children") else { return };
-        let drawn = |w: &Obj| w.type_name == "cube" || w.type_name == "floor";
+        let drawn = |w: &Obj| (w.type_name == "cube" || w.type_name == "floor") && !matches!(w.get("visible"), Some(Value::Bool(false)));
+        // the boxes inside a cut wall are only there to bump into
+        let unseen = |w: &Obj| w.type_name == "cube" && matches!(w.get("visible"), Some(Value::Bool(false)));
         let walls: Vec<&Obj> = ch.iter().filter_map(|c| match c {
             Value::Obj(w) if drawn(w) => Some(&**w),
             _ => None,
@@ -1025,7 +1082,7 @@ fn spawn_node(
         };
         spawn_level_walls(commands, meshes, mats, pictures, &walls, level);
         for (i, c) in ch.iter().enumerate() {
-            if matches!(c, Value::Obj(w) if !drawn(w)) {
+            if matches!(c, Value::Obj(w) if !drawn(w) && !unseen(w)) {
                 let mut p = path.clone();
                 p.push(i);
                 spawn_node(commands, meshes, mats, pictures, c, p, noise.clone(), cam, have_light);
