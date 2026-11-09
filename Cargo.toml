@@ -6,7 +6,7 @@ description = "The Eza programming language"
 
 [features]
 # `cargo install --path . --features engine` adds `eza play` (3D window via Bevy)
-engine = ["dep:bevy", "dep:blake3"]
+engine = ["dep:bevy", "dep:blake3", "dep:indexmap"]
 
 [dependencies]
 # pure-Rust image decoding for `load "picture.png"` (the same crate Bevy uses)
@@ -16,7 +16,7 @@ bevy = { version = "0.20.1", optional = true, default-features = false, features
     "bevy_winit", "bevy_window", "default_font",
     "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_camera", "bevy_mesh", "bevy_mikktspace",
     "bevy_image", "bevy_shader", "bevy_color", "tonemapping_luts", "ktx2", "zstd_rust", "hdr", "experimental_pbr_pcss", "bluenoise_texture", "bevy_solari",
-    "bevy_post_process", "bevy_anti_alias",
+    "bevy_post_process", "bevy_anti_alias", "bevy_curve",
     "bevy_ui", "bevy_ui_render", "bevy_text", "bevy_sprite", "bevy_sprite_render",
     "bevy_gizmos", "bevy_gizmos_render",
     "bevy_audio", "wav", "vorbis", "mp3",
@@ -28,6 +28,8 @@ native-tls = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # text patterns: .matches, .find_all
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
+# already in Bevy; named here only to put the reference fog after the reference tracing
+indexmap = { version = "2", optional = true }
 # "pure" avoids needing a C compiler for Bevy's asset hashing on the GNU toolchain
 blake3 = { version = "1", optional = true, features = ["pure"] }
 # terminal colors, key presses and full-screen terminal apps (print color=, input choices=, gui terminal=true)

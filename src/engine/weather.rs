@@ -124,8 +124,9 @@ pub(super) fn sky_sync(
     for e in &cams {
         match s.fog {
             Some(f) => {
+                let [r, g, b] = crate::render::fog_color(s.ambient_color, s.ambient, f.color, bevy::camera::Exposure::default().exposure());
                 commands.entity(e).insert(DistanceFog {
-                    color: color(f.color),
+                    color: Color::linear_rgb(r, g, b),
                     falloff: FogFalloff::Linear { start: f.start, end: f.end },
                     ..default()
                 });

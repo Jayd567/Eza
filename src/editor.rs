@@ -2586,7 +2586,8 @@ fn editor_sky(
     for e in &cams {
         match s.fog {
             Some(f) => {
-                commands.entity(e).insert(bevy::pbr::DistanceFog { color: rgb(f.color), falloff: bevy::pbr::FogFalloff::Linear { start: f.start, end: f.end }, ..default() });
+                let [r, g, b] = crate::render::fog_color(s.ambient_color, s.ambient, f.color, bevy::camera::Exposure::default().exposure());
+                commands.entity(e).insert(bevy::pbr::DistanceFog { color: Color::linear_rgb(r, g, b), falloff: bevy::pbr::FogFalloff::Linear { start: f.start, end: f.end }, ..default() });
             }
             None => {
                 commands.entity(e).remove::<bevy::pbr::DistanceFog>();

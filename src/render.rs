@@ -168,6 +168,15 @@ pub fn sky_light(ambient: [f32; 3], sky: [f32; 3], up: f32) -> [f32; 3] {
     }
 }
 
+/// What fog fades to: the sky at the horizon as the camera takes it in, so faraway things fade
+/// into the sky seen behind them. The ambient light's color is as given (sRGB) with its
+/// brightness, the sky's color likewise, and `exposure` is the camera's.
+pub fn fog_color(ambient: [f32; 3], brightness: f32, sky: [f32; 3], exposure: f32) -> [f32; 3] {
+    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let a = ambient.map(|c| linear(c) * brightness);
+    sky_light(a, sky.map(linear), 0.0).map(|c| c * exposure)
+}
+
 /// Which way a texel of a cube's face looks, faces in the order +x, -x, +y, -y, +z, -z and
 /// `u`, `v` from -1 to 1 across and down the face.
 pub fn cube_direction(face: usize, u: f32, v: f32) -> [f32; 3] {
@@ -462,13 +471,16 @@ impl Difference {
 pub use plugin::*;
 
 #[cfg(feature = "engine")]
+mod traced_fog;
+
+#[cfg(feature = "engine")]
 mod plugin {
     use super::*;
     use bevy::anti_alias::{fxaa::Fxaa, taa::TemporalAntiAliasing};
     use bevy::asset::RenderAssetUsages;
     use bevy::camera::Hdr;
     use bevy::core_pipeline::prepass::{DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass};
-    use bevy::light::{AmbientLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster, PointLightShadowMap, ShadowFilteringMethod};
+    use bevy::light::{AmbientLight, CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, NotShadowCaster, PointLightShadowMap, ShadowFilteringMethod, Skybox};
     use bevy::pbr::{DefaultOpaqueRendererMethod, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel, ScreenSpaceReflections};
     use bevy::post_process::bloom::Bloom;
     use bevy::prelude::*;
@@ -477,7 +489,8 @@ mod plugin {
     use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
     use bevy::camera::CameraMainTextureUsages;
     use bevy::render::render_resource::TextureUsages;
-    use bevy::post_process::auto_exposure::{AutoExposure, AutoExposurePlugin};
+    use bevy::post_process::auto_exposure::{AutoExposure, AutoExposureCompensationCurve, AutoExposurePlugin};
+    use bevy::curve::cubic_splines::LinearSpline;
     use bevy::solari::pathtracer::{Pathtracer, PathtracingPlugin};
     use bevy::solari::prelude::{RaytracingMesh3d, SolariLighting, SolariPlugins};
     use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
@@ -542,6 +555,9 @@ mod plugin {
             if asked() == Some(Tier::Reference) {
                 app.add_plugins(PathtracingPlugin);
             }
+            if matches!(asked(), Some(Tier::RayTraced | Tier::Reference)) {
+                app.add_plugins(super::traced_fog::TracedFogPlugin);
+            }
             app.init_resource::<History>().add_systems(Update, flush_history);
             app.add_systems(PreStartup, choose)
                 // cameras get their sky light before it can change, so a change reaches them
@@ -567,7 +583,8 @@ mod plugin {
             None => asked().unwrap_or(Tier::Medium),
         };
         let mut settings = super::settings(tier);
-        // developer switch for telling effects apart: EZA_EFFECTS_OFF=ssr,soft,ssao,taa
+        // developer switch for telling effects apart: EZA_EFFECTS_OFF=ssr,soft,ssao,taa (and sky,
+        // bloom, restir, exposure for the cameras)
         let off = std::env::var("EZA_EFFECTS_OFF").unwrap_or_default();
         for name in off.split(',').map(str::trim) {
             match name {
@@ -596,9 +613,35 @@ mod plugin {
         commands.insert_resource(Quality { settings, gpu });
     }
 
+    /// How dark a picture can be and still be measured, in stops: anything darker is left out of
+    /// the measuring rather than counted as the darkest there is.
+    const EYE_RANGE: std::ops::RangeInclusive<f32> = -14.0..=6.0;
+
+    /// How the picture adapts to what's in view, as an eye does. In daylight it adapts fully, so a
+    /// sunlit scene and a room lit through its window both look as they should. In dimmer light it
+    /// adapts less and less, so dusk and night look darker than day rather than being brightened
+    /// to match it. Along: how bright the picture is (stops from where daylight is); up: how much
+    /// brighter or darker it is shown than fully adapting would (stops).
+    fn eye_curve() -> AutoExposureCompensationCurve {
+        AutoExposureCompensationCurve::from_curve(LinearSpline::new([
+            Vec2::new(-14.0, -3.5),
+            Vec2::new(-9.0, -2.5),
+            Vec2::new(-2.5, 0.0),
+            Vec2::new(6.0, 0.0),
+        ]))
+        .expect("the points go from left to right")
+    }
+
     /// Puts the lighting effects the quality allows on each 3D camera, or takes them off one made
     /// plain.
-    fn camera_effects(mut commands: Commands, quality: Res<Quality>, sky: Res<SkyCube>, cams: Query<(Entity, Has<Plain>, Option<&Effects>), With<Camera3d>>) {
+    fn camera_effects(
+        mut commands: Commands,
+        quality: Res<Quality>,
+        sky: Res<SkyCube>,
+        cams: Query<(Entity, Has<Plain>, Option<&Effects>), With<Camera3d>>,
+        mut curves: Option<ResMut<Assets<AutoExposureCompensationCurve>>>,
+        mut eye: Local<Option<Handle<AutoExposureCompensationCurve>>>,
+    ) {
         let s = &quality.settings;
         for (e, plain, had) in &cams {
             let on = !plain;
@@ -614,10 +657,13 @@ mod plugin {
                     EnvironmentMapLight { diffuse_map: sky.diffuse.clone(), specular_map: sky.specular.clone(), intensity: 1.0, ..default() },
                     // the sky's light takes the place of the even ambient light
                     AmbientLight { brightness: 0.0, ..default() },
+                    // what's seen of the sky is the same cube that lights the scene, so the two
+                    // always agree
+                    Skybox { image: Some(sky.specular.clone()), brightness: 1.0, ..default() },
                 ));
                 let off = std::env::var("EZA_EFFECTS_OFF").unwrap_or_default();
                 if off.contains("sky") {
-                    c.remove::<(EnvironmentMapLight, AmbientLight)>();
+                    c.remove::<(EnvironmentMapLight, AmbientLight, Skybox)>();
                 }
                 if off.contains("bloom") {
                     c.remove::<Bloom>();
@@ -645,18 +691,25 @@ mod plugin {
                     // from the same cube as the other qualities
                     c.try_insert(CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING));
                     if s.tier == Tier::Reference {
-                        c.try_insert(Pathtracer::default());
+                        // the depth is for the fog, which goes on after the tracing; everything solid
+                        // is drawn deferred, so the depth comes with that pass
+                        c.try_insert((Pathtracer::default(), DepthPrepass, DeferredPrepass));
                     } else {
                         c.try_insert(SolariLighting { restir: !std::env::var("EZA_EFFECTS_OFF").unwrap_or_default().contains("restir"), ..default() });
                     }
                     // with light found honestly, a room lit through a window is far darker than
                     // the sunlit floor in it, as it is to a camera: the picture adapts to what's
                     // in view the way an eye does
-                    c.try_insert(AutoExposure::default());
+                    if !off.contains("exposure") {
+                        if eye.is_none() {
+                            *eye = curves.as_deref_mut().map(|curves| curves.add(eye_curve()));
+                        }
+                        c.try_insert(AutoExposure { range: EYE_RANGE, compensation_curve: eye.clone().unwrap_or_default(), ..default() });
+                    }
                 }
             } else {
                 c.remove::<(Hdr, Bloom, EnvironmentMapLight, AmbientLight, SolariLighting, AutoExposure, CameraMainTextureUsages)>();
-                c.remove::<Pathtracer>();
+                c.remove::<(Pathtracer, Skybox)>();
                 c.remove::<(TemporalAntiAliasing, TemporalJitter, MipBias, ShadowFilteringMethod, MotionVectorPrepass)>();
                 c.remove::<(ScreenSpaceAmbientOcclusion, NormalPrepass, ScreenSpaceReflections)>();
                 if s.ssr || s.ray_traced {
@@ -877,6 +930,7 @@ mod plugin {
         ambient: Res<GlobalAmbientLight>,
         mut images: ResMut<Assets<Image>>,
         mut lit: Query<&mut EnvironmentMapLight>,
+        mut skies: Query<&mut Skybox>,
         mut done: Local<Option<[f32; 7]>>,
     ) {
         let a = ambient.color.to_linear();
@@ -913,6 +967,11 @@ mod plugin {
             if env.diffuse_map == old_diffuse || env.specular_map == old_specular {
                 env.diffuse_map = sky.diffuse.clone();
                 env.specular_map = sky.specular.clone();
+            }
+        }
+        for mut seen in &mut skies {
+            if seen.image.as_ref() == Some(&old_specular) {
+                seen.image = Some(sky.specular.clone());
             }
         }
         images.remove(&old_diffuse);

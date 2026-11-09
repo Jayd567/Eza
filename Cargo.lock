@@ -2339,6 +2339,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "image",
+ "indexmap",
  "mimalloc",
  "native-tls",
  "regex",
