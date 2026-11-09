@@ -8,7 +8,7 @@ use crate::history::{self, Found, Rescue};
 use crate::level::*;
 use crate::texture::{self, Decoded};
 use bevy::input::mouse::{MouseMotion, MouseWheel};
-use bevy::input::touch::{TouchInput, TouchPhase};
+use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::camera::{ScalingMode, SubCameraView};
 use bevy::camera::visibility::RenderLayers;
@@ -306,6 +306,21 @@ struct Ed {
     eye_placed: bool,
     /// `EZA_EDIT_DRIVE`: where the pretend mouse is
     fake_pointer: Option<Vec2>,
+    /// the hotspots being marked on a texture, while their panel is open
+    marking: Option<Marking>,
+}
+
+/// Marking hotspots on a texture: rectangles on its picture that faces snap to.
+struct Marking {
+    file: String,
+    spots: texture::Hotspots,
+    /// the one picked, to take away
+    picked: Option<usize>,
+    /// a rectangle being dragged out: where it started and where the pointer is, in pixels
+    start: Option<[u32; 2]>,
+    now: [u32; 2],
+    /// changed since they were last written beside the picture
+    unsaved: bool,
 }
 
 impl Ed {
@@ -416,6 +431,18 @@ impl Ed {
         self.message = format!("{} {}", group_title(g), what);
         self.keep_selection_valid();
         self.touch();
+    }
+
+    /// Opens the hotspot panel on the selected wall's texture, or closes it.
+    fn toggle_marking(&mut self) {
+        if self.marking.take().is_some() {
+            return;
+        }
+        let Some(file) = self.selected.and_then(|id| self.doc.walls.get(&id)).and_then(|w| w.surface.as_ref()).map(|s| s.file.clone()) else { return };
+        match texture::read_hotspots(&texture::full_path(&self.path, &file)) {
+            Ok(spots) => self.marking = Some(Marking { file, spots, picked: None, start: None, now: [0, 0], unsaved: false }),
+            Err(why) => self.message = format!("Couldn't open the hotspots of {}: {}", texture::short_name(&file), why),
+        }
     }
 
     /// Puts back which groups were hidden and locked, after the document was swapped for another
@@ -821,10 +848,22 @@ struct Library {
     ask: Sender<String>,
     /// when each picture's file was last changed, as it was read
     stamps: HashMap<String, Option<SystemTime>>,
+    /// each picture's hotspots, and when their file was last changed as they were read
+    spots: HashMap<String, (Option<SystemTime>, Vec<texture::Hotspot>)>,
     answers: Mutex<Receiver<(String, Result<Decoded, String>)>>,
 }
 
 impl Library {
+    /// A texture's hotspots, read when first asked for. A damaged file counts as none.
+    fn hotspots(&mut self, level: &Path, file: &str) -> Vec<texture::Hotspot> {
+        let picture = texture::full_path(level, file);
+        self.spots
+            .entry(file.to_string())
+            .or_insert_with(|| (changed_at(&texture::hotspots_path(&picture)), texture::read_hotspots(&picture).map(|h| h.spots()).unwrap_or_default()))
+            .1
+            .clone()
+    }
+
     /// The material for a surface, once there's something to show.
     fn material(&mut self, images: &mut Assets<Image>, mats: &mut Assets<StandardMaterial>, s: &Surface, look: u8) -> Option<Handle<StandardMaterial>> {
         let key = (s.file.clone(), s.fit, look);
@@ -861,6 +900,24 @@ struct BrowserList;
 #[derive(Component)]
 struct Thumb(usize);
 
+/// The hotspot panel, its title, the texture in it, and a hotspot drawn on the texture (`None`:
+/// the one being dragged out).
+#[derive(Component)]
+struct HotspotPanel;
+#[derive(Component)]
+struct HotspotTitle;
+#[derive(Component)]
+struct HotspotPicture;
+#[derive(Component, Clone, Copy)]
+struct HotspotBox(Option<usize>);
+
+/// The most hotspots a texture can have.
+const MAX_HOTSPOTS: usize = 64;
+/// Around the texture in the hotspot panel, and between the panel and the edge of the view.
+const MARK_PAD: f32 = 8.0;
+/// With snapping on, hotspots snap to this many steps across the picture each way.
+const MARK_STEPS: u32 = 32;
+
 /// The small picture that follows the pointer while a texture is dragged.
 #[derive(Component)]
 struct Ghost;
@@ -887,6 +944,8 @@ enum Btn {
     Fit,
     ClearTexture,
     OpenTextures,
+    /// opens and closes the panel for marking the selected wall's texture's hotspots
+    Hotspots,
     Roughness(i8),
     Metal(i8),
     Lamp,
@@ -1194,6 +1253,7 @@ pub fn run(file: &str) -> i32 {
         speed: 8.0,
         eye_placed: false,
         fake_pointer: None,
+        marking: None,
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -1207,7 +1267,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, mark_hotspots, keys, navigate, mouse).chain(), (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
         .run();
     0
 }
@@ -1254,6 +1314,7 @@ fn setup(
     commands.insert_resource(Library {
         pictures: HashMap::new(),
         materials: HashMap::new(),
+        spots: HashMap::new(),
         missing: images.add(missing_image()),
         version: 1,
         stamps: HashMap::new(),
@@ -1413,6 +1474,9 @@ fn setup(
                                 property(t, &fonts, "Tile Size", Field::Tile, Some((Btn::Tile(-1), Btn::Tile(1))));
                                 t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
                                     button(r, &fonts, Btn::Fit, "Fit to Wall", None);
+                                    button(r, &fonts, Btn::Hotspots, "Hotspots", None);
+                                });
+                                t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
                                     button(r, &fonts, Btn::ClearTexture, "Remove Texture", None);
                                 });
                             });
@@ -1542,6 +1606,39 @@ fn setup(
         GlobalZIndex(10),
         Ghost,
     ));
+
+    // the hotspot panel: the texture, big, with its hotspots drawn on it
+    commands
+        .spawn((
+            clickable(),
+            Node {
+                position_type: PositionType::Absolute,
+                flex_direction: FlexDirection::Column,
+                display: Display::None,
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(EDGE),
+            GlobalZIndex(5),
+            HotspotPanel,
+        ))
+        .with_children(|p| {
+            p.spawn((Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::horizontal(Val::Px(PAD_X)), ..default() }, BackgroundColor(BAR))).with_children(|r| {
+                r.spawn((Node { flex_grow: 1.0, ..default() },)).with_children(|t| {
+                    t.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), TextLayout::no_wrap(), HotspotTitle));
+                });
+                button(r, &fonts, Btn::Hotspots, "Done", None);
+            });
+            p.spawn(Node { padding: UiRect::all(Val::Px(MARK_PAD)), ..default() }).with_children(|a| {
+                a.spawn((ImageNode::default(), Node { ..default() }, HotspotPicture)).with_children(|pic| {
+                    for i in 0..MAX_HOTSPOTS {
+                        pic.spawn((Node { position_type: PositionType::Absolute, border: UiRect::all(Val::Px(1.0)), display: Display::None, ..default() }, BorderColor::all(SNAP_WALL), BackgroundColor(Color::NONE), HotspotBox(Some(i))));
+                    }
+                    pic.spawn((Node { position_type: PositionType::Absolute, border: UiRect::all(Val::Px(1.0)), display: Display::None, ..default() }, BorderColor::all(PICKED), BackgroundColor(PICKED.with_alpha(0.15)), HotspotBox(None)));
+                });
+            });
+        });
 
     commands
         .spawn((
@@ -1765,6 +1862,7 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             }),
             Btn::ClearTexture => change_selected(ed, |w| w.surface = None),
             Btn::OpenTextures => ed.open_textures(),
+            Btn::Hotspots => ed.toggle_marking(),
         }
     }
     if ed.set != settings {
@@ -1776,6 +1874,22 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
     let ed = &mut *ed;
     let ctrl = input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let shift = input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    // the hotspot panel has the keys while it's open: Delete takes the picked one away, Esc lets go
+    // of the one being drawn, or closes the panel
+    if let Some(m) = &mut ed.marking {
+        if input.any_just_pressed([KeyCode::Delete, KeyCode::Backspace]) {
+            if let Some(i) = m.picked.take().filter(|i| *i < m.spots.rects.len()) {
+                m.spots.rects.remove(i);
+                m.unsaved = true;
+            }
+        }
+        if input.just_pressed(KeyCode::Escape) {
+            if m.start.take().is_none() {
+                ed.marking = None;
+            }
+        }
+        return;
+    }
     if input.just_pressed(KeyCode::Tab) {
         ed.flip();
     }
@@ -2007,6 +2121,9 @@ fn mouse(
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
 ) {
     let ed = &mut *ed;
+    if ed.marking.is_some() {
+        return;
+    }
     let (Ok(window), Ok((cam, cam_at))) = (windows.single(), cams.single()) else { return };
     let view = view_rect(window);
     let free = input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
@@ -2628,6 +2745,14 @@ fn load_textures(
         // and pictures that were saved again are read again (hot reload)
         let changed = library.stamps.iter().filter(|(file, at)| **at != changed_at(&texture::full_path(path, file))).map(|x| x.0.clone());
         let back: Vec<String> = back.into_iter().chain(changed).collect();
+        // and hotspots that were changed are read again
+        let stale: Vec<String> = library.spots.iter().filter(|(file, (at, _))| *at != changed_at(&texture::hotspots_path(&texture::full_path(path, file)))).map(|x| x.0.clone()).collect();
+        if !stale.is_empty() {
+            for file in stale {
+                library.spots.remove(&file);
+            }
+            ed.touch();
+        }
         for file in back {
             ed.broken.remove(&file);
             library.pictures.remove(&file);
@@ -3167,14 +3292,22 @@ fn box_transform(b: &WallBox) -> Transform {
     }
 }
 
+/// How a texture lies on a wall: its tile size, whether it's fitted, and its hotspots.
+#[derive(Clone, PartialEq, Debug)]
+struct Layout {
+    tile: f64,
+    fit: bool,
+    spots: Vec<texture::Hotspot>,
+}
+
 /// Boxes joined into one mesh where they stand, a texture laid out on each the way it would be on
 /// the whole wall.
-fn boxes_mesh(boxes: &[WallBox], layout: Option<(f64, bool)>) -> Mesh {
+fn boxes_mesh(boxes: &[WallBox], layout: Option<&Layout>) -> Mesh {
     let mut out: Option<Mesh> = None;
     for b in boxes {
         let mut cube: Mesh = Cuboid::new(1.0, 1.0, 1.0).into();
-        if let Some((tile, fit)) = layout {
-            set_box_uvs(&mut cube, b, tile, fit);
+        if let Some(l) = layout {
+            set_box_uvs(&mut cube, b, l.tile, l.fit, &l.spots);
         }
         let cube = cube.transformed_by(box_transform(b));
         match &mut out {
@@ -3188,7 +3321,7 @@ fn boxes_mesh(boxes: &[WallBox], layout: Option<(f64, bool)>) -> Mesh {
 }
 
 /// A wall's own mesh of the pieces round its doors and windows.
-fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &[WallBox], layout: Option<(f64, bool)>) -> Handle<Mesh> {
+fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &[WallBox], layout: Option<&Layout>) -> Handle<Mesh> {
     let mesh = boxes_mesh(pieces, layout);
     if let Some(h) = own.clone() {
         if let Some(mut m) = meshes.get_mut(&h) {
@@ -3215,10 +3348,10 @@ fn show_glass(commands: &mut Commands, meshes: &mut Assets<Mesh>, look: &Look, h
 }
 
 /// A wall's own cube with its texture laid out on it.
-fn laid_out(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, b: &WallBox, tile: f64, fit: bool) -> Handle<Mesh> {
+fn laid_out(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, b: &WallBox, l: &Layout) -> Handle<Mesh> {
     let handle = own.get_or_insert_with(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
     if let Some(mut mesh) = meshes.get_mut(&*handle) {
-        set_box_uvs(&mut mesh, b, tile, fit);
+        set_box_uvs(&mut mesh, b, l.tile, l.fit, &l.spots);
     }
     handle.clone()
 }
@@ -3228,7 +3361,7 @@ struct Shown {
     entity: Entity,
     at: WallBox,
     /// how the texture lies on it, if it has one
-    layout: Option<(f64, bool)>,
+    layout: Option<Layout>,
     material: Handle<StandardMaterial>,
     /// its own cube, if it has a texture
     mesh: Option<Handle<Mesh>>,
@@ -3241,6 +3374,144 @@ struct Shown {
     /// what's left of it round its doors and windows, and its windows' glass
     pieces: Pieces,
     glass: Option<Entity>,
+}
+
+/// The hotspot panel: dragging on the texture marks a hotspot, clicking one picks it (Delete takes
+/// it away). Hotspots snap to a grid across the picture unless snapping is off or Alt is held,
+/// and they're written beside the picture as soon as they change, so the walls behind the panel
+/// show them straight away.
+#[allow(clippy::too_many_arguments)]
+fn mark_hotspots(
+    mut ed: ResMut<Ed>,
+    mut library: ResMut<Library>,
+    images: Res<Assets<Image>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    input: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut panel: Query<&mut Node, With<HotspotPanel>>,
+    mut picture: Query<(&ComputedNode, &UiGlobalTransform, &mut ImageNode, &mut Node), (With<HotspotPicture>, Without<HotspotPanel>)>,
+    mut boxes: Query<(&HotspotBox, &mut Node, &mut BorderColor), (Without<HotspotPicture>, Without<HotspotPanel>)>,
+    mut title: Query<&mut Text, With<HotspotTitle>>,
+) {
+    let ed = &mut *ed;
+    let (Ok(mut panel), Ok((node, at, mut image, mut picture_node)), Ok(window)) = (panel.single_mut(), picture.single_mut(), windows.single()) else { return };
+    let Some(m) = &mut ed.marking else {
+        panel.display = Display::None;
+        return;
+    };
+    // the picture has to be there to mark it
+    let handle = match library.pictures.get(&m.file) {
+        Some(Picture::Ready { tiled, .. }) => tiled.clone(),
+        _ => {
+            panel.display = Display::None;
+            return;
+        }
+    };
+    let Some(size) = images.get(&handle).map(|i| i.size()) else { return };
+    if m.spots.rects.is_empty() || m.spots.size.contains(&0) {
+        m.spots.size = [size.x, size.y];
+    }
+    if image.image != handle {
+        image.image = handle;
+    }
+    // the panel sits in the view's top left corner, as big as fits in half of it
+    let view = view_rect(window);
+    let most = Vec2::new(view.width() * 0.5, view.height() - ROW - MARK_PAD * 4.0).max(Vec2::splat(32.0));
+    let [w, h] = m.spots.size.map(|x| x.max(1) as f32);
+    let scale = (most.x / w).min(most.y / h);
+    let shown = Vec2::new(w * scale, h * scale).floor();
+    panel.display = Display::Flex;
+    panel.left = Val::Px(view.min.x + MARK_PAD);
+    panel.top = Val::Px(view.min.y + MARK_PAD);
+    if picture_node.width != Val::Px(shown.x) || picture_node.height != Val::Px(shown.y) {
+        (picture_node.width, picture_node.height) = (Val::Px(shown.x), Val::Px(shown.y));
+    }
+
+    // the pointer on the picture, in its pixels, snapped
+    let inverse = node.inverse_scale_factor();
+    let area = Rect::from_center_size(at.translation * inverse, node.size() * inverse);
+    let pointer = ed.fake_pointer.or(window.cursor_position());
+    let inside = pointer.is_some_and(|p| area.contains(p));
+    let free = input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]) || !ed.set.grid_snap;
+    let pixel = pointer.map(|p| {
+        let f = ((p - area.min) / area.size().max(Vec2::ONE)).clamp(Vec2::ZERO, Vec2::ONE);
+        [0, 1].map(|i| {
+            let (total, at) = (m.spots.size[i], f[i]);
+            let step = if free { 1 } else { (total / MARK_STEPS).max(1) };
+            let snapped = ((at * total as f32 / step as f32).round() as u32) * step;
+            snapped.min(total)
+        })
+    });
+    if let Some(px) = pixel {
+        if buttons.just_pressed(MouseButton::Left) && inside {
+            m.start = Some(px);
+        }
+        if m.start.is_some() {
+            m.now = px;
+        }
+    }
+    if buttons.just_released(MouseButton::Left) {
+        if let Some(start) = m.start.take() {
+            let (x0, x1) = (start[0].min(m.now[0]), start[0].max(m.now[0]));
+            let (y0, y1) = (start[1].min(m.now[1]), start[1].max(m.now[1]));
+            if x1 > x0 && y1 > y0 {
+                if m.spots.rects.len() < MAX_HOTSPOTS {
+                    m.spots.rects.push([x0, y0, x1 - x0, y1 - y0]);
+                    m.picked = Some(m.spots.rects.len() - 1);
+                    m.unsaved = true;
+                }
+            } else {
+                // a click picks the smallest hotspot under it
+                let p = m.now;
+                m.picked = m.spots.rects.iter().enumerate().filter(|(_, r)| p[0] >= r[0] && p[0] <= r[0] + r[2] && p[1] >= r[1] && p[1] <= r[1] + r[3]).min_by_key(|(_, r)| r[2] as u64 * r[3] as u64).map(|x| x.0);
+            }
+        }
+    }
+
+    // written beside the picture, and the walls laid out again
+    if m.unsaved {
+        m.unsaved = false;
+        let picture = texture::full_path(&ed.path, &m.file);
+        ed.message = match texture::write_hotspots(&picture, &m.spots) {
+            Ok(()) => format!("{} hotspots on {}", m.spots.rects.len(), texture::short_name(&m.file)),
+            Err(why) => format!("Couldn't keep the hotspots: {}", why),
+        };
+        library.spots.remove(&m.file);
+        ed.rev += 1;
+        ed.shape_rev += 1;
+        ed.moved = None;
+    }
+
+    let Some(m) = &ed.marking else { return };
+    if let Ok(mut t) = title.single_mut() {
+        let words = format!("Hotspots: {}", texture::short_name(&m.file));
+        if t.0 != words {
+            t.0 = words;
+        }
+    }
+    let place = |r: [u32; 4], node: &mut Node| {
+        let pct = |a: u32, total: u32| Val::Percent(a as f32 * 100.0 / total.max(1) as f32);
+        (node.left, node.top, node.width, node.height) = (pct(r[0], m.spots.size[0]), pct(r[1], m.spots.size[1]), pct(r[2], m.spots.size[0]), pct(r[3], m.spots.size[1]));
+        node.display = Display::Flex;
+    };
+    for (which, mut node, mut border) in &mut boxes {
+        match which.0 {
+            Some(i) => match m.spots.rects.get(i) {
+                Some(r) => {
+                    place(*r, &mut node);
+                    let color = if m.picked == Some(i) { PICKED } else { SNAP_WALL };
+                    if border.top != color {
+                        *border = BorderColor::all(color);
+                    }
+                }
+                None => node.display = Display::None,
+            },
+            None => match m.start {
+                Some(s) => place([s[0].min(m.now[0]), s[1].min(m.now[1]), s[0].abs_diff(m.now[0]), s[1].abs_diff(m.now[1])], &mut node),
+                None => node.display = Display::None,
+            },
+        }
+    }
 }
 
 /// Brings the 3D walls in line with the document, touching only what changed. Swapping one
@@ -3323,8 +3594,9 @@ fn sync_walls(
         let pieces = ed.doc.pieces(*id, &b);
         // a wall with doors or windows is drawn as the pieces round them, all in one mesh
         let cut = pieces.solid.len() != 1 || !pieces.glass.is_empty();
+        let layout = surface.map(|s| Layout { tile: s.tile, fit: s.fit, spots: library.hotspots(&ed.path, &s.file) });
         if let Some(shown) = made.get(id) {
-            if shown.at == b && shown.pieces == pieces && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish {
+            if shown.at == b && shown.pieces == pieces && shown.look == look_now && shown.version == library.version && shown.surface.as_ref() == surface && shown.finish == wall.finish && shown.layout == layout {
                 continue;
             }
         }
@@ -3332,21 +3604,20 @@ fn sync_walls(
         let material = surface.and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
         // a wall with its own finish gets the material changed to match
         let material = with_finish(&mut mats, &mut finished, material, &wall.finish, look_now);
-        let layout = surface.map(|s| (s.tile, s.fit));
         let at = if cut { Transform::IDENTITY } else { box_transform(&b) };
         match made.get_mut(id) {
             Some(shown) => {
                 let Ok((mut tf, mut m, mut mesh)) = walls.get_mut(shown.entity) else { continue };
                 if shown.at != b || shown.layout != layout || shown.pieces != pieces {
                     *tf = at;
-                    mesh.0 = match layout {
-                        _ if cut => cut_mesh(&mut meshes, &mut shown.mesh, &pieces.solid, layout),
-                        Some((tile, fit)) => {
+                    mesh.0 = match &layout {
+                        _ if cut => cut_mesh(&mut meshes, &mut shown.mesh, &pieces.solid, layout.as_ref()),
+                        Some(l) => {
                             // a wall that had openings had its own mesh of their shape
                             if shown.pieces.solid.len() != 1 || !shown.pieces.glass.is_empty() {
                                 shown.mesh = None;
                             }
-                            laid_out(&mut meshes, &mut shown.mesh, &b, tile, fit)
+                            laid_out(&mut meshes, &mut shown.mesh, &b, l)
                         }
                         None => {
                             shown.mesh = None;
@@ -3369,9 +3640,9 @@ fn sync_walls(
             }
             None => {
                 let mut own = None;
-                let mesh = match layout {
-                    _ if cut => cut_mesh(&mut meshes, &mut own, &pieces.solid, layout),
-                    Some((tile, fit)) => laid_out(&mut meshes, &mut own, &b, tile, fit),
+                let mesh = match &layout {
+                    _ if cut => cut_mesh(&mut meshes, &mut own, &pieces.solid, layout.as_ref()),
+                    Some(l) => laid_out(&mut meshes, &mut own, &b, l),
                     None => look.cube.clone(),
                 };
                 let entity = commands.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), at, WallMark)).id();
@@ -3984,6 +4255,7 @@ fn show_text(
             Btn::Grid => ed.set.show_grid,
             Btn::Flip => true,
             Btn::Fit => wall.and_then(|(_, w, _)| w.surface.as_ref()).is_some_and(|s| s.fit),
+            Btn::Hotspots => ed.marking.is_some(),
             Btn::Texture(i) => matches!(ed.drag, Drag::Texture { index } if index == *i),
             _ => false,
         };
@@ -4374,7 +4646,7 @@ fn drive(
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     nodes: Query<(&Btn, &UiGlobalTransform)>,
     mut press: Query<(Option<&Btn>, Option<&TreeRow>, Option<&TreeToggle>, &mut Interaction)>,
-    _touches: MessageWriter<TouchInput>,
+    marked: Query<(&ComputedNode, &UiGlobalTransform), With<HotspotPicture>>,
     mut files: MessageWriter<FileDragAndDrop>,
     mut closing: MessageWriter<WindowCloseRequested>,
     time: Res<Time>,
@@ -4673,6 +4945,83 @@ fn drive(
             442 => press_btn(Btn::Ceilings),
             640 => shot(&mut commands, "floor_3d_open.png"),
             650 => {
+                closing.write(WindowCloseRequested { window: window_entity });
+            }
+            _ => {}
+        }
+        return;
+    }
+    // `hotspot`: on a level whose walls have a texture, opens the hotspot panel, drags out a trim
+    // across the top of the picture and a panel below it, picks and takes one away, and takes
+    // pictures of the walls before, during and after
+    if mode == "hotspot" {
+        if window.physical_cursor_position().is_some() {
+            window.set_physical_cursor_position(None);
+        }
+        *frame += 1;
+        let ed = &mut *ed;
+        let shot = |commands: &mut Commands, name: &str| {
+            if let Ok(dir) = std::env::var("EZA_EDIT_DRIVE_SHOTS") {
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(Path::new(&dir).join(name)));
+            }
+        };
+        // a point on the texture in the panel, from 0 to 1 across it
+        let on_picture = |f: Vec2| {
+            marked.single().ok().map(|(node, at)| {
+                let inverse = node.inverse_scale_factor();
+                let area = Rect::from_center_size(at.translation * inverse, node.size() * inverse);
+                area.min + area.size() * f
+            })
+        };
+        let spots = |ed: &Ed| ed.marking.as_ref().map(|m| format!("{:?} picked {:?}", m.spots.rects, m.picked));
+        let mut drag = |ed: &mut Ed, n: u32, from: Vec2, to: Vec2| match n {
+            0 => {
+                ed.fake_pointer = on_picture(from);
+                buttons.press(MouseButton::Left);
+            }
+            2 => ed.fake_pointer = on_picture(to),
+            4 => buttons.release(MouseButton::Left),
+            _ => {}
+        };
+        match *frame {
+            5 => {
+                ed.flip();
+                (ed.eye, ed.yaw, ed.pitch) = (Vec3::new(10.5, 4.5, 13.0), 0.45, -0.3);
+                ed.selected = ed.doc.walls.keys().next().copied();
+                ed.relight();
+            }
+            60 => shot(&mut commands, "hotspot_before.png"),
+            70 => {
+                if let Some((.., mut i)) = press.iter_mut().find(|(b, ..)| *b == Some(&Btn::Hotspots)) {
+                    *i = Interaction::Pressed;
+                }
+            }
+            80 => println!("opened: {:?}", spots(ed)),
+            90..=94 => drag(ed, *frame - 90, Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.125)),
+            100..=104 => drag(ed, *frame - 100, Vec2::new(0.0, 0.13), Vec2::new(0.5, 1.0)),
+            110..=114 => drag(ed, *frame - 110, Vec2::new(0.51, 0.13), Vec2::new(0.74, 0.37)),
+            120 => println!("marked three: {:?} / {}", spots(ed), ed.message),
+            // a click on the panel picks it, and Delete takes it away
+            130..=134 => drag(ed, *frame - 130, Vec2::new(0.25, 0.6), Vec2::new(0.25, 0.6)),
+            140 => {
+                println!("clicked the panel: {:?}", spots(ed));
+                keyboard.press(KeyCode::Delete);
+            }
+            142 => keyboard.release(KeyCode::Delete),
+            150 => {
+                let kept = texture::read_hotspots(&texture::full_path(&ed.path, "textures/trim.png"));
+                println!("deleted it: {:?} / file {:?}", spots(ed), kept.map(|h| h.rects));
+                shot(&mut commands, "hotspot_marking.png");
+            }
+            160 => {
+                keyboard.press(KeyCode::Escape);
+            }
+            162 => keyboard.release(KeyCode::Escape),
+            170 => {
+                println!("closed: {:?}", spots(ed));
+                shot(&mut commands, "hotspot_after.png");
+            }
+            180 => {
                 closing.write(WindowCloseRequested { window: window_entity });
             }
             _ => {}

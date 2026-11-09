@@ -1,0 +1,5 @@
+opened: Some("[] picked None")
+marked three: Some("[[0, 0, 256, 32], [0, 32, 128, 224], [128, 32, 64, 64]] picked Some(2)") / 3 hotspots on trim
+clicked the panel: Some("[[0, 0, 256, 32], [0, 32, 128, 224], [128, 32, 64, 64]] picked Some(1)")
+deleted it: Some("[[0, 0, 256, 32], [128, 32, 64, 64]] picked None") / file Ok([[0, 0, 256, 32], [128, 32, 64, 64]])
+closed: None

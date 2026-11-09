@@ -631,11 +631,12 @@ fn sphere_mesh(r: f32, seg: u32, nz: &Option<NoiseCfg>) -> Mesh {
 
 // ---------- systems ----------
 
-/// Lays a texture out on a unit cube standing where `b` is. Only the texture coordinates change.
-pub fn set_box_uvs(mesh: &mut Mesh, b: &crate::level::WallBox, tile: f64, fit: bool) {
+/// Lays a texture out on a unit cube standing where `b` is, each face on the hotspot that suits
+/// it if the texture has any. Only the texture coordinates change.
+pub fn set_box_uvs(mesh: &mut Mesh, b: &crate::level::WallBox, tile: f64, fit: bool, spots: &[crate::texture::Hotspot]) {
     use bevy::render::mesh::VertexAttributeValues::Float32x3;
     let (Some(Float32x3(points)), Some(Float32x3(normals))) = (mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.attribute(Mesh::ATTRIBUTE_NORMAL)) else { return };
-    let uvs: Vec<[f32; 2]> = points.iter().zip(normals).map(|(p, n)| crate::texture::box_uv(b, *p, *n, tile, fit)).collect();
+    let uvs: Vec<[f32; 2]> = points.iter().zip(normals).map(|(p, n)| crate::texture::box_uv_spots(b, *p, *n, tile, fit, spots)).collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
 }
 
@@ -693,6 +694,8 @@ pub fn missing_image() -> Image {
 struct Pictures<'a> {
     images: &'a mut Assets<Image>,
     cache: &'a mut HashMap<String, Handle<Image>>,
+    /// each texture's hotspots
+    spots: HashMap<String, Vec<crate::texture::Hotspot>>,
     /// the script's folder, which texture files are named from
     dir: &'a Path,
 }
@@ -705,6 +708,22 @@ impl Pictures<'_> {
     /// A normal map: bumps for the light to catch, laid out like the texture.
     fn normals(&mut self, file: &str, fit: bool) -> Handle<Image> {
         self.read(file, fit, true)
+    }
+
+    /// A texture's hotspots, read once.
+    fn hotspots(&mut self, file: &str) -> Vec<crate::texture::Hotspot> {
+        if let Some(s) = self.spots.get(file) {
+            return s.clone();
+        }
+        let spots = match crate::texture::read_hotspots(&self.dir.join(file)) {
+            Ok(h) => h.spots(),
+            Err(why) => {
+                eprintln!("[Warning] can't use the hotspots of \"{}\": {}", file, why);
+                vec![]
+            }
+        };
+        self.spots.insert(file.to_string(), spots.clone());
+        spots
     }
 
     fn read(&mut self, file: &str, fit: bool, numbers: bool) -> Handle<Image> {
@@ -774,7 +793,8 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
                     yaw: vec3(o.get("rotation"), Vec3::ZERO).y as f64,
                 };
                 let mut cube: Mesh = Cuboid::new(1.0, 1.0, 1.0).into();
-                set_box_uvs(&mut cube, &b, num(o, "tile", 1.0).max(0.01) as f64, fit);
+                let spots = picture.as_ref().map_or(vec![], |file| pictures.hotspots(file));
+                set_box_uvs(&mut cube, &b, num(o, "tile", 1.0).max(0.01) as f64, fit, &spots);
                 // a normal map needs to know which way along the surface its bumps lean
                 if normal_map.is_some() {
                     let _ = cube.generate_tangents();
@@ -945,7 +965,7 @@ fn dyn_sync(
                         spawn_sprite(&mut commands, rt, &mut images, &mut atlases, &o, Source::Dyn(id), 0.5)
                     } else {
                         let dir = rt.it.resolve_path(".");
-                        let mut pictures = Pictures { images: &mut images, cache: &mut rt.textures, dir: &dir };
+                        let mut pictures = Pictures { images: &mut images, cache: &mut rt.textures, spots: HashMap::new(), dir: &dir };
                         spawn_visual(&mut commands, &mut meshes, &mut mats, &mut pictures, &o, &None, Source::Dyn(id))
                     };
                     reg.insert(id, e);
@@ -1183,7 +1203,7 @@ fn build_world(
     if let Some(Value::Obj(scene)) = rt.it.global("scene") {
         if let Some(Value::List(ch)) = scene.get("children") {
             let dir = rt.it.resolve_path(".");
-            let mut pictures = Pictures { images: &mut *images, cache: &mut rt.textures, dir: &dir };
+            let mut pictures = Pictures { images: &mut *images, cache: &mut rt.textures, spots: HashMap::new(), dir: &dir };
             for (i, c) in ch.iter().enumerate() {
                 spawn_node(&mut commands, &mut meshes, &mut mats, &mut pictures, c, vec![i], None, &mut cam, &mut have_light);
             }

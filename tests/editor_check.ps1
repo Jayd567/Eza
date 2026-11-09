@@ -134,7 +134,25 @@ try {
         Write-Host "Doors and windows: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 7. flipping between the views over and over doesn't stall
+    # 7. hotspots: marking them on a texture in its panel, picking one and taking it away
+    Copy-Item -Recurse (Join-Path $PSScriptRoot "editor\trim") (Join-Path $work "trim")
+    $env:EZA_EDIT_DRIVE = "hotspot"
+    $hotspot = & $Eza edit (Join-Path $work "trim\trim.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\hotspot.expected")
+    $diff = Compare-Object $expected $hotspot
+    if ($diff) {
+        $failed = $true
+        Write-Host "Hotspots: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Hotspots: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 8. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS

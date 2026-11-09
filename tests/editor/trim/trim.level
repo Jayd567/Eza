@@ -1,0 +1,58 @@
+{
+ "eza_level": 5,
+ "next_id": 8,
+ "vertices": [
+  {
+   "id": 1,
+   "x": 0,
+   "z": 0
+  },
+  {
+   "id": 2,
+   "x": 8,
+   "z": 0
+  },
+  {
+   "id": 3,
+   "x": 8,
+   "z": 6
+  },
+  {
+   "id": 4,
+   "x": 0,
+   "z": 6
+  }
+ ],
+ "walls": [
+  {
+   "id": 5,
+   "a": 1,
+   "b": 2,
+   "height": 3,
+   "thickness": 0.25,
+   "texture": "textures/trim.png",
+   "tile": 4,
+   "fit": false
+  },
+  {
+   "id": 6,
+   "a": 2,
+   "b": 3,
+   "height": 0.5,
+   "thickness": 0.25,
+   "texture": "textures/trim.png",
+   "tile": 4,
+   "fit": false
+  },
+  {
+   "id": 7,
+   "a": 3,
+   "b": 4,
+   "height": 3,
+   "thickness": 0.25,
+   "texture": "textures/trim.png",
+   "tile": 4,
+   "fit": false
+  }
+ ]
+}

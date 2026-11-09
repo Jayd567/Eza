@@ -163,6 +163,150 @@ pub fn box_uv(b: &WallBox, local: [f32; 3], normal: [f32; 3], tile: f64, fit: bo
     [u as f32, v as f32]
 }
 
+/// A rectangle on a texture that a face can take its picture from, so the face's edges land on
+/// the picture's own edges (a trim, a panel, a row of bricks) instead of cutting through it
+/// anywhere. Measured from 0 to 1 across the picture, from its top left.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Hotspot {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// How near an edge of the picture a hotspot's edge has to be to count as on it.
+const ON_EDGE: f64 = 1e-6;
+
+impl Hotspot {
+    /// A hotspot right across the picture one way repeats that way without a seam: across, then
+    /// down.
+    pub fn repeats(&self) -> [bool; 2] {
+        [self.x <= ON_EDGE && self.x + self.w >= 1.0 - ON_EDGE, self.y <= ON_EDGE && self.y + self.h >= 1.0 - ON_EDGE]
+    }
+}
+
+/// A texture's hotspots as they're kept beside it, in the picture's own pixels: `size` is how big
+/// the picture was when they were marked.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Hotspots {
+    pub size: [u32; 2],
+    /// left, top, width, height
+    pub rects: Vec<[u32; 4]>,
+}
+
+impl Hotspots {
+    pub fn spots(&self) -> Vec<Hotspot> {
+        let [w, h] = self.size.map(|x| x.max(1) as f64);
+        self.rects.iter().filter(|r| r[2] > 0 && r[3] > 0).map(|r| Hotspot { x: r[0] as f64 / w, y: r[1] as f64 / h, w: r[2] as f64 / w, h: r[3] as f64 / h }).collect()
+    }
+}
+
+/// Where a picture's hotspots are kept: beside it, named after the whole file, so `brick.png` and
+/// `brick.jpg` keep their own.
+pub fn hotspots_path(picture: &Path) -> PathBuf {
+    let mut name = picture.as_os_str().to_owned();
+    name.push(".hotspots");
+    PathBuf::from(name)
+}
+
+/// A picture's hotspots. One without any is simply laid out by the meter.
+pub fn read_hotspots(picture: &Path) -> Result<Hotspots, String> {
+    use crate::value::Value;
+    let text = match std::fs::read_to_string(hotspots_path(picture)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Hotspots::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let damaged = || "its hotspots file is damaged".to_string();
+    let Value::Obj(doc) = crate::json::from_json(&text)? else { return Err(damaged()) };
+    let numbers = |v: &Value| -> Option<Vec<u32>> {
+        let Value::List(l) = v else { return None };
+        l.iter().map(|x| if let Value::Num(n) = x { (*n >= 0.0).then_some(*n as u32) } else { None }).collect()
+    };
+    let size = doc.get("size").and_then(numbers).filter(|s| s.len() == 2).ok_or_else(damaged)?;
+    let Some(Value::List(list)) = doc.get("rects") else { return Err(damaged()) };
+    let rects = list.iter().map(|r| numbers(r).filter(|r| r.len() == 4).map(|r| [r[0], r[1], r[2], r[3]]).ok_or_else(damaged)).collect::<Result<_, _>>()?;
+    Ok(Hotspots { size: [size[0], size[1]], rects })
+}
+
+/// Keeps a picture's hotspots beside it, or takes the file away when there are none.
+pub fn write_hotspots(picture: &Path, spots: &Hotspots) -> Result<(), String> {
+    use crate::value::{Obj, Value};
+    let path = hotspots_path(picture);
+    if spots.rects.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let numbers = |v: &[u32]| Value::list(v.iter().map(|x| Value::Num(*x as f64)).collect());
+    let mut doc = Obj::new("dict");
+    doc.set("eza_hotspots", Value::Num(1.0));
+    doc.set("size", numbers(&spots.size));
+    doc.set("rects", Value::list(spots.rects.iter().map(|r| numbers(r)).collect()));
+    crate::level::write_safely(&path, &crate::json::to_json(&Value::obj(doc))?)
+}
+
+/// The hotspot a face takes its picture from, and how.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Placed {
+    pub spot: Hotspot,
+    /// on its side: the picture's across runs up the face
+    pub turned: bool,
+    /// how many whole repeats each way, across then down, or 0 where it's stretched to fit
+    pub repeats: [f64; 2],
+}
+
+/// Picks the hotspot that suits a face `face` meters across and high, with one copy of the
+/// picture `tile` meters square. Each way, a hotspot that repeats is fitted with the nearest whole
+/// number of repeats, and one that doesn't is stretched; the one that has to stretch least wins.
+/// A hotspot may be turned on its side, which tall thin faces like a wall's ends need.
+pub fn choose(spots: &[Hotspot], face: [f64; 2], tile: f64) -> Option<Placed> {
+    let tile = tile.max(1e-6);
+    let mut best: Option<(f64, Placed)> = None;
+    for spot in spots.iter().filter(|s| s.w > 0.0 && s.h > 0.0) {
+        for turned in [false, true] {
+            let face = if turned { [face[1], face[0]] } else { face };
+            let natural = [spot.w * tile, spot.h * tile];
+            let repeats = spot.repeats();
+            let mut cost = if turned { 0.01 } else { 0.0 };
+            let mut n = [0.0; 2];
+            for i in 0..2 {
+                let length = face[i].max(1e-6);
+                let copies = if repeats[i] { (length / natural[i]).round().max(1.0) } else { 1.0 };
+                cost += (length / (copies * natural[i])).ln().abs();
+                n[i] = if repeats[i] { copies } else { 0.0 };
+            }
+            if best.is_none_or(|b| cost < b.0) {
+                best = Some((cost, Placed { spot: *spot, turned, repeats: n }));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// `box_uv`, for a texture with hotspots: each face of the box takes its picture from the one
+/// that suits it, and its edges land on that one's edges. Without any, it's `box_uv`.
+pub fn box_uv_spots(b: &WallBox, local: [f32; 3], normal: [f32; 3], tile: f64, fit: bool, spots: &[Hotspot]) -> [f32; 2] {
+    if fit || spots.is_empty() {
+        return box_uv(b, local, normal, tile, fit);
+    }
+    let (l, n) = (local.map(|x| x as f64), normal);
+    let side = |x: f32| if x < 0.0 { -1.0 } else { 1.0 };
+    // where on the face, from 0 to 1 the way it reads from outside, and how big the face is
+    let ((u, v), face) = if n[1].abs() > 0.5 {
+        ((l[0] + 0.5, l[2] + 0.5), [b.size[0], b.size[2]])
+    } else if n[2].abs() > 0.5 {
+        ((0.5 + side(n[2]) * l[0], 0.5 - l[1]), [b.size[0], b.size[1]])
+    } else {
+        ((0.5 - side(n[0]) * l[2], 0.5 - l[1]), [b.size[2], b.size[1]])
+    };
+    let Some(p) = choose(spots, face, tile) else { return box_uv(b, local, normal, tile, fit) };
+    let (u, v) = if p.turned { (v, 1.0 - u) } else { (u, v) };
+    let lay = |t: f64, start: f64, length: f64, repeats: f64| if repeats > 0.0 { start + t * repeats * length } else { start + t * length };
+    [lay(u, p.spot.x, p.spot.w, p.repeats[0]) as f32, lay(v, p.spot.y, p.spot.h, p.repeats[1]) as f32]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +387,63 @@ mod tests {
         let b = wall_box(9.0);
         assert_eq!(box_uv(&b, [-0.5, 0.5, 0.5], FRONT, 1.0, true), [0.0, 0.0]);
         assert_eq!(box_uv(&b, [0.5, -0.5, 0.5], FRONT, 1.0, true), [1.0, 1.0]);
+    }
+
+    /// A trim sheet: a strip of trim right across the top, a big panel, and a small square.
+    fn sheet() -> Vec<Hotspot> {
+        Hotspots { size: [256, 256], rects: vec![[0, 0, 256, 32], [0, 32, 128, 224], [128, 32, 64, 64]] }.spots()
+    }
+
+    #[test]
+    fn a_long_thin_face_takes_the_trim_and_repeats_it_a_whole_number_of_times() {
+        // the trim is 4 m by 0.5 m at 4 m a picture; a 9 m by 0.5 m face fits it twice
+        let p = choose(&sheet(), [9.0, 0.5], 4.0).unwrap();
+        assert_eq!((p.spot, p.turned, p.repeats), (sheet()[0], false, [2.0, 0.0]));
+    }
+
+    #[test]
+    fn a_tall_thin_face_takes_the_trim_turned_on_its_side() {
+        let p = choose(&sheet(), [0.5, 9.0], 4.0).unwrap();
+        assert_eq!((p.spot, p.turned), (sheet()[0], true));
+    }
+
+    #[test]
+    fn a_face_the_size_of_the_panel_takes_the_panel() {
+        let p = choose(&sheet(), [2.0, 3.5], 4.0).unwrap();
+        assert_eq!((p.spot, p.repeats), (sheet()[1], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_face_lands_on_its_hotspots_edges() {
+        // a wall 8 m long and 0.5 m tall: its front is the trim, twice across, top to bottom
+        let b = WallBox { center: [4.0, 0.25, 0.0], size: [8.0, 0.5, 0.2], yaw: 0.0 };
+        let uv = |x: f32, y: f32| box_uv_spots(&b, [x, y, 0.5], FRONT, 4.0, false, &sheet());
+        assert_eq!(uv(-0.5, 0.5), [0.0, 0.0]);
+        assert_eq!(uv(0.5, -0.5), [2.0, 0.125]);
+    }
+
+    #[test]
+    fn without_hotspots_or_when_fitted_a_face_is_laid_out_as_ever() {
+        let b = wall_box(4.0);
+        for (fit, spots) in [(false, vec![]), (true, sheet())] {
+            assert_eq!(box_uv_spots(&b, [0.5, 0.5, 0.5], FRONT, 1.0, fit, &spots), box_uv(&b, [0.5, 0.5, 0.5], FRONT, 1.0, fit));
+        }
+    }
+
+    #[test]
+    fn hotspots_are_kept_beside_their_picture() {
+        let dir = scratch("hotspots");
+        let picture = dir.join("trim.png");
+        assert_eq!(read_hotspots(&picture).unwrap(), Hotspots::default());
+        let spots = Hotspots { size: [256, 256], rects: vec![[0, 0, 256, 32], [128, 32, 64, 64]] };
+        write_hotspots(&picture, &spots).unwrap();
+        assert!(dir.join("trim.png.hotspots").exists());
+        assert_eq!(read_hotspots(&picture).unwrap(), spots);
+        // none left: the file goes
+        write_hotspots(&picture, &Hotspots { size: [256, 256], rects: vec![] }).unwrap();
+        assert!(!dir.join("trim.png.hotspots").exists());
+        std::fs::write(hotspots_path(&picture), "{\"size\": [1]}").unwrap();
+        assert!(read_hotspots(&picture).is_err());
     }
 
     #[test]
