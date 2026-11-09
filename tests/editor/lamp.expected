@@ -3,6 +3,6 @@ changed in the panel: at [2.0, 2.75, 2.0] brightness 375000 range 11.0 / undo st
 dragging: Moving lamp / x 4.00  z 3.00
 dragged: at [4.0, 2.75, 3.0] brightness 375000 range 11.0 / undo steps 5
 undone: at [2.0, 2.75, 2.0] brightness 375000 range 11.0
-hierarchy: house.level |   Part 1 |     Wall 10 |     Wall 11 |     Wall 12 |     Wall 13 |     Wall 14 |     Wall 15 |     Wall 16 |     Wall 17 |   Lamps |     Lamp 18
+hierarchy: house.level |   Walls |     Part 1 |       Wall 10 |       Wall 11 |       Wall 12 |       Wall 13 |       Wall 14 |       Wall 15 |       Wall 16 |       Wall 17 |   Floors |   Ceilings |   Doors & Windows |   Lamps |     Lamp 18
 deleted: lamps 0 selected false
 delete undone: lamps 1

@@ -7,4 +7,4 @@ drawn: floors 3 floor with 4 corners, bottom 0.00 thickness 0.10 / Ready
 undone: floors 2
 deleted: floors 2 corners 9
 picked in 2D: floor with 8 corners, bottom 0.00 thickness 0.10
-hierarchy: house.level |   Part 1 |     Wall 10 |     Wall 11 |     Wall 12 |     Wall 13 |     Wall 14 |     Wall 15 |     Wall 16 |     Wall 17 |   Floors |     Floor 18 |     Ceiling 19 |     Floor 24
+hierarchy: house.level |   Walls |     Part 1 |       Wall 10 |       Wall 11 |       Wall 12 |       Wall 13 |       Wall 14 |       Wall 15 |       Wall 16 |       Wall 17 |   Floors |     Floor 18 |     Floor 24 |   Ceilings |     Ceiling 19 |   Doors & Windows |   Lamps

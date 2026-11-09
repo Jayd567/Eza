@@ -16,7 +16,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::window::{FileDragAndDrop, PrimaryWindow, SystemCursorIcon, WindowCloseRequested};
 use bevy::window::CursorIcon;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -252,8 +252,6 @@ struct Ed {
     /// the selected door or window, and the one under the pointer
     opening: Option<u64>,
     opening_hover: Option<u64>,
-    /// ceilings show in 3D; off, they're out of the way to look into rooms from above
-    ceilings: bool,
     /// the hierarchy: its lines, the walls of each part, what's closed, the folder picked in it,
     /// the first line showing, where it is on screen, the wheel turned over it, the walls it lights
     tree: Vec<TreeLine>,
@@ -375,19 +373,55 @@ impl Ed {
         self.finish(before);
     }
 
+    /// Nothing stays selected that's gone, out of sight or locked.
     fn keep_selection_valid(&mut self) {
-        if self.selected.is_some_and(|id| !self.doc.walls.contains_key(&id)) {
+        if self.selected.is_some_and(|id| !self.doc.walls.contains_key(&id) || !self.picks(Group::Walls)) {
             self.selected = None;
         }
-        if self.lamp.is_some_and(|id| !self.doc.lamps.contains_key(&id)) {
+        if self.lamp.is_some_and(|id| !self.doc.lamps.contains_key(&id) || !self.picks(Group::Lamps)) {
             self.lamp = None;
         }
-        if self.floor.is_some_and(|id| !self.doc.floors.contains_key(&id)) {
+        if self.floor.is_some_and(|id| !self.doc.floors.get(&id).is_some_and(|f| self.picks(Group::of_floor(f)))) {
             self.floor = None;
         }
-        if self.opening.is_some_and(|id| !self.doc.openings.contains_key(&id)) {
+        if self.opening.is_some_and(|id| !self.doc.openings.contains_key(&id) || !self.picks(Group::Openings) || !self.picks(Group::Walls)) {
             self.opening = None;
         }
+    }
+
+    /// Whether a group is in sight.
+    fn shows(&self, g: Group) -> bool {
+        !self.doc.hidden.contains(&g)
+    }
+
+    /// Whether what's in a group can be picked and changed: it's in sight and not locked.
+    fn picks(&self, g: Group) -> bool {
+        self.shows(g) && !self.doc.locked.contains(&g)
+    }
+
+    /// Shows or hides a group, or locks or unlocks it. Not an undo step: it's how the level is
+    /// looked at, not what's in it, though it's kept with the level when it's saved.
+    fn toggle_group(&mut self, g: Group, lock: bool) {
+        let set = if lock { &mut self.doc.locked } else { &mut self.doc.hidden };
+        let now = !set.remove(&g);
+        if now {
+            set.insert(g);
+        }
+        let what = match (lock, now) {
+            (false, true) => "hidden",
+            (false, false) => "shown",
+            (true, true) => "locked",
+            (true, false) => "unlocked",
+        };
+        self.message = format!("{} {}", group_title(g), what);
+        self.keep_selection_valid();
+        self.touch();
+    }
+
+    /// Puts back which groups were hidden and locked, after the document was swapped for another
+    /// version of itself: undo doesn't show or hide anything.
+    fn keep_groups(&mut self, groups: (BTreeSet<Group>, BTreeSet<Group>)) {
+        (self.doc.hidden, self.doc.locked) = groups;
     }
 
     /// Selects one thing, or nothing: a wall, a lamp or a floor.
@@ -485,7 +519,9 @@ impl Ed {
         }
         if let Some(doc) = self.undo.pop() {
             self.jumps += 1;
+            let groups = (self.doc.hidden.clone(), self.doc.locked.clone());
             self.redo.push(std::mem::replace(&mut self.doc, doc));
+            self.keep_groups(groups);
             self.keep_selection_valid();
             self.touch();
         }
@@ -497,7 +533,9 @@ impl Ed {
         }
         if let Some(doc) = self.redo.pop() {
             self.jumps += 1;
+            let groups = (self.doc.hidden.clone(), self.doc.locked.clone());
             self.undo.push(std::mem::replace(&mut self.doc, doc));
+            self.keep_groups(groups);
             self.keep_selection_valid();
             self.touch();
         }
@@ -506,7 +544,9 @@ impl Ed {
     /// Esc: puts everything back as it was before the drag.
     fn cancel_drag(&mut self) {
         if let Some(doc) = self.before.take() {
+            let groups = (self.doc.hidden.clone(), self.doc.locked.clone());
             self.doc = doc;
+            self.keep_groups(groups);
         }
         self.drag = Drag::Idle;
         self.keep_selection_valid();
@@ -752,6 +792,7 @@ struct Thin;
 struct Look {
     wall: Handle<StandardMaterial>,
     floor: Handle<StandardMaterial>,
+    ceiling: Handle<StandardMaterial>,
     picked: Handle<StandardMaterial>,
     /// under the pointer, or moving along with the wall being dragged
     lit: Handle<StandardMaterial>,
@@ -946,6 +987,10 @@ mod icon {
     pub const LIGHTBULB: (char, char) = ('\u{f4d6}', '\u{f4e0}');
     pub const LAYER: (char, char) = ('\u{f4cb}', '\u{f4d5}');
     pub const CHEVRON_RIGHT: char = '\u{f2b0}';
+    pub const EYE: char = '\u{e5f2}';
+    pub const EYE_OFF: char = '\u{e5f5}';
+    pub const LOCK_CLOSED: char = '\u{e78f}';
+    pub const LOCK_OPEN: char = '\u{e795}';
     pub const CHEVRON_DOWN: char = '\u{f2a3}';
 }
 
@@ -974,9 +1019,12 @@ impl Fonts {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Item {
     Level,
+    /// the groups, each a folder: walls, floors, ceilings, doors and windows, lamps
+    Walls,
     Lamps,
     Lamp(u64),
     Floors,
+    Ceilings,
     Floor(u64),
     Openings,
     Opening(u64),
@@ -1007,6 +1055,39 @@ enum TreeText {
     Icon(usize),
     Label(usize),
     Detail(usize),
+    /// a group's buttons: show or hide it, lock or unlock it
+    Eye(usize),
+    Lock(usize),
+}
+
+/// A group's show or lock button on a row of the hierarchy, by row.
+#[derive(Component, Clone, Copy)]
+struct TreeToggle {
+    row: usize,
+    lock: bool,
+}
+
+/// The group a line of the hierarchy is the folder of.
+fn group_of(item: Item) -> Option<Group> {
+    match item {
+        Item::Walls => Some(Group::Walls),
+        Item::Floors => Some(Group::Floors),
+        Item::Ceilings => Some(Group::Ceilings),
+        Item::Openings => Some(Group::Openings),
+        Item::Lamps => Some(Group::Lamps),
+        _ => None,
+    }
+}
+
+/// The group a line of the hierarchy is in, folder or not.
+fn group_in(ed: &Ed, item: Item) -> Option<Group> {
+    match item {
+        Item::Part(_) | Item::Wall(_) => Some(Group::Walls),
+        Item::Lamp(_) => Some(Group::Lamps),
+        Item::Opening(_) => Some(Group::Openings),
+        Item::Floor(id) => ed.doc.floors.get(&id).map(Group::of_floor),
+        other => group_of(other),
+    }
 }
 
 /// The part of the window the level is shown in, in logical pixels.
@@ -1076,7 +1157,6 @@ pub fn run(file: &str) -> i32 {
         opening: None,
         opening_hover: None,
         jumps: 0,
-        ceilings: true,
         tree: vec![],
         groups: vec![],
         tree_closed: HashSet::new(),
@@ -1127,7 +1207,7 @@ pub fn run(file: &str) -> i32 {
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
         .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
+        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, keys, navigate, mouse).chain(), (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
         .run();
     0
 }
@@ -1157,8 +1237,9 @@ fn setup(
     let picked = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.62, 0.25), perceptual_roughness: 0.9, ..default() });
     let lit = mats.add(StandardMaterial { base_color: Color::srgb(0.90, 0.84, 0.70), perceptual_roughness: 0.9, ..default() });
     let floor = mats.add(StandardMaterial { base_color: Color::srgb(0.56, 0.54, 0.51), perceptual_roughness: 0.9, ..default() });
+    let ceiling = mats.add(StandardMaterial { base_color: Color::srgb(0.92, 0.91, 0.89), perceptual_roughness: 0.9, ..default() });
     let glass = mats.add(crate::engine::glass_material(None));
-    commands.insert_resource(Look { wall, floor, picked, lit, glass, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
+    commands.insert_resource(Look { wall, floor, ceiling, picked, lit, glass, cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)) });
     let (ask, asked) = channel::<String>();
     let (tell, answers) = channel();
     let level = ed.path.clone();
@@ -1294,6 +1375,12 @@ fn setup(
                             c.spawn((Text::new(""), fonts.inter(), TextColor(TEXT), TextLayout::no_wrap(), TreeText::Label(i)));
                         });
                         r.spawn((Text::new(""), fonts.mono(), TextColor(TEXT_DIM), TextLayout::no_wrap(), TreeText::Detail(i)));
+                        for lock in [false, true] {
+                            let node = Node { width: Val::Px(ICON_SIZE + 4.0), height: Val::Px(ROW), flex_shrink: 0.0, justify_content: JustifyContent::Center, align_items: AlignItems::Center, margin: UiRect::left(Val::Px(if lock { 0.0 } else { 6.0 })), ..default() };
+                            r.spawn((clickable(), node, TreeToggle { row: i, lock })).with_children(|c| {
+                                c.spawn((Text::new(""), fonts.icon(false), TextColor(TEXT_DIM), if lock { TreeText::Lock(i) } else { TreeText::Eye(i) }));
+                            });
+                        }
                     });
                 }
             });
@@ -1595,10 +1682,7 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             }
             Btn::Floor => ed.tool = Tool::Floor,
             Btn::Ceiling => ed.tool = Tool::Ceiling,
-            Btn::Ceilings => {
-                ed.ceilings = !ed.ceilings;
-                ed.relight();
-            }
+            Btn::Ceilings => ed.toggle_group(Group::Ceilings, false),
             Btn::FloorHeight(d) => ed.change_floor(|f| f.bottom = step(f.bottom + d as f64 * FLOOR_HEIGHT_STEP, FLOOR_HEIGHT_STEP)),
             Btn::FloorThickness(d) => ed.change_floor(|f| f.thickness = (f.thickness + d as f64 * FLOOR_THICKNESS_STEP).max(MIN_FLOOR_THICKNESS)),
             Btn::FloorRoughness(d) => ed.change_floor(|f| f.finish.roughness = step(f.finish.roughness + d as f64 * ROUGHNESS_STEP, ROUGHNESS_STEP).clamp(0.0, 1.0)),
@@ -2131,26 +2215,32 @@ fn mouse(
                     View::Walk => ray.and_then(|r| {
                         let (o, d) = (r.origin, *r.direction);
                         let (o, d) = ([o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64]);
-                        let wall = Level::ray_into(&ed.boxes, o, d);
+                        let wall = wall_in_sight(ed, o, d);
                         // a floor in front of a wall is what's pointed at
-                        let floor = ed.doc.pick_floor_ray(o, d, ed.ceilings);
+                        let floor = floor_in_sight(ed, o, d);
                         match (wall, floor) {
                             (Some(w), Some(f)) if f.1 < w.1 => None,
                             (w, _) => w.map(|x| x.0),
                         }
                     }),
-                };
+                }
+                // a locked wall is still in the way of what's behind it, but can't be picked
+                .filter(|_| ed.picks(Group::Walls));
             }
         }
         let floor = spot.filter(|_| part.is_none() && grip.is_none() && wall.is_none() && !(ed.view == View::Top && ed.tool == Tool::Draw && !painting)).and_then(|_| match ed.view {
-            View::Top => ground.and_then(|g| ed.doc.pick_floor(g, false)),
+            View::Top => ground.and_then(|g| ed.doc.pick_floor_where(g, |f| !f.ceiling && ed.shows(Group::Floors))),
             View::Walk => ray.and_then(|r| {
                 let (o, d) = (r.origin, *r.direction);
-                ed.doc.pick_floor_ray([o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64], ed.ceilings).map(|x| x.0)
+                let (o, d) = ([o.x as f64, o.y as f64, o.z as f64], [d.x as f64, d.y as f64, d.z as f64]);
+                let floor = floor_in_sight(ed, o, d)?;
+                // not through a wall that's in sight, locked or not
+                wall_in_sight(ed, o, d).is_none_or(|w| floor.1 < w.1).then_some(floor.0)
             }),
-        });
+        })
+        .filter(|id| ed.doc.floors.get(id).is_some_and(|f| ed.picks(Group::of_floor(f))));
         // lamps are small, so one near the pointer comes before the walls around it
-        let lamp = spot.filter(|_| !painting && ed.tool != Tool::Draw && part.is_none() && grip.is_none()).and_then(|(c, ..)| {
+        let lamp = spot.filter(|_| !painting && ed.tool != Tool::Draw && part.is_none() && grip.is_none() && ed.picks(Group::Lamps)).and_then(|(c, ..)| {
             ed.doc
                 .lamps
                 .iter()
@@ -2165,7 +2255,7 @@ fn mouse(
         });
         // a door or window comes before the wall it's in, except to the tools that make them
         let making = matches!(ed.tool, Tool::Door | Tool::Window) || (ed.view == View::Top && ed.tool == Tool::Draw);
-        let opening = spot.filter(|_| !painting && !making && part.is_none() && grip.is_none() && lamp.is_none()).and_then(|_| opening_under(ed, ground, ray, per_pixel));
+        let opening = spot.filter(|_| !painting && !making && part.is_none() && grip.is_none() && lamp.is_none() && ed.picks(Group::Openings) && ed.picks(Group::Walls)).and_then(|_| opening_under(ed, ground, ray, per_pixel));
         let wall = if lamp.is_some() || opening.is_some() { None } else { wall };
         let floor = if lamp.is_some() || opening.is_some() { None } else { floor };
         if ed.opening_hover != opening {
@@ -2247,6 +2337,20 @@ fn mouse(
             Grip::Side | Grip::Corner(_) => Drag::Thickness { id },
         };
         ed.touch();
+        return;
+    }
+
+    // a tool makes nothing in a group that's out of sight or locked
+    let makes: &[Group] = match ed.tool {
+        Tool::Draw if ed.view == View::Top => &[Group::Walls],
+        Tool::Door | Tool::Window => &[Group::Openings, Group::Walls],
+        Tool::Lamp => &[Group::Lamps],
+        Tool::Floor => &[Group::Floors],
+        Tool::Ceiling => &[Group::Ceilings],
+        _ => &[],
+    };
+    if let Some(g) = makes.iter().find(|g| !ed.picks(**g)) {
+        ed.message = format!("{} are {}", group_title(*g), if ed.shows(*g) { "locked" } else { "hidden" });
         return;
     }
 
@@ -2403,6 +2507,27 @@ fn wall_point(ed: &Ed, wall: u64, ground: Option<P>, ray: Option<Ray3d>) -> Opti
     }
 }
 
+/// The first wall in sight a ray meets, locked or not, with how far along the ray.
+fn wall_in_sight(ed: &Ed, from: [f64; 3], dir: [f64; 3]) -> Option<(u64, f64)> {
+    ed.shows(Group::Walls).then(|| Level::ray_into(&ed.boxes, from, dir)).flatten()
+}
+
+/// The first floor or ceiling in sight a ray meets, locked or not.
+fn floor_in_sight(ed: &Ed, from: [f64; 3], dir: [f64; 3]) -> Option<(u64, f64)> {
+    ed.doc.pick_floor_ray_where(from, dir, |f| ed.shows(Group::of_floor(f)))
+}
+
+/// What a group is called where the editor names it.
+fn group_title(g: Group) -> &'static str {
+    match g {
+        Group::Walls => "Walls",
+        Group::Floors => "Floors",
+        Group::Ceilings => "Ceilings",
+        Group::Openings => "Doors & Windows",
+        Group::Lamps => "Lamps",
+    }
+}
+
 /// The door or window under the pointer.
 fn opening_under(ed: &Ed, ground: Option<P>, ray: Option<Ray3d>, per_pixel: f32) -> Option<u64> {
     match ed.view {
@@ -2425,9 +2550,9 @@ fn opening_under(ed: &Ed, ground: Option<P>, ray: Option<Ray3d>, per_pixel: f32)
         View::Walk => {
             let r = ray?;
             let (o, d) = ([r.origin.x as f64, r.origin.y as f64, r.origin.z as f64], [r.direction.x as f64, r.direction.y as f64, r.direction.z as f64]);
-            let (wall, t) = Level::ray_into(&ed.boxes, o, d)?;
+            let (wall, t) = wall_in_sight(ed, o, d)?;
             // a floor in front of it hides it
-            if ed.doc.pick_floor_ray(o, d, ed.ceilings).is_some_and(|f| f.1 < t) {
+            if floor_in_sight(ed, o, d).is_some_and(|f| f.1 < t) {
                 return None;
             }
             let at = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
@@ -2628,7 +2753,7 @@ fn sync_floors(
     });
     for (id, f) in &ed.doc.floors {
         let look_now: u8 = if ed.floor == Some(*id) { 2 } else if ed.floor_hover == Some(*id) { 1 } else { 0 };
-        let shown = !f.ceiling || (ed.view == View::Walk && ed.ceilings);
+        let shown = ed.shows(Group::of_floor(f)) && (!f.ceiling || ed.view == View::Walk);
         let key = format!("{:?} {:?} {} {} {}", ed.doc.outline(*id), f, look_now, shown, library.version);
         if made.get(id).is_some_and(|m| m.1 == key) {
             continue;
@@ -2643,7 +2768,8 @@ fn sync_floors(
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, slab.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, slab.uvs);
         mesh.insert_indices(Indices::U32(slab.indices));
-        let plain = [&look.floor, &look.lit, &look.picked][look_now as usize];
+        // floors darker than walls and ceilings lighter, so which is which reads at a glance
+        let plain = [if f.ceiling { &look.ceiling } else { &look.floor }, &look.lit, &look.picked][look_now as usize];
         let material = f.surface.as_ref().and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
         let material = with_finish(&mut mats, &mut finished, material, &f.finish, look_now);
         let mesh = meshes.add(mesh);
@@ -2725,51 +2851,52 @@ fn sync_lamps(ed: Res<Ed>, mut commands: Commands, mut lights: Query<(Entity, &L
     }
 }
 
-/// The hierarchy's lines: the level, a folder for each group of joined walls, and their walls.
+/// The hierarchy's lines: the level, then a folder for each group (walls, floors, ceilings,
+/// doors and windows, lamps), always there so a group can be hidden or locked before anything
+/// is in it. Walls are sorted further into parts: the walls joined to each other.
 fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
     let open = |item: Item| !ed.tree_closed.contains(&item);
     let name = ed.path.file_name().map_or("Level".to_string(), |n| n.to_string_lossy().to_string());
-    let has_any = !ed.groups.is_empty() || !ed.doc.lamps.is_empty() || !ed.doc.floors.is_empty() || !ed.doc.openings.is_empty();
-    let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: has_any.then(|| open(Item::Level)) }];
+    let mut out = vec![TreeLine { depth: 0, item: Item::Level, label: name, detail: String::new(), open: Some(open(Item::Level)) }];
     if !open(Item::Level) {
         return out;
     }
-    for (n, walls) in ed.groups.iter().enumerate() {
-        let item = Item::Part(walls[0]);
-        out.push(TreeLine { depth: 1, item, label: format!("Part {}", n + 1), detail: walls.len().to_string(), open: Some(open(item)) });
-        if open(item) {
-            for id in walls {
-                let detail = ed.doc.walls.get(id).and_then(|w| w.surface.as_ref()).map_or(String::new(), |s| texture::short_name(&s.file));
-                out.push(TreeLine { depth: 2, item: Item::Wall(*id), label: format!("Wall {}", id), detail, open: None });
+    let folder = |out: &mut Vec<TreeLine>, item: Item, count: usize| {
+        let label = group_of(item).map_or("", group_title).to_string();
+        out.push(TreeLine { depth: 1, item, label, detail: count.to_string(), open: (count > 0).then(|| open(item)) });
+        count > 0 && open(item)
+    };
+    if folder(&mut out, Item::Walls, ed.doc.walls.len()) {
+        for (n, walls) in ed.groups.iter().enumerate() {
+            let item = Item::Part(walls[0]);
+            out.push(TreeLine { depth: 2, item, label: format!("Part {}", n + 1), detail: walls.len().to_string(), open: Some(open(item)) });
+            if open(item) {
+                for id in walls {
+                    let detail = ed.doc.walls.get(id).and_then(|w| w.surface.as_ref()).map_or(String::new(), |s| texture::short_name(&s.file));
+                    out.push(TreeLine { depth: 3, item: Item::Wall(*id), label: format!("Wall {}", id), detail, open: None });
+                }
             }
         }
     }
-    if !ed.doc.floors.is_empty() {
-        out.push(TreeLine { depth: 1, item: Item::Floors, label: "Floors".to_string(), detail: ed.doc.floors.len().to_string(), open: Some(open(Item::Floors)) });
-        if open(Item::Floors) {
-            for (id, f) in &ed.doc.floors {
+    for (item, ceiling) in [(Item::Floors, false), (Item::Ceilings, true)] {
+        let these: Vec<_> = ed.doc.floors.iter().filter(|(_, f)| f.ceiling == ceiling).collect();
+        if folder(&mut out, item, these.len()) {
+            for (id, f) in these {
                 let detail = f.surface.as_ref().map_or(String::new(), |s| texture::short_name(&s.file));
-                let label = format!("{} {}", if f.ceiling { "Ceiling" } else { "Floor" }, id);
+                let label = format!("{} {}", if ceiling { "Ceiling" } else { "Floor" }, id);
                 out.push(TreeLine { depth: 2, item: Item::Floor(*id), label, detail, open: None });
             }
         }
     }
-    if !ed.doc.openings.is_empty() {
-        let item = Item::Openings;
-        out.push(TreeLine { depth: 1, item, label: "Doors & Windows".to_string(), detail: ed.doc.openings.len().to_string(), open: Some(open(item)) });
-        if open(item) {
-            for (id, o) in &ed.doc.openings {
-                let label = format!("{} {}", if o.kind == OpeningKind::Door { "Door" } else { "Window" }, id);
-                out.push(TreeLine { depth: 2, item: Item::Opening(*id), label, detail: format!("Wall {}", o.wall), open: None });
-            }
+    if folder(&mut out, Item::Openings, ed.doc.openings.len()) {
+        for (id, o) in &ed.doc.openings {
+            let label = format!("{} {}", if o.kind == OpeningKind::Door { "Door" } else { "Window" }, id);
+            out.push(TreeLine { depth: 2, item: Item::Opening(*id), label, detail: format!("Wall {}", o.wall), open: None });
         }
     }
-    if !ed.doc.lamps.is_empty() {
-        out.push(TreeLine { depth: 1, item: Item::Lamps, label: "Lamps".to_string(), detail: ed.doc.lamps.len().to_string(), open: Some(open(Item::Lamps)) });
-        if open(Item::Lamps) {
-            for id in ed.doc.lamps.keys() {
-                out.push(TreeLine { depth: 2, item: Item::Lamp(*id), label: format!("Lamp {}", id), detail: String::new(), open: None });
-            }
+    if folder(&mut out, Item::Lamps, ed.doc.lamps.len()) {
+        for id in ed.doc.lamps.keys() {
+            out.push(TreeLine { depth: 2, item: Item::Lamp(*id), label: format!("Lamp {}", id), detail: String::new(), open: None });
         }
     }
     out
@@ -2778,7 +2905,8 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
 /// The walls an item in the hierarchy stands for.
 fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
     match item {
-        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Floor(_) | Item::Openings => vec![],
+        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Ceilings | Item::Floor(_) | Item::Openings => vec![],
+        Item::Walls => ed.doc.walls.keys().copied().collect(),
         // a door or window lights up the wall it's in
         Item::Opening(id) => ed.doc.openings.get(&id).map_or(vec![], |o| vec![o.wall]),
         Item::Wall(id) => vec![id],
@@ -2797,6 +2925,7 @@ fn hierarchy(
     area: Query<(&ComputedNode, &UiGlobalTransform), With<TreeArea>>,
     mut rows: Query<(&TreeRow, &Interaction, &mut Node, &mut BackgroundColor)>,
     pressed: Query<(&TreeRow, &Interaction), Changed<Interaction>>,
+    toggles: Query<(&TreeToggle, &Interaction), Changed<Interaction>>,
     mut texts: Query<(&TreeText, &mut Text, &mut TextFont, &mut TextColor)>,
     mut built: Local<Option<(u64, u64)>>,
     mut opened: Local<u64>,
@@ -2830,7 +2959,7 @@ fn hierarchy(
         if let Some(id) = ed.selected {
             ed.tree_pick = None;
             let part = ed.groups.iter().find(|g| g.binary_search(&id).is_ok()).map(|g| Item::Part(g[0]));
-            let mut changed = ed.tree_closed.remove(&Item::Level);
+            let mut changed = ed.tree_closed.remove(&Item::Level) | ed.tree_closed.remove(&Item::Walls);
             if let Some(part) = part {
                 changed |= ed.tree_closed.remove(&part);
             }
@@ -2848,6 +2977,16 @@ fn hierarchy(
         }
     }
 
+    // a group's eye and lock
+    for (toggle, interaction) in &toggles {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        if let Some(g) = ed.tree.get(ed.tree_scroll + toggle.row).and_then(|l| group_of(l.item)) {
+            ed.toggle_group(g, toggle.lock);
+        }
+    }
+
     // clicks
     for (row, interaction) in &pressed {
         if *interaction != Interaction::Pressed {
@@ -2857,6 +2996,10 @@ fn hierarchy(
         let now = time.elapsed_secs();
         let double = last_click.1 == Some(line.item) && now - last_click.0 < DOUBLE_CLICK;
         *last_click = (now, Some(line.item));
+        if let Some(g) = group_in(ed, line.item).filter(|g| group_of(line.item).is_none() && !ed.picks(*g)) {
+            ed.message = format!("{} are {}", group_title(g), if ed.shows(g) { "locked" } else { "hidden" });
+            continue;
+        }
         match line.item {
             Item::Wall(id) => {
                 ed.select(Some(id), None, None);
@@ -2945,7 +3088,8 @@ fn hierarchy(
         if background.0 != color {
             background.0 = color;
         }
-        let look = line.map_or(String::new(), |l| format!("{:?} {}", l, picked(l.item)));
+        let state = |l: &TreeLine| group_in(ed, l.item).map(|g| (ed.shows(g), ed.picks(g)));
+        let look = line.map_or(String::new(), |l| format!("{:?} {} {:?}", l, picked(l.item), state(l)));
         if shown[row.0] != look {
             shown[row.0] = look;
             changed[row.0] = true;
@@ -2960,14 +3104,17 @@ fn hierarchy(
     }
     for (part, mut text, mut font, mut color) in &mut texts {
         let slot = match part {
-            TreeText::Chevron(i) | TreeText::Icon(i) | TreeText::Label(i) | TreeText::Detail(i) => *i,
+            TreeText::Chevron(i) | TreeText::Icon(i) | TreeText::Label(i) | TreeText::Detail(i) | TreeText::Eye(i) | TreeText::Lock(i) => *i,
         };
         if !changed[slot] {
             continue;
         }
         let Some(line) = ed.tree.get(ed.tree_scroll + slot) else { continue };
         let on = picked(line.item);
-        let ink = if on { Color::WHITE } else { TEXT };
+        // what's in a hidden group is dimmed
+        let group = group_in(ed, line.item);
+        let out_of_sight = group.is_some_and(|g| !ed.shows(g));
+        let ink = if on { Color::WHITE } else if out_of_sight { TEXT_DIM } else { TEXT };
         let (words, ink) = match part {
             TreeText::Chevron(_) => (
                 match line.open {
@@ -2981,8 +3128,8 @@ fn hierarchy(
                 let (regular, filled) = match line.item {
                     Item::Level => icon::DOCUMENT,
                     Item::Part(_) if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps | Item::Floors | Item::Openings if line.open == Some(true) => icon::FOLDER_OPEN,
-                    Item::Part(_) | Item::Lamps | Item::Floors | Item::Openings => icon::FOLDER,
+                    Item::Part(_) | Item::Walls | Item::Lamps | Item::Floors | Item::Ceilings | Item::Openings if line.open == Some(true) => icon::FOLDER_OPEN,
+                    Item::Part(_) | Item::Walls | Item::Lamps | Item::Floors | Item::Ceilings | Item::Openings => icon::FOLDER,
                     Item::Wall(_) | Item::Opening(_) => icon::CUBE,
                     Item::Lamp(_) => icon::LIGHTBULB,
                     Item::Floor(_) => icon::LAYER,
@@ -2992,6 +3139,17 @@ fn hierarchy(
             }
             TreeText::Label(_) => (line.label.clone(), ink),
             TreeText::Detail(_) => (line.detail.clone(), if on { Color::WHITE } else { TEXT_DIM }),
+            // only a group's own folder has them
+            TreeText::Eye(_) => match group_of(line.item) {
+                Some(g) if ed.shows(g) => (icon::EYE.to_string(), if on { Color::WHITE } else { TEXT }),
+                Some(_) => (icon::EYE_OFF.to_string(), if on { Color::WHITE } else { TEXT_DIM }),
+                None => (String::new(), TEXT),
+            },
+            TreeText::Lock(_) => match group_of(line.item) {
+                Some(g) if ed.doc.locked.contains(&g) => (icon::LOCK_CLOSED.to_string(), if on { Color::WHITE } else { TEXT }),
+                Some(_) => (icon::LOCK_OPEN.to_string(), if on { Color::WHITE } else { TEXT_DIM }),
+                None => (String::new(), TEXT),
+            },
         };
         if text.0 != words {
             text.0 = words;
@@ -3053,7 +3211,7 @@ fn show_glass(commands: &mut Commands, meshes: &mut Assets<Mesh>, look: &Look, h
         return None;
     }
     let mesh = meshes.add(boxes_mesh(panes, None));
-    Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(look.glass.clone()), Transform::IDENTITY, bevy::light::NotShadowCaster)).id())
+    Some(commands.spawn((Mesh3d(mesh), MeshMaterial3d(look.glass.clone()), Transform::IDENTITY, bevy::light::NotShadowCaster, GlassMark)).id())
 }
 
 /// A wall's own cube with its texture laid out on it.
@@ -3224,6 +3382,18 @@ fn sync_walls(
     }
 }
 
+/// Marks a window's glass.
+#[derive(Component)]
+struct GlassMark;
+
+/// Walls and their glass go out of sight with their group.
+fn show_walls(ed: Res<Ed>, mut parts: Query<&mut Visibility, Or<(With<WallMark>, With<GlassMark>)>>) {
+    let want = if ed.shows(Group::Walls) { Visibility::Inherited } else { Visibility::Hidden };
+    for mut v in &mut parts {
+        v.set_if_neq(want);
+    }
+}
+
 /// Points the one camera. This is the whole flip between 2D and 3D.
 fn apply_view(
     ed: Res<Ed>,
@@ -3385,13 +3555,15 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
     let size = if ed.view == View::Top { ed.top_zoom * 0.006 } else { 0.08 };
     // lamps: a sun-like mark where they are, on the ground in 2D and in the air in 3D, with how
     // far a selected one reaches
-    for (id, l) in &ed.doc.lamps {
+    // a locked group is drawn faded; one out of sight isn't drawn
+    let faded = |g: Group, c: Color| if ed.doc.locked.contains(&g) { c.with_alpha(0.4) } else { c };
+    for (id, l) in ed.doc.lamps.iter().filter(|_| ed.shows(Group::Lamps)) {
         let color = if ed.lamp == Some(*id) {
             PICKED
         } else if ed.lamp_hover == Some(*id) {
             HOVERED_LINE
         } else {
-            LAMP_COLOR
+            faded(Group::Lamps, LAMP_COLOR)
         };
         let ground = Vec3::new(l.at[0] as f32, 0.02, l.at[2] as f32);
         let center = if ed.view == View::Top { ground } else { Vec3::new(l.at[0] as f32, l.at[1] as f32, l.at[2] as f32) };
@@ -3424,7 +3596,7 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
             }
         }
         let following = ed.following();
-        for id in ed.doc.walls.keys() {
+        for id in ed.doc.walls.keys().filter(|_| ed.shows(Group::Walls)) {
             if let Some((a, b)) = ed.doc.ends(*id) {
                 let color = if ed.selected == Some(*id) {
                     PICKED
@@ -3435,7 +3607,7 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
                 } else {
                     // tinted by its texture, so a textured plan can be read at a glance
                     let texture = ed.doc.walls[id].surface.as_ref().and_then(|s| ed.average.get(&s.file));
-                    texture.map_or(WALL_LINE, |c| Color::srgb(0.35 + c[0] * 0.65, 0.35 + c[1] * 0.65, 0.35 + c[2] * 0.65))
+                    faded(Group::Walls, texture.map_or(WALL_LINE, |c| Color::srgb(0.35 + c[0] * 0.65, 0.35 + c[1] * 0.65, 0.35 + c[2] * 0.65)))
                 };
                 // broken where its doors and windows are, which draw themselves
                 let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
@@ -3455,16 +3627,16 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
         }
         // doors and windows across their walls' lines: a door as a gap with its edges marked, a
         // window as a pane between them
-        for (id, o) in &ed.doc.openings {
+        for (id, o) in ed.doc.openings.iter().filter(|_| ed.shows(Group::Openings) && ed.shows(Group::Walls)) {
             let (Some((mid, d)), Some(w)) = (ed.doc.opening_at(*id), ed.doc.walls.get(&o.wall)) else { continue };
             let color = if ed.opening == Some(*id) {
                 PICKED
             } else if ed.opening_hover == Some(*id) {
                 HOVERED_LINE
             } else if o.kind == OpeningKind::Door {
-                DOOR_COLOR
+                faded(Group::Openings, DOOR_COLOR)
             } else {
-                WINDOW_COLOR
+                faded(Group::Openings, WINDOW_COLOR)
             };
             // the marks across its ends stay big enough to see however far out the view is
             let (h, t) = (o.width / 2.0, (w.thickness / 2.0).max(size as f64 * 2.5));
@@ -3486,8 +3658,8 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
                 thin.line(p(-h, 0.0), p(-h, r), color.with_alpha(0.7));
             }
         }
-        for p in ed.doc.verts.values() {
-            mark(&mut top, at(*p), size, WALL_LINE);
+        for p in ed.doc.verts.values().filter(|_| ed.shows(Group::Walls)) {
+            mark(&mut top, at(*p), size, faded(Group::Walls, WALL_LINE));
         }
         if !ed.dragging() {
             for issue in &ed.issues {
@@ -3804,7 +3976,7 @@ fn show_text(
             Btn::Glass => ed.opening.and_then(|id| ed.doc.openings.get(&id)).is_some_and(|o| o.glass),
             Btn::Floor => ed.tool == Tool::Floor,
             Btn::Ceiling => ed.tool == Tool::Ceiling,
-            Btn::Ceilings => ed.ceilings,
+            Btn::Ceilings => ed.shows(Group::Ceilings),
             Btn::Select => ed.tool == Tool::Select,
             Btn::Snap => ed.set.grid_snap,
             Btn::Connect => ed.set.connect,
@@ -4201,7 +4373,7 @@ fn drive(
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     nodes: Query<(&Btn, &UiGlobalTransform)>,
-    mut press: Query<(Option<&Btn>, Option<&TreeRow>, &mut Interaction)>,
+    mut press: Query<(Option<&Btn>, Option<&TreeRow>, Option<&TreeToggle>, &mut Interaction)>,
     _touches: MessageWriter<TouchInput>,
     mut files: MessageWriter<FileDragAndDrop>,
     mut closing: MessageWriter<WindowCloseRequested>,
@@ -4227,7 +4399,8 @@ fn drive(
         return;
     }
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and
-    // opens a folder, picks a wall in the view, and double-clicks a wall to bring it into view
+    // opens a folder, picks a wall in the view, double-clicks a wall to bring it into view, then
+    // locks and hides the walls with their folder's buttons
     if mode == "tree" {
         if window.physical_cursor_position().is_some() {
             window.set_physical_cursor_position(None);
@@ -4238,7 +4411,7 @@ fn drive(
         // take it
         let mut tap = |n: usize, phase: TouchPhase| {
             if phase == TouchPhase::Started {
-                if let Some((.., mut interaction)) = press.iter_mut().find(|(_, r, _)| r.is_some_and(|r| r.0 == n)) {
+                if let Some((.., mut interaction)) = press.iter_mut().find(|(_, r, ..)| r.is_some_and(|r| r.0 == n)) {
                     *interaction = Interaction::Pressed;
                 }
             }
@@ -4251,14 +4424,14 @@ fn drive(
         };
         match *frame {
             20 => println!("tree: {}", lines(ed)),
-            30 => tap(3, TouchPhase::Started),
-            33 => tap(3, TouchPhase::Ended),
+            30 => tap(4, TouchPhase::Started),
+            33 => tap(4, TouchPhase::Ended),
             36 => {
                 println!("clicked the second wall: selected {:?} select tool {}", ed.selected, ed.tool == Tool::Select);
                 shot(&mut commands, "tree_selected.png");
             }
-            40 => tap(1, TouchPhase::Started),
-            43 => tap(1, TouchPhase::Ended),
+            40 => tap(2, TouchPhase::Started),
+            43 => tap(2, TouchPhase::Ended),
             46 => {
                 println!("clicked the folder: picked {:?} selected {:?} lit {} / {}", ed.tree_pick, ed.selected, ed.tree_lit.len(), lines(ed));
                 shot(&mut commands, "tree_closed.png");
@@ -4268,15 +4441,36 @@ fn drive(
                 ed.relight();
             }
             54 => println!("picked {:?} in the view: {}", ed.selected, lines(ed)),
-            60 | 64 => tap(2, TouchPhase::Started),
-            62 | 66 => tap(2, TouchPhase::Ended),
+            60 | 64 => tap(3, TouchPhase::Started),
+            62 | 66 => tap(3, TouchPhase::Ended),
             58 => println!("view before the double-click: {:?}", ed.top_center),
             70 => {
                 let (a, b) = ed.selected.and_then(|id| ed.doc.ends(id)).unwrap_or(([0.0; 2], [0.0; 2]));
                 println!("double-clicked {:?}: view at {:?}, the wall's middle {:?}", ed.selected, ed.top_center, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
                 shot(&mut commands, "tree_framed.png");
             }
-            80 => {
+            // the walls' folder is row 1; its lock, then its eye
+            72 | 84 => {
+                let lock = *frame == 72;
+                if let Some((.., mut i)) = press.iter_mut().find(|(_, _, t, _)| t.is_some_and(|t| t.row == 1 && t.lock == lock)) {
+                    *i = Interaction::Pressed;
+                }
+            }
+            76 => {
+                println!("locked the walls: locked {:?} selected {:?} ({})", ed.doc.locked, ed.selected, ed.message);
+                tap(3, TouchPhase::Started);
+            }
+            80 => println!("clicked a locked wall: selected {:?} ({})", ed.selected, ed.message),
+            88 => {
+                println!("hid the walls: hidden {:?} ({})", ed.doc.hidden, ed.message);
+                shot(&mut commands, "tree_hidden.png");
+            }
+            // shown and unlocked again, so closing has nothing to keep
+            90 => {
+                ed.doc.hidden.clear();
+                ed.doc.locked.clear();
+            }
+            92 => {
                 closing.write(WindowCloseRequested { window: window_entity });
             }
             _ => {}

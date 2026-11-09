@@ -300,6 +300,41 @@ impl Settings {
     }
 }
 
+/// The kinds of thing in a level, as the editor sorts them into groups to show, hide or lock.
+/// Only the editor looks at these: a game shows everything.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Group {
+    Walls,
+    Floors,
+    Ceilings,
+    /// doors and windows
+    Openings,
+    Lamps,
+}
+
+impl Group {
+    pub const ALL: [Group; 5] = [Group::Walls, Group::Floors, Group::Ceilings, Group::Openings, Group::Lamps];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Walls => "walls",
+            Group::Floors => "floors",
+            Group::Ceilings => "ceilings",
+            Group::Openings => "openings",
+            Group::Lamps => "lamps",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.name() == name)
+    }
+
+    /// The group a floor or ceiling is in.
+    pub fn of_floor(f: &Floor) -> Group {
+        if f.ceiling { Group::Ceilings } else { Group::Floors }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Level {
     pub verts: BTreeMap<u64, P>,
@@ -311,6 +346,9 @@ pub struct Level {
     /// the time of day (0 to 24) and the weather a game shows the level in, if it says
     pub time: Option<f64>,
     pub weather: Option<crate::sky::Weather>,
+    /// the groups the editor has out of sight, and the ones it won't let be picked or changed
+    pub hidden: BTreeSet<Group>,
+    pub locked: BTreeSet<Group>,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -425,7 +463,7 @@ fn cut_holes(b: &WallBox, a: P, holes: &[Hole]) -> Pieces {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.time == other.time && self.weather == other.weather && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.next_id == other.next_id
     }
 }
 
@@ -1207,22 +1245,23 @@ impl Level {
         self.prune();
     }
 
-    /// The floor under a point on the ground: the highest one there, ceilings only if asked.
+    /// The floor under a point on the ground: the highest one there of the ones `keep` says.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub fn pick_floor(&self, p: P, ceilings: bool) -> Option<u64> {
+    pub fn pick_floor_where(&self, p: P, keep: impl Fn(&Floor) -> bool) -> Option<u64> {
         self.floors
             .iter()
-            .filter(|(_, f)| ceilings || !f.ceiling)
+            .filter(|(_, f)| keep(f))
             .filter(|(id, _)| self.outline(**id).is_some_and(|o| shape::contains(&o, p)))
             .max_by(|a, b| a.1.bottom.total_cmp(&b.1.bottom))
             .map(|(id, _)| *id)
     }
 
-    /// The first floor a ray hits, on its top or underside, with how far along the ray.
+    /// The first floor a ray hits, on its top or underside, with how far along the ray, of the
+    /// ones `keep` says.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
-    pub fn pick_floor_ray(&self, from: [f64; 3], dir: [f64; 3], ceilings: bool) -> Option<(u64, f64)> {
+    pub fn pick_floor_ray_where(&self, from: [f64; 3], dir: [f64; 3], keep: impl Fn(&Floor) -> bool) -> Option<(u64, f64)> {
         let mut best: Option<(u64, f64)> = None;
-        for (id, f) in self.floors.iter().filter(|(_, f)| ceilings || !f.ceiling) {
+        for (id, f) in self.floors.iter().filter(|(_, f)| keep(f)) {
             let Some(o) = self.outline(*id) else { continue };
             for y in [f.bottom + f.thickness, f.bottom] {
                 if dir[1].abs() < 1e-12 {
@@ -1508,6 +1547,13 @@ impl Level {
         if let Some(w) = self.weather {
             doc.set("weather", Value::Str(w.name().to_string()));
         }
+        let names = |set: &BTreeSet<Group>| Value::list(set.iter().map(|g| Value::Str(g.name().to_string())).collect());
+        if !self.hidden.is_empty() {
+            doc.set("hidden", names(&self.hidden));
+        }
+        if !self.locked.is_empty() {
+            doc.set("locked", names(&self.locked));
+        }
         Value::obj(doc)
     }
 
@@ -1572,6 +1618,13 @@ impl Level {
             Some(Value::Str(w)) => Some(crate::sky::Weather::from_name(w).ok_or_else(|| format!("the level's weather \"{}\" isn't one Eza knows", w))?),
             Some(_) => return Err("the level's weather is damaged".to_string()),
         };
+        // groups only the editor cares about: one it doesn't know is left out, not refused
+        let groups = |k: &str| match doc.get(k) {
+            Some(Value::List(l)) => l.iter().filter_map(|g| if let Value::Str(g) = g { Group::from_name(g) } else { None }).collect(),
+            _ => BTreeSet::new(),
+        };
+        level.hidden = groups("hidden");
+        level.locked = groups("locked");
         // levels from before floors have none
         if let Some(Value::List(floors)) = doc.get("floors") {
             for v in floors.iter() {
@@ -2179,9 +2232,9 @@ mod tests {
         let slab = l.floor_slab(f).unwrap();
         assert!(slab.positions.iter().all(|p| (4.0..=8.0).contains(&(p[0] as f64)) && (0.0..=4.0).contains(&(p[2] as f64))));
         // picking: the floor from above, the ceiling only when asked for
-        assert_eq!(l.pick_floor([6.0, 2.0], false), Some(f));
-        assert_eq!(l.pick_floor([6.0, 2.0], true), Some(c));
-        assert_eq!(l.pick_floor_ray([6.0, 10.0, 2.0], [0.0, -1.0, 0.0], false).map(|x| x.0), Some(f));
+        assert_eq!(l.pick_floor_where([6.0, 2.0], |f| !f.ceiling), Some(f));
+        assert_eq!(l.pick_floor_where([6.0, 2.0], |_| true), Some(c));
+        assert_eq!(l.pick_floor_ray_where([6.0, 10.0, 2.0], [0.0, -1.0, 0.0], |f| !f.ceiling).map(|x| x.0), Some(f));
         // moving a corner reshapes the floor
         let corner = l.vertex_at([8.0, 4.0]).unwrap();
         l.move_vertex(corner, [9.0, 5.0]);
@@ -2455,6 +2508,18 @@ mod tests {
         s.tile = 0.5;
         s.fit = true;
         assert_eq!(Level::from_text(&l.to_text().unwrap()).unwrap(), l);
+    }
+
+    #[test]
+    fn hidden_and_locked_groups_survive_saving_and_loading() {
+        let mut l = room();
+        l.hidden.insert(Group::Lamps);
+        l.locked.extend([Group::Walls, Group::Ceilings]);
+        let text = l.to_text().unwrap();
+        assert_eq!(Level::from_text(&text).unwrap(), l);
+        // a group from a newer editor is left out, not a reason to refuse the level
+        let newer = text.replace("\"lamps\"", "\"lamps\", \"terrain\"");
+        assert_eq!(Level::from_text(&newer).unwrap().hidden, BTreeSet::from([Group::Lamps]));
     }
 
     #[test]
