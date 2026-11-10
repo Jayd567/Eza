@@ -1,7 +1,9 @@
 //! Textures drawn pixel by pixel in the level editor's texture drawer: a grid of pixels in
-//! layers, each layer with a name. Plain data with no engine in it, so it's tested without a
-//! window. A drawing is kept as its own file beside the picture it makes, so it opens again with
-//! its layers.
+//! layers, each layer with a name. Each pixel of a layer can have a color, a depth (raised out of
+//! the surface or carved into it) and a roughness (glossy to rough). Plain data with no engine in
+//! it, so it's tested without a window. A drawing is kept as its own file beside the picture it
+//! makes, so it opens again with its layers; its depth and roughness become maps that the engine
+//! lights it with.
 #![cfg_attr(not(feature = "engine"), allow(dead_code))]
 use std::path::{Path, PathBuf};
 
@@ -16,11 +18,30 @@ pub const EXTENSION: &str = "ezadraw";
 pub const EXPORT_AT_LEAST: u32 = 512;
 /// The gray a new drawing starts on.
 pub const BACKGROUND: Rgba = [128, 128, 128, 255];
+/// How far a pixel can be raised or carved, in steps.
+pub const MAX_DEPTH: i8 = 8;
+/// How the drawing is roughened where nothing says otherwise, in percent.
+pub const BASE_ROUGHNESS: u8 = 80;
+/// One step of depth, as a part of a pixel's width.
+const STEP: f32 = 0.125;
+/// How deep the depth picture's white is for the engine's parallax, as a part of the texture's
+/// width: as deep as the most raised pixel is above the most carved one.
+pub const PARALLAX: f32 = 0.064;
 
 /// A pixel: red, green, blue and how much of it is there. Nothing (alpha 0) lets the layers
 /// below show through.
 pub type Rgba = [u8; 4];
 pub const EMPTY: Rgba = [0, 0, 0, 0];
+
+/// What a brush puts down.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Paint {
+    Color(Rgba),
+    /// steps out (more than 0) or in; `None` takes the layer's depth away there
+    Depth(Option<i8>),
+    /// percent; `None` takes the layer's roughness away there
+    Rough(Option<u8>),
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Layer {
@@ -28,6 +49,23 @@ pub struct Layer {
     pub visible: bool,
     /// row by row from the top left
     pub color: Vec<Rgba>,
+    pub depth: Vec<Option<i8>>,
+    pub rough: Vec<Option<u8>>,
+}
+
+impl Layer {
+    pub fn empty(name: &str, n: usize) -> Layer {
+        Layer { name: name.to_string(), visible: true, color: vec![EMPTY; n], depth: vec![None; n], rough: vec![None; n] }
+    }
+
+    /// Puts paint on one pixel. Whether it changed.
+    fn put(&mut self, i: usize, paint: Paint) -> bool {
+        match paint {
+            Paint::Color(c) => std::mem::replace(&mut self.color[i], c) != c,
+            Paint::Depth(d) => std::mem::replace(&mut self.depth[i], d.map(|d| d.clamp(-MAX_DEPTH, MAX_DEPTH))) != d,
+            Paint::Rough(r) => std::mem::replace(&mut self.rough[i], r.map(|r| r.min(100))) != r,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -38,6 +76,8 @@ pub struct Drawing {
     pub layers: Vec<Layer>,
     /// the layer being drawn on
     pub current: usize,
+    /// percent, where no layer says
+    pub roughness: u8,
 }
 
 /// Which ways a stroke is copied across the middle of the drawing as it's made.
@@ -47,12 +87,27 @@ pub struct Mirror {
     pub down: bool,
 }
 
+/// The pictures that light a drawing, each `size` across and down, row by row, four bytes a
+/// pixel. A drawing with no depth has no normal or depth picture, and one with no roughness
+/// drawn no roughness picture.
+pub struct Maps {
+    pub size: [u32; 2],
+    /// which way each spot faces: red across, green up, blue out
+    pub normal: Option<Vec<u8>>,
+    /// how deep each spot is, white deepest (`PARALLAX` down), for the engine's parallax
+    pub depth: Option<Vec<u8>>,
+    /// roughness in green, as the engine reads it
+    pub rough: Option<Vec<u8>>,
+}
+
 impl Drawing {
     /// A new drawing: a gray background layer to draw over.
     pub fn new(width: u32, height: u32) -> Drawing {
         let (width, height) = (width.clamp(1, MAX_SIZE), height.clamp(1, MAX_SIZE));
         let n = (width * height) as usize;
-        Drawing { width, height, layers: vec![Layer { name: "Background".to_string(), visible: true, color: vec![BACKGROUND; n] }], current: 0 }
+        let mut background = Layer::empty("Background", n);
+        background.color = vec![BACKGROUND; n];
+        Drawing { width, height, layers: vec![background], current: 0, roughness: BASE_ROUGHNESS }
     }
 
     /// Where a pixel is in a layer, if it's on the drawing.
@@ -82,59 +137,82 @@ impl Drawing {
         out
     }
 
-    /// Sets the pixels under a brush on a layer. `EMPTY` rubs them out. Whether anything changed.
-    pub fn stamp(&mut self, layer: usize, at: [i32; 2], size: u32, value: Rgba, mirror: Mirror) -> bool {
+    /// Puts paint on the pixels under a brush on a layer. With `only`, just on pixels showing
+    /// that color, so a stroke stays inside a patch of it however roughly it's drawn. Whether
+    /// anything changed.
+    pub fn stamp(&mut self, layer: usize, at: [i32; 2], size: u32, paint: Paint, mirror: Mirror, only: Option<Rgba>) -> bool {
         let pixels = self.footprint(at, size, mirror);
+        let shown = only.map(|_| self.composite());
         let mut changed = false;
         for p in pixels {
             let Some(i) = self.index(p) else { continue };
-            let Some(l) = self.layers.get_mut(layer) else { return false };
-            if l.color[i] != value {
-                l.color[i] = value;
-                changed = true;
+            if let (Some(c), Some(shown)) = (only, &shown) {
+                if shown[i] != c {
+                    continue;
+                }
             }
+            let Some(l) = self.layers.get_mut(layer) else { return false };
+            changed |= l.put(i, paint);
         }
         changed
     }
 
     /// A straight line of brush stamps from one pixel to another, both ends included.
-    pub fn line(&mut self, layer: usize, a: [i32; 2], b: [i32; 2], size: u32, value: Rgba, mirror: Mirror) -> bool {
+    pub fn line(&mut self, layer: usize, a: [i32; 2], b: [i32; 2], size: u32, paint: Paint, mirror: Mirror, only: Option<Rgba>) -> bool {
         let mut changed = false;
         for p in line_points(a, b) {
-            changed |= self.stamp(layer, p, size, value, mirror);
+            changed |= self.stamp(layer, p, size, paint, mirror, only);
         }
         changed
     }
 
-    /// Fills the patch of one color on a layer that `at` is in, out to its edges (side to side and
-    /// up and down, not across corners). With `everywhere`, every pixel of that color on the layer.
-    pub fn fill(&mut self, layer: usize, at: [i32; 2], value: Rgba, everywhere: bool) -> bool {
-        let Some(start) = self.index(at) else { return false };
+    /// The pixels in the patch `at` is in: side to side and up and down (not across corners), as
+    /// far as `same` holds. With `everywhere`, every pixel `same` holds for, joined or not.
+    fn patch(&self, at: [i32; 2], everywhere: bool, same: impl Fn(usize) -> bool) -> Vec<usize> {
         let (w, h) = (self.width as i32, self.height as i32);
-        let Some(l) = self.layers.get_mut(layer) else { return false };
-        let old = l.color[start];
-        if old == value {
-            return false;
-        }
         if everywhere {
-            for px in l.color.iter_mut().filter(|px| **px == old) {
-                *px = value;
-            }
-            return true;
+            return (0..(w * h) as usize).filter(|i| same(*i)).collect();
         }
-        let mut todo = vec![at];
+        let mut seen = vec![false; (w * h) as usize];
+        let (mut todo, mut out) = (vec![at], vec![]);
         while let Some([x, y]) = todo.pop() {
             if x < 0 || y < 0 || x >= w || y >= h {
                 continue;
             }
             let i = (y * w + x) as usize;
-            if l.color[i] != old {
+            if seen[i] || !same(i) {
                 continue;
             }
-            l.color[i] = value;
+            seen[i] = true;
+            out.push(i);
             todo.extend([[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]);
         }
-        true
+        out
+    }
+
+    /// Fills a patch. Color fills the patch of one color on the layer itself. Depth and roughness
+    /// go on the patch of one color as the drawing shows it, so a brick, say, is raised or made
+    /// rough in one click however it was drawn. With `everywhere`, every pixel of that color.
+    pub fn fill(&mut self, layer: usize, at: [i32; 2], paint: Paint, everywhere: bool) -> bool {
+        let Some(start) = self.index(at) else { return false };
+        let Some(l) = self.layers.get(layer) else { return false };
+        let pixels = match paint {
+            Paint::Color(_) => {
+                let old = l.color[start];
+                self.patch(at, everywhere, |i| l.color[i] == old)
+            }
+            Paint::Depth(_) | Paint::Rough(_) => {
+                let shown = self.composite();
+                let old = shown[start];
+                self.patch(at, everywhere, |i| shown[i] == old)
+            }
+        };
+        let l = &mut self.layers[layer];
+        let mut changed = false;
+        for i in pixels {
+            changed |= l.put(i, paint);
+        }
+        changed
     }
 
     /// What the drawing looks like: each pixel from the top layer that's shown and has something
@@ -151,30 +229,83 @@ impl Drawing {
         out
     }
 
+    /// How far each pixel is raised (or carved, below 0): the top shown layer that says.
+    pub fn heights(&self) -> Vec<i8> {
+        let mut out = vec![0; (self.width * self.height) as usize];
+        for l in self.layers.iter().filter(|l| l.visible) {
+            for (o, d) in out.iter_mut().zip(&l.depth) {
+                if let Some(d) = d {
+                    *o = *d;
+                }
+            }
+        }
+        out
+    }
+
+    /// How rough each pixel is, in percent: the top shown layer that says, or the drawing's own.
+    pub fn roughs(&self) -> Vec<u8> {
+        let mut out = vec![self.roughness; (self.width * self.height) as usize];
+        for l in self.layers.iter().filter(|l| l.visible) {
+            for (o, r) in out.iter_mut().zip(&l.rough) {
+                if let Some(r) = r {
+                    *o = *r;
+                }
+            }
+        }
+        out
+    }
+
     /// The color showing at a pixel, if there's any.
     pub fn pick(&self, at: [i32; 2]) -> Option<Rgba> {
         let i = self.index(at)?;
         self.layers.iter().rev().filter(|l| l.visible).map(|l| l.color[i]).find(|px| px[3] > 0)
     }
 
+    /// The depth and roughness showing at a pixel.
+    pub fn pick_surface(&self, at: [i32; 2]) -> Option<(i8, u8)> {
+        let i = self.index(at)?;
+        Some((self.heights()[i], self.roughs()[i]))
+    }
+
+    /// What the canvas shows while one kind of paint is being put down: the colors, or the
+    /// depth or roughness in gray over a faint copy of them, so where things are stays clear.
+    pub fn view(&self, what: Paint) -> Vec<u8> {
+        let colors = self.composite();
+        let gray: Vec<u8> = match what {
+            Paint::Color(_) => return colors.concat(),
+            Paint::Depth(_) => self.heights().iter().map(|h| (128 + *h as i32 * 15).clamp(0, 255) as u8).collect(),
+            Paint::Rough(_) => self.roughs().iter().map(|r| (*r as u32 * 255 / 100) as u8).collect(),
+        };
+        colors
+            .iter()
+            .zip(gray)
+            .flat_map(|(c, g)| {
+                let mix = |c: u8| ((c as u32 * 35 + g as u32 * 65) / 100) as u8;
+                [mix(c[0]), mix(c[1]), mix(c[2]), 255]
+            })
+            .collect()
+    }
+
     /// The same drawing on a grid of another size, each pixel taken from the one nearest it.
     pub fn resized(&self, width: u32, height: u32) -> Drawing {
         let (width, height) = (width.clamp(1, MAX_SIZE), height.clamp(1, MAX_SIZE));
+        let from = |x: u32, y: u32| ((y * self.height / height) * self.width + x * self.width / width) as usize;
         let layers = self
             .layers
             .iter()
             .map(|l| {
-                let mut color = Vec::with_capacity((width * height) as usize);
+                let mut out = Layer::empty(&l.name, (width * height) as usize);
+                out.visible = l.visible;
                 for y in 0..height {
                     for x in 0..width {
-                        let (sx, sy) = (x * self.width / width, y * self.height / height);
-                        color.push(l.color[(sy * self.width + sx) as usize]);
+                        let (i, j) = ((y * width + x) as usize, from(x, y));
+                        (out.color[i], out.depth[i], out.rough[i]) = (l.color[j], l.depth[j], l.rough[j]);
                     }
                 }
-                Layer { name: l.name.clone(), visible: l.visible, color }
+                out
             })
             .collect();
-        Drawing { width, height, layers, current: self.current }
+        Drawing { width, height, layers, current: self.current, roughness: self.roughness }
     }
 
     /// A name for a new layer that no layer has yet.
@@ -186,7 +317,7 @@ impl Drawing {
     pub fn add_layer(&mut self) {
         let name = self.fresh_name("Layer");
         let at = (self.current + 1).min(self.layers.len());
-        self.layers.insert(at, Layer { name, visible: true, color: vec![EMPTY; (self.width * self.height) as usize] });
+        self.layers.insert(at, Layer::empty(&name, (self.width * self.height) as usize));
         self.current = at;
     }
 
@@ -226,10 +357,19 @@ impl Drawing {
         }
         let top = self.layers.remove(self.current);
         self.current -= 1;
+        if !top.visible {
+            return true;
+        }
         let below = &mut self.layers[self.current];
-        for (b, t) in below.color.iter_mut().zip(top.color) {
-            if t[3] > 0 && top.visible {
-                *b = t;
+        for i in 0..below.color.len() {
+            if top.color[i][3] > 0 {
+                below.color[i] = top.color[i];
+            }
+            if top.depth[i].is_some() {
+                below.depth[i] = top.depth[i];
+            }
+            if top.rough[i].is_some() {
+                below.rough[i] = top.rough[i];
             }
         }
         true
@@ -249,7 +389,15 @@ impl Drawing {
 
     /// Whether nothing has been drawn: one layer of the background color and nothing else.
     pub fn is_blank(&self) -> bool {
-        self.layers.len() == 1 && self.layers[0].color.iter().all(|px| *px == BACKGROUND)
+        self.layers.len() == 1 && self.layers[0].color.iter().all(|px| *px == BACKGROUND) && !self.has_depth() && !self.has_roughness()
+    }
+
+    pub fn has_depth(&self) -> bool {
+        self.layers.iter().any(|l| l.visible && l.depth.iter().any(|d| d.is_some_and(|d| d != 0)))
+    }
+
+    pub fn has_roughness(&self) -> bool {
+        self.roughness != BASE_ROUGHNESS || self.layers.iter().any(|l| l.visible && l.rough.iter().any(Option::is_some))
     }
 
     /// The drawing as kept in its file.
@@ -260,11 +408,22 @@ impl Drawing {
         doc.set("width", Value::Num(self.width as f64));
         doc.set("height", Value::Num(self.height as f64));
         doc.set("current", Value::Num(self.current as f64));
+        doc.set("roughness", Value::Num(self.roughness as f64));
         let layers = self.layers.iter().map(|l| {
             let mut o = Obj::new("dict");
             o.set("name", Value::Str(l.name.clone()));
             o.set("visible", Value::Bool(l.visible));
             o.set("color", Value::Str(to_base64(&l.color.concat())));
+            // a byte a pixel: 0 for nothing, otherwise the depth moved up by 128
+            if l.depth.iter().any(Option::is_some) {
+                let bytes: Vec<u8> = l.depth.iter().map(|d| d.map_or(0, |d| (d as i32 + 128) as u8)).collect();
+                o.set("depth", Value::Str(to_base64(&bytes)));
+            }
+            // a byte a pixel: 255 for nothing
+            if l.rough.iter().any(Option::is_some) {
+                let bytes: Vec<u8> = l.rough.iter().map(|r| r.unwrap_or(255)).collect();
+                o.set("rough", Value::Str(to_base64(&bytes)));
+            }
             Value::obj(o)
         });
         doc.set("layers", Value::list(layers.collect()));
@@ -288,15 +447,26 @@ impl Drawing {
         }
         let Some(Value::List(list)) = doc.get("layers") else { return Err(damaged()) };
         let n = (width * height) as usize;
+        let bytes_of = |o: &crate::value::Obj, key: &str, per: usize| match o.get(key) {
+            Some(Value::Str(data)) => from_base64(data).filter(|b| b.len() == n * per).map(Some),
+            None => Some(None),
+            _ => None,
+        };
         let layers = list
             .iter()
             .map(|v| {
                 let Value::Obj(o) = v else { return None };
                 let Some(Value::Str(name)) = o.get("name") else { return None };
-                let visible = !matches!(o.get("visible"), Some(Value::Bool(false)));
-                let Some(Value::Str(data)) = o.get("color") else { return None };
-                let bytes = from_base64(data)?;
-                (bytes.len() == n * 4).then(|| Layer { name: name.clone(), visible, color: bytes.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect() })
+                let mut l = Layer::empty(name, n);
+                l.visible = !matches!(o.get("visible"), Some(Value::Bool(false)));
+                l.color = bytes_of(o, "color", 4)??.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                if let Some(d) = bytes_of(o, "depth", 1)? {
+                    l.depth = d.iter().map(|b| (*b != 0).then(|| (*b as i32 - 128).clamp(-MAX_DEPTH as i32, MAX_DEPTH as i32) as i8)).collect();
+                }
+                if let Some(r) = bytes_of(o, "rough", 1)? {
+                    l.rough = r.iter().map(|b| (*b != 255).then_some((*b).min(100))).collect();
+                }
+                Some(l)
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(damaged)?;
@@ -304,7 +474,8 @@ impl Drawing {
             return Err(damaged());
         }
         let current = num("current").unwrap_or(0).min(layers.len() as u32 - 1) as usize;
-        Ok(Drawing { width, height, layers, current })
+        let roughness = num("roughness").map_or(BASE_ROUGHNESS, |r| r.min(100) as u8);
+        Ok(Drawing { width, height, layers, current, roughness })
     }
 
     /// A drawing of a picture, so a texture that wasn't drawn here can be drawn on.
@@ -314,8 +485,9 @@ impl Drawing {
         if width > MAX_SIZE || height > MAX_SIZE {
             return Err(format!("it's {} by {}, and drawings go up to {} by {}", width, height, MAX_SIZE, MAX_SIZE));
         }
-        let color = picture.pixels().map(|p| p.0).collect();
-        Ok(Drawing { width, height, layers: vec![Layer { name: "Picture".to_string(), visible: true, color }], current: 0 })
+        let mut layer = Layer::empty("Picture", (width * height) as usize);
+        layer.color = picture.pixels().map(|p| p.0).collect();
+        Ok(Drawing { width, height, layers: vec![layer], current: 0, roughness: BASE_ROUGHNESS })
     }
 
     /// How many times bigger the picture is written than the drawing.
@@ -326,12 +498,101 @@ impl Drawing {
     /// The picture the drawing makes, as PNG bytes, blown up by `export_scale`.
     pub fn to_png(&self) -> Result<Vec<u8>, String> {
         let k = self.export_scale();
-        let pixels = self.composite();
-        let picture = image::RgbaImage::from_fn(self.width * k, self.height * k, |x, y| image::Rgba(pixels[((y / k) * self.width + x / k) as usize]));
-        let mut bytes = std::io::Cursor::new(vec![]);
-        picture.write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        Ok(bytes.into_inner())
+        png(self.width * k, self.height * k, &self.blown_up(&self.composite().concat(), k))
     }
+
+    /// Four bytes a pixel of the drawing, each pixel made a block `k` across.
+    fn blown_up(&self, data: &[u8], k: u32) -> Vec<u8> {
+        let (w, h) = (self.width * k, self.height * k);
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (((y / k) * self.width + x / k) * 4) as usize;
+                out.extend_from_slice(&data[i..i + 4]);
+            }
+        }
+        out
+    }
+
+    /// The pictures the depth and roughness make, as big as the drawing's picture. A raised pixel
+    /// is a block with its edges rounded off a little, so they catch the light; everything wraps
+    /// round at the edges, the way the texture repeats.
+    pub fn maps(&self) -> Maps {
+        let k = self.export_scale();
+        let (w, h) = (self.width * k, self.height * k);
+        let size = [w, h];
+        let heights = self.heights();
+        let (normal, depth) = match self.has_depth() {
+            false => (None, None),
+            true => {
+                // in the picture's own pixels: a step is an eighth of the drawing's pixel
+                let mut field: Vec<f32> = (0..w * h).map(|i| heights[((i / w / k) * self.width + (i % w) / k) as usize] as f32 * STEP * k as f32).collect();
+                let r = (k / 8).max(1) as i32;
+                for _ in 0..2 {
+                    field = blur(&field, w as i32, h as i32, r);
+                }
+                let at = |x: i32, y: i32| field[(y.rem_euclid(h as i32) * w as i32 + x.rem_euclid(w as i32)) as usize];
+                let mut normal = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        // up the picture is up: the slope down the rows turns the face up
+                        let dx = (at(x + 1, y) - at(x - 1, y)) / 2.0;
+                        let dy = (at(x, y + 1) - at(x, y - 1)) / 2.0;
+                        let len = (dx * dx + dy * dy + 1.0).sqrt();
+                        let n = [-dx / len, dy / len, 1.0 / len];
+                        normal.extend(n.map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8));
+                        normal.push(255);
+                    }
+                }
+                // the depth picture starts at the highest pixel and goes down from there, every
+                // step as deep as every other
+                let top = *heights.iter().max().unwrap_or(&0) as i32;
+                let deep: Vec<u8> = heights.iter().flat_map(|h| {
+                    let g = ((top - *h as i32) * 255 / (2 * MAX_DEPTH as i32)) as u8;
+                    [g, g, g, 255]
+                }).collect();
+                (Some(normal), Some(self.blown_up(&deep, k)))
+            }
+        };
+        let rough = self.has_roughness().then(|| {
+            let data: Vec<u8> = self.roughs().iter().flat_map(|r| [0, (*r as u32 * 255 / 100) as u8, 0, 255]).collect();
+            self.blown_up(&data, k)
+        });
+        Maps { size, normal, depth, rough }
+    }
+}
+
+/// A box blur of `r` either way, wrapping round at the edges.
+fn blur(field: &[f32], w: i32, h: i32, r: i32) -> Vec<f32> {
+    let n = (2 * r + 1) as f32;
+    // a running sum along each row, then down each column
+    let mut across = vec![0.0; field.len()];
+    for y in 0..h {
+        let at = |x: i32| field[(y * w + x.rem_euclid(w)) as usize];
+        let mut sum: f32 = (-r..=r).map(at).sum();
+        for x in 0..w {
+            across[(y * w + x) as usize] = sum / n;
+            sum += at(x + r + 1) - at(x - r);
+        }
+    }
+    let mut out = vec![0.0; field.len()];
+    for x in 0..w {
+        let at = |y: i32| across[(y.rem_euclid(h) * w + x) as usize];
+        let mut sum: f32 = (-r..=r).map(at).sum();
+        for y in 0..h {
+            out[(y * w + x) as usize] = sum / n;
+            sum += at(y + r + 1) - at(y - r);
+        }
+    }
+    out
+}
+
+/// Four bytes a pixel as PNG bytes.
+pub fn png(width: u32, height: u32, data: &[u8]) -> Result<Vec<u8>, String> {
+    let picture = image::RgbaImage::from_raw(width, height, data.to_vec()).ok_or("the picture is the wrong size")?;
+    let mut bytes = std::io::Cursor::new(vec![]);
+    picture.write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(bytes.into_inner())
 }
 
 /// Where the drawing a picture was made from is kept: beside it, with the same name.
@@ -521,19 +782,19 @@ mod tests {
         // a box round the middle, then the inside filled
         let corners = [[1, 1], [6, 1], [6, 6], [1, 6]];
         for i in 0..4 {
-            assert!(d.line(1, corners[i], corners[(i + 1) % 4], 1, RED, Mirror::default()));
+            assert!(d.line(1, corners[i], corners[(i + 1) % 4], 1, Paint::Color(RED), Mirror::default(), None));
         }
-        assert!(d.fill(1, [3, 3], BLUE, false));
+        assert!(d.fill(1, [3, 3], Paint::Color(BLUE), false));
         assert_eq!(d.pick([3, 3]), Some(BLUE));
         assert_eq!(d.pick([1, 1]), Some(RED));
         // outside the box the fill didn't go; the gray background shows
         assert_eq!(d.pick([0, 0]), Some(BACKGROUND));
         // rubbed out on the top layer, the background shows through again
-        assert!(d.stamp(1, [3, 3], 1, EMPTY, Mirror::default()));
+        assert!(d.stamp(1, [3, 3], 1, Paint::Color(EMPTY), Mirror::default(), None));
         assert_eq!(d.pick([3, 3]), Some(BACKGROUND));
-        assert!(!d.stamp(1, [3, 3], 1, EMPTY, Mirror::default()));
+        assert!(!d.stamp(1, [3, 3], 1, Paint::Color(EMPTY), Mirror::default(), None));
         // the same color everywhere on the layer, joined or not
-        assert!(d.fill(1, [1, 1], BLUE, true));
+        assert!(d.fill(1, [1, 1], Paint::Color(BLUE), true));
         assert!(d.layers[1].color.iter().all(|p| *p != RED));
         // a hidden layer doesn't show
         d.layers[1].visible = false;
@@ -544,7 +805,7 @@ mod tests {
     fn layers_are_added_moved_merged_and_named() {
         let mut d = Drawing::new(4, 4);
         d.add_layer();
-        d.stamp(1, [0, 0], 1, RED, Mirror::default());
+        d.stamp(1, [0, 0], 1, Paint::Color(RED), Mirror::default(), None);
         d.duplicate_layer();
         assert_eq!(d.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Background", "Layer 1", "Layer 1 copy"]);
         assert!(d.rename_layer(2, "  Bricks "));
@@ -573,7 +834,7 @@ mod tests {
     fn a_drawing_is_kept_and_opened_again_the_same() {
         let mut d = Drawing::new(5, 3);
         d.add_layer();
-        d.stamp(1, [4, 2], 1, [1, 2, 3, 255], Mirror::default());
+        d.stamp(1, [4, 2], 1, Paint::Color([1, 2, 3, 255]), Mirror::default(), None);
         d.layers[0].visible = false;
         d.rename_layer(1, "Ink \"best\"");
         let back = Drawing::from_text(&d.to_text().unwrap()).unwrap();
@@ -588,7 +849,7 @@ mod tests {
     #[test]
     fn a_drawing_makes_a_sharp_picture_and_reads_one_back() {
         let mut d = Drawing::new(16, 8);
-        d.stamp(0, [0, 0], 1, RED, Mirror::default());
+        d.stamp(0, [0, 0], 1, Paint::Color(RED), Mirror::default(), None);
         assert_eq!(d.export_scale(), 32);
         let png = d.to_png().unwrap();
         let picture = image::load_from_memory(&png).unwrap().into_rgba8();
@@ -607,9 +868,78 @@ mod tests {
     }
 
     #[test]
+    fn depth_and_roughness_go_on_a_patch_of_one_color_or_where_they_are_drawn() {
+        let mut d = Drawing::new(8, 8);
+        // two red bricks with gray mortar between them
+        for x in 0..8 {
+            if x != 4 {
+                for y in 1..3 {
+                    d.stamp(0, [x, y], 1, Paint::Color(RED), Mirror::default(), None);
+                }
+            }
+        }
+        d.add_layer();
+        // one click raises the brick it's on and not the mortar or the other brick
+        assert!(d.fill(1, [1, 1], Paint::Depth(Some(3)), false));
+        let h = d.heights();
+        assert_eq!((h[8 + 1], h[8 * 2 + 3], h[8 + 4], h[8 + 5], h[0]), (3, 3, 0, 0, 0));
+        // Shift: every brick
+        assert!(d.fill(1, [1, 1], Paint::Rough(Some(10)), true));
+        let r = d.roughs();
+        assert_eq!((r[8 + 1], r[8 + 6], r[8 + 4]), (10, 10, BASE_ROUGHNESS));
+        // a stroke kept to one color doesn't spill onto the mortar
+        assert!(d.line(1, [3, 1], [5, 1], 1, Paint::Depth(Some(-2)), Mirror::default(), Some(RED)));
+        let h = d.heights();
+        assert_eq!((h[8 + 3], h[8 + 4], h[8 + 5]), (-2, 0, -2));
+        // the eraser takes depth away; the color stays
+        assert!(d.stamp(1, [3, 1], 1, Paint::Depth(None), Mirror::default(), None));
+        assert_eq!(d.heights()[8 + 3], 0);
+        assert_eq!(d.pick([3, 1]), Some(RED));
+        assert_eq!(d.pick_surface([1, 1]), Some((3, 10)));
+        // depth past the most there is stops there
+        d.stamp(1, [0, 7], 1, Paint::Depth(Some(100)), Mirror::default(), None);
+        assert_eq!(d.heights()[8 * 7], MAX_DEPTH);
+        // kept and opened again the same; merged down, it all goes onto the layer below
+        assert_eq!(Drawing::from_text(&d.to_text().unwrap()).unwrap(), d);
+        let (before_h, before_r) = (d.heights(), d.roughs());
+        assert!(d.merge_down());
+        assert_eq!((d.heights(), d.roughs()), (before_h, before_r));
+        // the views gray it over the colors
+        assert_eq!(d.view(Paint::Color(RED)).len(), 8 * 8 * 4);
+        assert_ne!(d.view(Paint::Depth(None))[(8 + 1) * 4], d.view(Paint::Depth(None))[(8 + 4) * 4]);
+    }
+
+    #[test]
+    fn depth_makes_maps_that_face_away_from_raised_pixels() {
+        let mut d = Drawing::new(8, 8);
+        assert!(d.maps().normal.is_none() && d.maps().rough.is_none());
+        d.stamp(0, [3, 3], 2, Paint::Depth(Some(4)), Mirror::default(), None);
+        d.roughness = 30;
+        let m = d.maps();
+        let k = d.export_scale();
+        assert_eq!(m.size, [8 * k, 8 * k]);
+        let normal = m.normal.unwrap();
+        let at = |x: u32, y: u32| &normal[((y * 8 * k + x) * 4) as usize..((y * 8 * k + x) * 4 + 3) as usize];
+        // the middle of the raised block faces straight out; its left edge leans left, its top
+        // edge leans up (green high)
+        let mid = 4 * k;
+        assert_eq!(at(mid, mid), &[128, 128, 255]);
+        assert!(at(3 * k, mid)[0] < 100);
+        assert!(at(mid, 3 * k)[1] > 160);
+        // far from it, flat
+        assert_eq!(at(0, 0), &[128, 128, 255]);
+        // the raised block is the top of the depth picture; the rest is deeper
+        let depth = m.depth.unwrap();
+        assert_eq!(depth[((mid * 8 * k + mid) * 4) as usize], 0);
+        assert_eq!(depth[0], (4 * 255 / 16) as u8);
+        assert_eq!(m.rough.unwrap()[1], (30 * 255 / 100) as u8);
+        assert!(png(m.size[0], m.size[1], &normal).is_ok());
+    }
+
+    #[test]
     fn resizing_keeps_the_picture() {
         let mut d = Drawing::new(4, 4);
-        d.stamp(0, [3, 3], 1, RED, Mirror::default());
+        d.stamp(0, [3, 3], 1, Paint::Color(RED), Mirror::default(), None);
         let big = d.resized(8, 8);
         assert_eq!(big.pick([7, 7]), Some(RED));
         assert_eq!(big.pick([6, 6]), Some(RED));

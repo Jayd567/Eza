@@ -1127,7 +1127,7 @@ impl Library {
     }
 
     /// The material for a surface, once there's something to show.
-    fn material(&mut self, images: &mut Assets<Image>, mats: &mut Assets<StandardMaterial>, s: &Surface, look: u8) -> Option<Handle<StandardMaterial>> {
+    fn material(&mut self, images: &mut Assets<Image>, mats: &mut Assets<StandardMaterial>, level: &Path, s: &Surface, look: u8) -> Option<Handle<StandardMaterial>> {
         let key = (s.file.clone(), s.fit, look);
         if let Some(m) = self.materials.get(&key) {
             return Some(m.clone());
@@ -1148,7 +1148,19 @@ impl Library {
             }
         };
         let base_color = [Color::WHITE, Color::srgb(1.0, 0.93, 0.72), Color::srgb(1.0, 0.66, 0.35)][look as usize];
-        let m = mats.add(StandardMaterial { base_color, base_color_texture: Some(image), perceptual_roughness: 0.9, ..default() });
+        // a texture drawn in the drawer is lit by the maps its depth and roughness made
+        let [normal, depth, rough] = texture::drawn_maps(&texture::full_path(level, &s.file)).map(|p| p.and_then(|p| texture::read(&p).ok()).map(|d| images.add(crate::engine::surface_data(&d, s.fit, true))));
+        let m = mats.add(StandardMaterial {
+            base_color,
+            base_color_texture: Some(image),
+            perceptual_roughness: if rough.is_some() { 1.0 } else { 0.9 },
+            normal_map_texture: normal,
+            metallic_roughness_texture: rough,
+            parallax_depth_scale: crate::drawing::PARALLAX,
+            max_parallax_layer_count: 16.0,
+            depth_map: depth,
+            ..default()
+        });
         self.materials.insert(key, m.clone());
         Some(m)
     }
@@ -3428,9 +3440,12 @@ fn sync_floors(
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, slab.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, slab.uvs);
         mesh.insert_indices(Indices::U32(slab.indices));
+        if f.surface.is_some() {
+            let _ = mesh.generate_tangents();
+        }
         // floors darker than walls and ceilings lighter, so which is which reads at a glance
         let plain = [if f.ceiling { &look.ceiling } else { &look.floor }, &look.lit, &look.picked][look_now as usize];
-        let material = f.surface.as_ref().and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
+        let material = f.surface.as_ref().and_then(|s| library.material(&mut images, &mut mats, &ed.path, s, look_now)).unwrap_or_else(|| plain.clone());
         let material = with_finish(&mut mats, &mut finished, material, &f.finish, look_now);
         let mesh = meshes.add(mesh);
         let e = commands
@@ -3459,7 +3474,9 @@ fn with_finish(
         return h.clone();
     }
     let Some(mut m) = mats.get(&material).cloned() else { return material };
-    m.perceptual_roughness = f.roughness as f32;
+    if m.metallic_roughness_texture.is_none() {
+        m.perceptual_roughness = f.roughness as f32;
+    }
     m.metallic = f.metallic as f32;
     if let Some(c) = tint {
         let base = m.base_color.to_linear();
@@ -3872,7 +3889,7 @@ fn boxes_mesh(boxes: &[WallBox], layout: Option<&Layout>) -> Mesh {
 /// A wall's own mesh of the pieces round its doors and windows, or of what's left of it round the
 /// shapes cut through it.
 fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &Pieces, b: &WallBox, layout: Option<&Layout>) -> Handle<Mesh> {
-    let mesh = match &pieces.strips {
+    let mut mesh = match &pieces.strips {
         Some(strips) => {
             let (tile, fit, spots) = layout.map_or((DEFAULT_TILE, false, &[][..]), |l| (l.tile, l.fit, &l.spots[..]));
             let at = Transform { scale: Vec3::ONE, ..box_transform(b) };
@@ -3880,6 +3897,9 @@ fn cut_mesh(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, pieces: &
         }
         None => boxes_mesh(&pieces.solid, layout),
     };
+    if layout.is_some() {
+        let _ = mesh.generate_tangents();
+    }
     if let Some(h) = own.clone() {
         if let Some(mut m) = meshes.get_mut(&h) {
             *m = mesh;
@@ -3909,6 +3929,8 @@ fn laid_out(meshes: &mut Assets<Mesh>, own: &mut Option<Handle<Mesh>>, b: &WallB
     let handle = own.get_or_insert_with(|| meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
     if let Some(mut mesh) = meshes.get_mut(&*handle) {
         set_box_uvs(&mut mesh, b, l.tile, l.fit, &l.spots);
+        // which way across the surface the texture runs, for a drawn texture's maps
+        let _ = mesh.generate_tangents();
     }
     handle.clone()
 }
@@ -4158,7 +4180,7 @@ fn sync_walls(
             }
         }
         let plain = [&look.wall, &look.lit, &look.picked][look_now as usize];
-        let material = surface.and_then(|s| library.material(&mut images, &mut mats, s, look_now)).unwrap_or_else(|| plain.clone());
+        let material = surface.and_then(|s| library.material(&mut images, &mut mats, &ed.path, s, look_now)).unwrap_or_else(|| plain.clone());
         // a wall with its own finish gets the material changed to match
         let material = with_finish(&mut mats, &mut finished, material, &wall.finish, look_now);
         let at = if cut { Transform::IDENTITY } else { box_transform(&b) };

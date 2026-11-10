@@ -132,6 +132,22 @@ pub fn import(source: &Path, level: &Path) -> Result<String, String> {
     unreachable!()
 }
 
+/// The folder beside a level's textures that holds the maps drawn textures are lit with.
+pub const MAPS: &str = "maps";
+
+/// Where a drawn texture's maps are kept: which way its surface faces, how deep it goes and how
+/// rough it is. They're in a folder of their own, so they don't show up as textures.
+pub fn map_paths(picture: &Path) -> [PathBuf; 3] {
+    let dir = picture.parent().unwrap_or(Path::new(".")).join(MAPS);
+    let stem = picture.file_stem().map_or(String::new(), |s| s.to_string_lossy().to_string());
+    ["normal", "depth", "rough"].map(|kind| dir.join(format!("{}.{}.png", stem, kind)))
+}
+
+/// The maps a texture was drawn with, those there are: normal, depth, roughness.
+pub fn drawn_maps(picture: &Path) -> [Option<PathBuf>; 3] {
+    map_paths(picture).map(|p| p.exists().then_some(p))
+}
+
 /// A texture's name without its folder or ending, for showing to people.
 pub fn short_name(file: &str) -> String {
     Path::new(file).file_stem().map_or(file.to_string(), |s| s.to_string_lossy().to_string())

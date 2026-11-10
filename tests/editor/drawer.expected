@@ -1,14 +1,17 @@
-﻿opened: Drawing 1 32x32 layers [Background] on Background / Pencil - 1 px - Background / undo 0 / drawing true
+﻿opened: Drawing 1 32x32 layers [Background] on Background / Color - Pencil - 1 px - Background / undo 0 / drawing true
 stroke: #B33A3A / #B33A3A #B33A3A #808080 / undo 2
-line from 2,12: 2, 12  to 12, 7  (11 x 6)  2900%
-line: #2F6FD0 #2F6FD0 #808080 / Drawing 1 16x16 layers [Background, Layer 1] on Layer 1 / Pencil - 1 px - Line - Layer 1 / undo 4
+line from 2,12: 2, 12  to 12, 7  (11 x 6)  2700%
+line: #2F6FD0 #2F6FD0 #808080 / Drawing 1 16x16 layers [Background, Layer 1] on Layer 1 / Color - Pencil - 1 px - Line - Layer 1 / undo 4
 mirrored: #C08A4D #C08A4D
 filled: #B5B5BC #B5B5BC #B33A3A
 picked: #B33A3A
-named: Drawing 1 16x16 layers [Background, Trim] on Trim / Fill - 1 px - Trim / undo 7
-undone: Drawing 1 16x16 layers [Background, Layer 1] on Layer 1 / Fill - 1 px - Layer 1 / undo 6
-done again: Drawing 1 16x16 layers [Background, Trim] on Trim / Fill - 1 px - Trim / undo 7
+named: Drawing 1 16x16 layers [Background, Trim] on Trim / Color - Fill - 1 px - Trim / undo 7
+undone: Drawing 1 16x16 layers [Background, Layer 1] on Layer 1 / Color - Fill - 1 px - Layer 1 / undo 6
+done again: Drawing 1 16x16 layers [Background, Trim] on Trim / Color - Fill - 1 px - Trim / undo 7
 closed: closed / Drawing 1 is in the textures / in the browser true
 kept: Drawing 1.png 512x512 and its drawing true
-again: Drawing 1 16x16 layers [Background, Trim] on Trim / Pencil - 1 px - Trim / undo 0 / #B33A3A
-drawing false
+again: Drawing 1 16x16 layers [Background, Trim] on Trim / Color - Pencil - 1 px - Trim / undo 0 / #B33A3A
+extruded: [4, 4, 0, 0] / Extrude 4 - Fill - 1 px - Background
+carved: [-4, 0, 0] / Carve 4 - Pencil - 1 px - Same Color - Trim
+roughened: [Some(10), Some(80)] / Roughness 10% - Fill - 1 px - Same Color - Trim
+maps: [true, true, true] / drawing false

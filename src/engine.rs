@@ -734,6 +734,8 @@ struct Pictures<'a> {
     cache: &'a mut HashMap<String, Handle<Image>>,
     /// each texture's hotspots
     spots: HashMap<String, Vec<crate::texture::Hotspot>>,
+    /// each texture's drawn maps, looked for once
+    maps: HashMap<String, [Option<std::path::PathBuf>; 3]>,
     /// the script's folder, which texture files are named from
     dir: &'a Path,
 }
@@ -814,9 +816,18 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             _ => None,
         };
         let fit = matches!(o.get("fit"), Some(Value::Bool(true)));
+        // a texture drawn in the editor's drawer brings the maps its depth and roughness made
+        let [drawn_normal, drawn_depth, drawn_rough] = match &picture {
+            Some(f) => {
+                let dir = pictures.dir;
+                pictures.maps.entry(f.clone()).or_insert_with(|| crate::texture::drawn_maps(&dir.join(f))).clone()
+            }
+            None => [None, None, None],
+        };
+        let as_file = |p: Option<std::path::PathBuf>| p.map(|p| p.to_string_lossy().to_string());
         let normal_map = match o.get("normal_map") {
             Some(Value::Str(file)) => Some(file.clone()),
-            _ => None,
+            _ => as_file(drawn_normal),
         };
         let mesh: Mesh = match kind {
             "plane" => plane_mesh(w, h, seg, noise),
@@ -877,6 +888,8 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
         };
         let base_color_texture = picture.map(|file| pictures.get(&file, fit));
         let normal_map_texture = normal_map.map(|file| pictures.normals(&file, fit));
+        let metallic_roughness_texture = as_file(drawn_rough).map(|file| pictures.normals(&file, fit));
+        let depth_map = as_file(drawn_depth).map(|file| pictures.normals(&file, fit));
         if matches!(o.get("glass"), Some(Value::Bool(true))) {
             return (mesh, glass_material(o.get("color")));
         }
@@ -884,8 +897,13 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             base_color,
             base_color_texture,
             normal_map_texture,
-            perceptual_roughness: num(o, "roughness", 0.85).clamp(0.0, 1.0),
+            // a roughness map says how rough each spot is all by itself
+            perceptual_roughness: if metallic_roughness_texture.is_some() { 1.0 } else { num(o, "roughness", 0.85).clamp(0.0, 1.0) },
             metallic: num(o, "metallic", 0.0).clamp(0.0, 1.0),
+            metallic_roughness_texture,
+            parallax_depth_scale: if depth_map.is_some() { crate::drawing::PARALLAX } else { 0.1 },
+            max_parallax_layer_count: 16.0,
+            depth_map,
             ..default()
         };
         (mesh, material)
@@ -952,6 +970,8 @@ fn spawn_level_walls(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &
             m.base_color == material.base_color
                 && m.base_color_texture == material.base_color_texture
                 && m.normal_map_texture == material.normal_map_texture
+                && m.metallic_roughness_texture == material.metallic_roughness_texture
+                && m.depth_map == material.depth_map
                 && m.perceptual_roughness == material.perceptual_roughness
                 && m.metallic == material.metallic
                 && m.alpha_mode == material.alpha_mode
@@ -1020,7 +1040,7 @@ fn dyn_sync(
                         spawn_sprite(&mut commands, rt, &mut images, &mut atlases, &o, Source::Dyn(id), 0.5)
                     } else {
                         let dir = rt.it.resolve_path(".");
-                        let mut pictures = Pictures { images: &mut images, cache: &mut rt.textures, spots: HashMap::new(), dir: &dir };
+                        let mut pictures = Pictures { images: &mut images, cache: &mut rt.textures, spots: HashMap::new(), maps: HashMap::new(), dir: &dir };
                         spawn_visual(&mut commands, &mut meshes, &mut mats, &mut pictures, &o, &None, Source::Dyn(id))
                     };
                     reg.insert(id, e);
@@ -1260,7 +1280,7 @@ fn build_world(
     if let Some(Value::Obj(scene)) = rt.it.global("scene") {
         if let Some(Value::List(ch)) = scene.get("children") {
             let dir = rt.it.resolve_path(".");
-            let mut pictures = Pictures { images: &mut *images, cache: &mut rt.textures, spots: HashMap::new(), dir: &dir };
+            let mut pictures = Pictures { images: &mut *images, cache: &mut rt.textures, spots: HashMap::new(), maps: HashMap::new(), dir: &dir };
             for (i, c) in ch.iter().enumerate() {
                 spawn_node(&mut commands, &mut meshes, &mut mats, &mut pictures, c, vec![i], None, &mut cam, &mut have_light);
             }

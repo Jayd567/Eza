@@ -6,8 +6,13 @@
 //! wanted: rigid lines that hold to clean pixel angles with Shift, Shift-click to join a line to
 //! the last point, mirrors, fill and fill-everywhere, the right button to rub out, Alt to pick a
 //! color off the drawing, brush sizes, layers with names, zoom and pan.
+//!
+//! Besides color, a drawing has depth (pixels extruded out of the surface or carved into it) and
+//! roughness (glossy to rough). Every tool paints those the same way. Fill puts them on a whole
+//! patch of one color at once, and Same Color keeps a freehand stroke on the color it started
+//! on, so a brick is raised or a tile made glossy without lining up every pixel.
 use super::*;
-use crate::drawing::{self, Drawing, Mirror, Rgba, EMPTY};
+use crate::drawing::{self, Drawing, Mirror, Paint, Rgba, EMPTY};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::ButtonState;
@@ -81,6 +86,24 @@ impl Pen {
     }
 }
 
+/// What the tools put down.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Channel {
+    Color,
+    Depth,
+    Rough,
+}
+
+impl Channel {
+    fn name(self) -> &'static str {
+        match self {
+            Channel::Color => "Color",
+            Channel::Depth => "Depth",
+            Channel::Rough => "Roughness",
+        }
+    }
+}
+
 /// Words being typed into the drawer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Typing {
@@ -102,7 +125,9 @@ enum Grab {
 /// A stroke being drawn: the drawing before it, so it's undone in one go.
 struct Stroke {
     before: Drawing,
-    value: Rgba,
+    value: Paint,
+    /// the color it stays on, with Same Color
+    only: Option<Rgba>,
 }
 
 /// A drawing open in the drawer.
@@ -114,6 +139,15 @@ pub(super) struct Session {
     undo: Vec<Drawing>,
     redo: Vec<Drawing>,
     pub(super) pen: Pen,
+    pub(super) channel: Channel,
+    /// the depth brush carves in rather than extruding out
+    pub(super) carve: bool,
+    /// how many steps the depth brush goes
+    pub(super) amount: i8,
+    /// the roughness the roughness brush puts down, in percent
+    pub(super) rough: u8,
+    /// strokes and lines stay on the color they start on
+    pub(super) same_color: bool,
     pub(super) line: bool,
     pub(super) mirror: Mirror,
     grid: bool,
@@ -159,6 +193,11 @@ impl Session {
             undo: vec![],
             redo: vec![],
             pen: Pen::Pencil,
+            channel: Channel::Color,
+            carve: false,
+            amount: 2,
+            rough: 20,
+            same_color: false,
             line: false,
             mirror: Mirror::default(),
             grid: true,
@@ -185,6 +224,49 @@ impl Session {
             grab: None,
             pointer_was: None,
             clicked: (-1.0, usize::MAX),
+        }
+    }
+
+    /// What a stroke puts down now; rubbing out takes it away.
+    pub(super) fn paint(&self, rubbing: bool) -> Paint {
+        match self.channel {
+            Channel::Color if rubbing => Paint::Color(EMPTY),
+            Channel::Color => {
+                let [r, g, b] = self.rgb();
+                Paint::Color([r, g, b, 255])
+            }
+            Channel::Depth => Paint::Depth((!rubbing).then_some(if self.carve { -self.amount } else { self.amount })),
+            Channel::Rough => Paint::Rough((!rubbing).then_some(self.rough)),
+        }
+    }
+
+    fn remember_paint(&mut self, paint: Paint) {
+        if let Paint::Color(c) = paint {
+            if c[3] > 0 {
+                self.remember([c[0], c[1], c[2]]);
+            }
+        }
+    }
+
+    /// Takes what's under a pixel as what's put down: its color, depth or roughness.
+    fn pick(&mut self, p: [i32; 2]) {
+        match self.channel {
+            Channel::Color => {
+                if let Some(c) = self.doc.pick(p) {
+                    self.set_color([c[0], c[1], c[2]]);
+                }
+            }
+            Channel::Depth => {
+                if let Some((h, _)) = self.doc.pick_surface(p).filter(|x| x.0 != 0) {
+                    self.carve = h < 0;
+                    self.amount = h.abs();
+                }
+            }
+            Channel::Rough => {
+                if let Some((_, r)) = self.doc.pick_surface(p) {
+                    self.rough = r;
+                }
+            }
         }
     }
 
@@ -244,6 +326,11 @@ impl Session {
         self.changed(before);
     }
 
+    /// A stroke is being drawn right now.
+    fn drawing_now(&self) -> bool {
+        self.stroke.is_some()
+    }
+
     fn layer_of_row(&self, row: usize) -> Option<usize> {
         self.doc.layers.len().checked_sub(row + 1)
     }
@@ -261,6 +348,8 @@ pub(super) struct Drawer {
 #[derive(Resource)]
 pub(super) struct DrawerArt {
     canvas: Handle<Image>,
+    /// the drawing's colors, for the ball
+    colors: Handle<Image>,
     overlay: Handle<Image>,
     checker: Handle<Image>,
     sv: Handle<Image>,
@@ -277,6 +366,12 @@ pub(super) struct BallLight;
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub(super) enum DBtn {
     Pen(Pen),
+    Channel(Channel),
+    Carve(bool),
+    Amount(i32),
+    Rough(i32),
+    BaseRough(i32),
+    SameColor,
     Line,
     MirrorAcross,
     MirrorDown,
@@ -305,6 +400,9 @@ pub(super) enum DBtn {
 #[derive(Component, Clone, Copy, PartialEq)]
 pub(super) enum DText {
     Name,
+    Amount,
+    Rough,
+    BaseRough,
     Brush,
     Canvas,
     Hex,
@@ -316,6 +414,9 @@ pub(super) enum DText {
 #[derive(Component, Clone, Copy, PartialEq)]
 pub(super) enum DPart {
     Root,
+    /// the depth brush's settings, shown while it's the one in use
+    DepthTools,
+    RoughTools,
     Picture,
     SvMark,
     HueMark,
@@ -342,7 +443,12 @@ pub(super) enum DColor {
 }
 
 fn picture(width: u32, height: u32, data: Vec<u8>, nearest: bool) -> Image {
-    let mut im = Image::new(Extent3d { width, height, depth_or_array_layers: 1 }, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+    picture_as(width, height, data, nearest, TextureFormat::Rgba8UnormSrgb)
+}
+
+/// A picture of numbers rather than colors, like a normal map, is `Rgba8Unorm`.
+fn picture_as(width: u32, height: u32, data: Vec<u8>, nearest: bool, format: TextureFormat) -> Image {
+    let mut im = Image::new(Extent3d { width, height, depth_or_array_layers: 1 }, TextureDimension::D2, data, format, RenderAssetUsages::default());
     let filter = if nearest { ImageFilterMode::Nearest } else { ImageFilterMode::Linear };
     im.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
@@ -384,6 +490,7 @@ fn label(p: &mut ChildSpawnerCommands, fonts: &Fonts, words: &str) {
 pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMut<Assets<Image>>, mut mats: ResMut<Assets<StandardMaterial>>, mut meshes: ResMut<Assets<Mesh>>) {
     let fonts = fonts.clone();
     let canvas = images.add(picture(1, 1, vec![128, 128, 128, 255], true));
+    let colors = images.add(picture(1, 1, vec![128, 128, 128, 255], true));
     let overlay = images.add(picture(1, 1, vec![0; 4], true));
     let checker = images.add(picture(1, 1, checks(1, 1), true));
     let sv = images.add(picture(1, 1, vec![255; 4], false));
@@ -392,8 +499,10 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMu
         [r, g, b, 255]
     }).collect(), false));
     let ball_material = mats.add(StandardMaterial {
-        base_color_texture: Some(canvas.clone()),
-        perceptual_roughness: 0.7,
+        base_color_texture: Some(colors.clone()),
+        perceptual_roughness: drawing::BASE_ROUGHNESS as f32 / 100.0,
+        parallax_depth_scale: drawing::PARALLAX,
+        max_parallax_layer_count: 16.0,
         // twice round and once top to bottom keeps the pixels square
         uv_transform: Affine2::from_scale(Vec2::new(2.0, 1.0)),
         ..default()
@@ -410,19 +519,51 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMu
         BallLight,
     ));
     commands.spawn((PointLight { intensity: 600_000.0, range: 30.0, color: Color::srgb(0.75, 0.85, 1.0), ..default() }, Transform::from_translation(BALL_AT + Vec3::new(3.5, 1.0, -3.0)), layer, BallLight));
-    commands.insert_resource(DrawerArt { canvas: canvas.clone(), overlay: overlay.clone(), checker: checker.clone(), sv: sv.clone(), ball_material });
+    commands.insert_resource(DrawerArt { canvas: canvas.clone(), colors, overlay: overlay.clone(), checker: checker.clone(), sv: sv.clone(), ball_material });
 
     commands
         .spawn((Node { position_type: PositionType::Absolute, flex_direction: FlexDirection::Column, display: Display::None, ..default() }, GlobalZIndex(4), DPart::Root))
         .with_children(|root| {
-            // the tools along the top
-            root.spawn((
-                Node { height: Val::Px(TOOLBAR_HEIGHT), flex_shrink: 0.0, padding: UiRect::horizontal(Val::Px(PAD_X)), column_gap: Val::Px(2.0), align_items: AlignItems::Center, border: UiRect::bottom(Val::Px(1.0)), overflow: Overflow::clip(), ..default() },
-                BackgroundColor(BAR),
-                BorderColor::all(EDGE),
-                clickable(),
-            ))
-            .with_children(|b| {
+            // the tools along the top: what's put down, then how
+            let bar = || {
+                (
+                    Node { height: Val::Px(TOOLBAR_HEIGHT), flex_shrink: 0.0, padding: UiRect::horizontal(Val::Px(PAD_X)), column_gap: Val::Px(2.0), align_items: AlignItems::Center, border: UiRect::bottom(Val::Px(1.0)), overflow: Overflow::clip(), ..default() },
+                    BackgroundColor(BAR),
+                    BorderColor::all(EDGE),
+                    clickable(),
+                )
+            };
+            let stepper = |b: &mut ChildSpawnerCommands, less: DBtn, text: DText, more: DBtn, width: f32| {
+                dbutton(b, &fonts, less, "\u{2212}", None);
+                b.spawn(Node { width: Val::Px(width), justify_content: JustifyContent::Center, flex_shrink: 0.0, ..default() }).with_children(|v| {
+                    v.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), TextLayout::no_wrap(), text));
+                });
+                dbutton(b, &fonts, more, "+", None);
+            };
+            root.spawn(bar()).with_children(|b| {
+                label(b, &fonts, "Paint");
+                for c in [Channel::Color, Channel::Depth, Channel::Rough] {
+                    dbutton(b, &fonts, DBtn::Channel(c), c.name(), None);
+                }
+                b.spawn((Node { align_items: AlignItems::Center, column_gap: Val::Px(2.0), display: Display::None, ..default() }, DPart::DepthTools)).with_children(|g| {
+                    divider(g);
+                    dbutton(g, &fonts, DBtn::Carve(false), "Extrude", None);
+                    dbutton(g, &fonts, DBtn::Carve(true), "Carve", None);
+                    label(g, &fonts, "Amount");
+                    stepper(g, DBtn::Amount(-1), DText::Amount, DBtn::Amount(1), 28.0);
+                });
+                b.spawn((Node { align_items: AlignItems::Center, column_gap: Val::Px(2.0), display: Display::None, ..default() }, DPart::RoughTools)).with_children(|g| {
+                    divider(g);
+                    label(g, &fonts, "Roughness");
+                    stepper(g, DBtn::Rough(-1), DText::Rough, DBtn::Rough(1), 44.0);
+                    label(g, &fonts, "Elsewhere");
+                    stepper(g, DBtn::BaseRough(-1), DText::BaseRough, DBtn::BaseRough(1), 44.0);
+                });
+                b.spawn(Node { flex_grow: 1.0, ..default() });
+                dbutton(b, &fonts, DBtn::Name, "", Some(DText::Name));
+                dbutton(b, &fonts, DBtn::Done, "Done", None);
+            });
+            root.spawn(bar()).with_children(|b| {
                 for pen in [Pen::Pencil, Pen::Eraser, Pen::Fill, Pen::Picker] {
                     dbutton(b, &fonts, DBtn::Pen(pen), pen.name(), None);
                 }
@@ -430,14 +571,10 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMu
                 dbutton(b, &fonts, DBtn::Line, "Line", None);
                 dbutton(b, &fonts, DBtn::MirrorAcross, "Mirror X", None);
                 dbutton(b, &fonts, DBtn::MirrorDown, "Mirror Y", None);
-                dbutton(b, &fonts, DBtn::Grid, "Grid", None);
+                dbutton(b, &fonts, DBtn::SameColor, "Same Color", None);
                 divider(b);
                 label(b, &fonts, "Brush");
-                dbutton(b, &fonts, DBtn::Brush(-1), "\u{2212}", None);
-                b.spawn(Node { width: Val::Px(40.0), justify_content: JustifyContent::Center, flex_shrink: 0.0, ..default() }).with_children(|v| {
-                    v.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), TextLayout::no_wrap(), DText::Brush));
-                });
-                dbutton(b, &fonts, DBtn::Brush(1), "+", None);
+                stepper(b, DBtn::Brush(-1), DText::Brush, DBtn::Brush(1), 40.0);
                 divider(b);
                 label(b, &fonts, "Canvas");
                 b.spawn((
@@ -450,12 +587,10 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMu
                     m.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), TextLayout::no_wrap(), DText::Canvas));
                     m.spawn((Text::new(icon::CHEVRON_DOWN.to_string()), fonts.icon(false), TextColor(TEXT_DIM)));
                 });
+                dbutton(b, &fonts, DBtn::Grid, "Grid", None);
                 divider(b);
                 dbutton(b, &fonts, DBtn::Undo, "Undo", None);
                 dbutton(b, &fonts, DBtn::Redo, "Redo", None);
-                b.spawn(Node { flex_grow: 1.0, ..default() });
-                dbutton(b, &fonts, DBtn::Name, "", Some(DText::Name));
-                dbutton(b, &fonts, DBtn::Done, "Done", None);
             });
             root.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Row, min_height: Val::Px(0.0), ..default() }).with_children(|body| {
                 // the drawing, which can be zoomed and moved about in its area
@@ -550,7 +685,7 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut images: ResMu
             });
             // the list of canvas sizes, under its button while it's open
             root.spawn((
-                Node { position_type: PositionType::Absolute, top: Val::Px(TOOLBAR_HEIGHT), flex_direction: FlexDirection::Column, padding: UiRect::all(Val::Px(2.0)), border: UiRect::all(Val::Px(1.0)), display: Display::None, ..default() },
+                Node { position_type: PositionType::Absolute, top: Val::Px(TOOLBAR_HEIGHT * 2.0), flex_direction: FlexDirection::Column, padding: UiRect::all(Val::Px(2.0)), border: UiRect::all(Val::Px(1.0)), display: Display::None, ..default() },
                 BackgroundColor(BAR),
                 BorderColor::all(EDGE),
                 clickable(),
@@ -621,6 +756,21 @@ fn save(s: &mut Session, ed: &mut Ed, library: &mut Library) {
         let part = path.with_extension("png.part");
         std::fs::write(&part, png).map_err(|e| e.to_string())?;
         std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+        // the maps its depth and roughness make; ones it no longer needs go
+        let maps = s.doc.maps();
+        let [mw, mh] = maps.size;
+        for (data, at) in [maps.normal, maps.depth, maps.rough].into_iter().zip(texture::map_paths(&path)) {
+            match data {
+                Some(d) => {
+                    std::fs::create_dir_all(at.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+                    let part = at.with_extension("png.part");
+                    std::fs::write(&part, drawing::png(mw, mh, &d)?).map_err(|e| e.to_string())?;
+                    std::fs::rename(&part, &at).map_err(|e| e.to_string())?;
+                }
+                None if at.exists() => std::fs::remove_file(&at).map_err(|e| e.to_string())?,
+                None => {}
+            }
+        }
         write_safely(&drawing::source_path(&path), &s.doc.to_text()?)
     })();
     match written {
@@ -671,6 +821,11 @@ fn rename(s: &mut Session, ed: &mut Ed, library: &mut Library, wanted: &str) {
         let hotspots = texture::hotspots_path(&old_path);
         if hotspots.exists() {
             let _ = std::fs::rename(hotspots, texture::hotspots_path(&new_path));
+        }
+        for (from, to) in texture::map_paths(&old_path).into_iter().zip(texture::map_paths(&new_path)) {
+            if from.exists() {
+                let _ = std::fs::rename(from, to);
+            }
         }
         let wearing = ed.doc.walls.values().filter_map(|w| w.surface.as_ref()).chain(ed.doc.floors.values().filter_map(|f| f.surface.as_ref())).any(|x| x.file == old);
         if wearing {
@@ -731,6 +886,17 @@ fn press(s: &mut Session, ed: &mut Ed, btn: DBtn, now: f32) -> bool {
     }
     match btn {
         DBtn::Pen(p) => s.pen = p,
+        DBtn::Channel(c) => s.channel = c,
+        DBtn::Carve(c) => s.carve = c,
+        DBtn::Amount(d) => s.amount = (s.amount as i32 + d).clamp(1, drawing::MAX_DEPTH as i32) as i8,
+        DBtn::Rough(d) => s.rough = (s.rough as i32 + d * 10).clamp(0, 100) as u8,
+        DBtn::BaseRough(d) => {
+            let r = (s.doc.roughness as i32 + d * 10).clamp(0, 100) as u8;
+            if r != s.doc.roughness {
+                s.edit(|doc| doc.roughness = r);
+            }
+        }
+        DBtn::SameColor => s.same_color = !s.same_color,
         DBtn::Line => {
             s.line = !s.line;
             s.anchor = None;
@@ -927,6 +1093,30 @@ pub(super) fn input(
             if key(KeyCode::KeyI) {
                 s.pen = Pen::Picker;
             }
+            if key(KeyCode::KeyC) {
+                s.channel = Channel::Color;
+            }
+            if key(KeyCode::KeyD) {
+                s.channel = Channel::Depth;
+            }
+            if key(KeyCode::KeyR) {
+                s.channel = Channel::Rough;
+            }
+            if key(KeyCode::KeyX) {
+                s.carve = !s.carve;
+            }
+            if key(KeyCode::KeyS) {
+                s.same_color = !s.same_color;
+            }
+            // the number keys set how far the depth brush goes, or how rough it makes things
+            let digits = [KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9];
+            if let Some(n) = digits.iter().position(|k| key(*k)) {
+                match s.channel {
+                    Channel::Depth if (1..=drawing::MAX_DEPTH as usize).contains(&n) => s.amount = n as i8,
+                    Channel::Rough => s.rough = if n == 0 { 100 } else { n as u8 * 10 },
+                    _ => {}
+                }
+            }
             if key(KeyCode::KeyL) {
                 s.line = !s.line;
                 s.anchor = None;
@@ -1013,36 +1203,30 @@ pub(super) fn input(
         } else if on_canvas && (left_down || right_down) {
             s.menu = false;
             let rubbing = right_down || s.pen == Pen::Eraser;
-            let value = if rubbing { EMPTY } else { let [r, g, b] = s.rgb(); [r, g, b, 255] };
+            let value = s.paint(rubbing);
             let layer = s.doc.current;
             let hidden = !s.doc.layers[layer].visible;
+            // with Same Color, what's drawn stays on the color it starts on
+            let only_from = |s: &Session, p: [i32; 2]| if s.same_color { s.doc.pick(p) } else { None };
             match (s.hover, s.pen) {
-                (Some(p), _) if left_down && (alt || s.pen == Pen::Picker) => {
-                    if let Some(c) = s.doc.pick(p) {
-                        s.set_color([c[0], c[1], c[2]]);
-                    }
-                }
+                (Some(p), _) if left_down && (alt || s.pen == Pen::Picker) => s.pick(p),
                 (Some(_), _) if hidden => ed.message = format!("{} is hidden", s.doc.layers[layer].name),
                 (Some(p), Pen::Fill) if left_down => {
                     s.edit(|d| {
                         d.fill(layer, p, value, shift);
                     });
-                    if !rubbing {
-                        s.remember([value[0], value[1], value[2]]);
-                    }
+                    s.remember_paint(value);
                 }
                 // a rigid line goes from click to click
                 (Some(p), _) if s.line && left_down => match s.anchor {
                     None => s.anchor = Some(p),
                     Some(a) => {
                         let b = if shift { drawing::clean_angle(a, p) } else { p };
-                        let (size, mirror) = (s.size, s.mirror);
+                        let (size, mirror, only) = (s.size, s.mirror, only_from(s, a));
                         s.edit(|d| {
-                            d.line(layer, a, b, size, value, mirror);
+                            d.line(layer, a, b, size, value, mirror, only);
                         });
-                        if !rubbing {
-                            s.remember([value[0], value[1], value[2]]);
-                        }
+                        s.remember_paint(value);
                         s.anchor = Some(b);
                         s.last = Some(b);
                     }
@@ -1055,21 +1239,21 @@ pub(super) fn input(
                         // Shift joins this click to the last one with a line
                         Some(from) => {
                             let to = if ctrl { drawing::clean_angle(from, p) } else { p };
-                            s.doc.line(layer, from, to, size, value, mirror);
+                            let only = only_from(s, from);
+                            s.doc.line(layer, from, to, size, value, mirror, only);
                             s.last = Some(to);
                             s.changed(before);
                         }
                         None => {
-                            s.doc.stamp(layer, p, size, value, mirror);
+                            let only = only_from(s, p);
+                            s.doc.stamp(layer, p, size, value, mirror, only);
                             s.last = Some(p);
                             s.version += 1;
-                            s.stroke = Some(Stroke { before, value });
+                            s.stroke = Some(Stroke { before, value, only });
                             s.grab = Some(Grab::Paint);
                         }
                     }
-                    if !rubbing {
-                        s.remember([value[0], value[1], value[2]]);
-                    }
+                    s.remember_paint(value);
                 }
                 _ => {}
             }
@@ -1086,8 +1270,8 @@ pub(super) fn input(
         Some(Grab::Paint) => {
             if let (Some(p), Some(last), Some(stroke)) = (pixel, s.last, &s.stroke) {
                 if p != last {
-                    let (layer, size, value, mirror) = (s.doc.current, s.size, stroke.value, s.mirror);
-                    if s.doc.line(layer, last, p, size, value, mirror) {
+                    let (layer, size, value, mirror, only) = (s.doc.current, s.size, stroke.value, s.mirror, stroke.only);
+                    if s.doc.line(layer, last, p, size, value, mirror, only) {
                         s.version += 1;
                     }
                     s.last = Some(p);
@@ -1144,7 +1328,15 @@ pub(super) fn input(
     }
 
     let layer = &s.doc.layers[s.doc.current];
-    let mut words = format!("{} - {} px", if alt && s.pen != Pen::Picker { "Picker" } else { s.pen.name() }, s.size);
+    let paint = match s.channel {
+        Channel::Color => "Color".to_string(),
+        Channel::Depth => format!("{} {}", if s.carve { "Carve" } else { "Extrude" }, s.amount),
+        Channel::Rough => format!("Roughness {}%", s.rough),
+    };
+    let mut words = format!("{} - {} - {} px", paint, if alt && s.pen != Pen::Picker { "Picker" } else { s.pen.name() }, s.size);
+    if s.same_color {
+        words += " - Same Color";
+    }
     if s.line {
         words += match s.anchor {
             Some(_) => " - Line from the last point",
@@ -1158,7 +1350,12 @@ pub(super) fn input(
     ed.draw_status = words;
     ed.draw_measure = match s.hover {
         Some(p) => {
-            let under = s.doc.pick(p).map_or("empty".to_string(), |c| drawing::to_hex([c[0], c[1], c[2]]));
+            let color = s.doc.pick(p).map_or("empty".to_string(), |c| drawing::to_hex([c[0], c[1], c[2]]));
+            let under = match (s.channel, s.doc.pick_surface(p)) {
+                (Channel::Depth, Some((h, _))) => format!("{}  depth {:+}", color, h),
+                (Channel::Rough, Some((_, r))) => format!("{}  roughness {}%", color, r),
+                _ => color,
+            };
             match s.preview {
                 Some((a, b)) => format!("{}, {}  to {}, {}  ({} x {})  {:.0}%", a[0], a[1], b[0], b[1], (b[0] - a[0]).abs() + 1, (b[1] - a[1]).abs() + 1, s.zoom * 100.0),
                 None => format!("{}, {}  {}  {:.0}%", p[0], p[1], under, s.zoom * 100.0),
@@ -1172,6 +1369,9 @@ pub(super) fn input(
 #[derive(Default)]
 pub(super) struct Shown {
     version: u64,
+    channel: Option<Channel>,
+    /// the drawing the ball's maps were made from, and when
+    maps: (u64, f32),
     size: (u32, u32),
     overlay: Option<(u64, Option<[i32; 2]>, Option<([i32; 2], [i32; 2])>, Option<[i32; 2]>, u32, Mirror, [u8; 3], bool)>,
     hue: Option<u32>,
@@ -1193,6 +1393,7 @@ pub(super) fn show(
     mut colors: Query<(&DColor, &mut BackgroundColor)>,
     areas: Query<(&ComputedNode, &UiGlobalTransform, &DArea)>,
     menu_at: Query<(&ComputedNode, &UiGlobalTransform, &DBtn)>,
+    time: Res<Time>,
     mut shown: Local<Shown>,
 ) {
     let Ok(window) = windows.single() else { return };
@@ -1220,8 +1421,14 @@ pub(super) fn show(
     let (w, h) = (s.doc.width, s.doc.height);
 
     // the drawing itself, for the canvas and the ball
-    if shown.version != s.version || shown.size != (w, h) {
-        let data: Vec<u8> = s.doc.composite().concat();
+    if shown.version != s.version || shown.size != (w, h) || shown.channel != Some(s.channel) {
+        // the canvas shows what's being painted; the ball always wears the colors
+        let colors: Vec<u8> = s.doc.composite().concat();
+        let data = match s.channel {
+            Channel::Color => colors.clone(),
+            _ => s.doc.view(s.paint(false)),
+        };
+        let _ = images.insert(art.colors.id(), picture(w, h, colors, true));
         if shown.size != (w, h) {
             let _ = images.insert(art.canvas.id(), picture(w, h, data, true));
             let _ = images.insert(art.checker.id(), picture(w, h, checks(w, h), true));
@@ -1230,11 +1437,31 @@ pub(super) fn show(
         }
         // the ball's material is told too, so it picks the new picture up
         if let Some(mut m) = mats.get_mut(&art.ball_material) {
-            m.base_color_texture = Some(art.canvas.clone());
+            m.base_color_texture = Some(art.colors.clone());
         }
         shown.version = s.version;
         shown.size = (w, h);
+        shown.channel = Some(s.channel);
         shown.overlay = None;
+    }
+
+    // the ball's depth and roughness, made again a little after the drawing changes: they're
+    // big, so not on every step of a stroke
+    let now = time.elapsed_secs();
+    if shown.maps.0 != s.version && (now - shown.maps.1 > 0.25 || !s.drawing_now()) {
+        shown.maps = (s.version, now);
+        let maps = s.doc.maps();
+        let [mw, mh] = maps.size;
+        let data = |d: Vec<u8>| picture_as(mw, mh, d, false, TextureFormat::Rgba8Unorm);
+        let normal = maps.normal.map(|d| images.add(data(d)));
+        let depth = maps.depth.map(|d| images.add(data(d)));
+        let rough = maps.rough.map(|d| images.add(data(d)));
+        if let Some(mut m) = mats.get_mut(&art.ball_material) {
+            m.perceptual_roughness = if rough.is_some() { 1.0 } else { s.doc.roughness as f32 / 100.0 };
+            m.normal_map_texture = normal;
+            m.metallic_roughness_texture = rough;
+            m.depth_map = depth;
+        }
     }
 
     // what's under the pointer, and the line a click would draw
@@ -1292,6 +1519,12 @@ pub(super) fn show(
     });
     for (part, mut node) in &mut parts {
         match *part {
+            DPart::DepthTools | DPart::RoughTools => {
+                let want = if (*part == DPart::DepthTools && s.channel == Channel::Depth) || (*part == DPart::RoughTools && s.channel == Channel::Rough) { Display::Flex } else { Display::None };
+                if node.display != want {
+                    node.display = want;
+                }
+            }
             DPart::Root => {
                 node.display = Display::Flex;
                 (node.left, node.top, node.width, node.height) = (Val::Px(view.min.x), Val::Px(view.min.y), Val::Px(view.width()), Val::Px(view.height()));
@@ -1355,6 +1588,9 @@ pub(super) fn show(
         let words = match *which {
             DText::Name => caret(Typing::Name, s.name.clone()),
             DText::Brush => format!("{} px", s.size),
+            DText::Amount => s.amount.to_string(),
+            DText::Rough => format!("{}%", s.rough),
+            DText::BaseRough => format!("{}%", s.doc.roughness),
             DText::Canvas => format!("{} \u{d7} {}", w, h),
             DText::Hex => caret(Typing::Hex, drawing::to_hex(rgb)),
             DText::LayerName(row) => match s.layer_of_row(row) {
@@ -1416,6 +1652,9 @@ pub(super) fn style(
     for (btn, interaction, mut bg, children) in &mut controls {
         let on = match *btn {
             DBtn::Pen(p) => s.pen == p,
+            DBtn::Channel(c) => s.channel == c,
+            DBtn::Carve(c) => s.carve == c,
+            DBtn::SameColor => s.same_color,
             DBtn::Line => s.line,
             DBtn::MirrorAcross => s.mirror.across,
             DBtn::MirrorDown => s.mirror.down,
@@ -1435,11 +1674,14 @@ pub(super) fn style(
             DBtn::LayerUp => s.doc.current + 1 < layers,
             DBtn::AddLayer | DBtn::CopyLayer => layers < MAX_LAYERS,
             DBtn::Brush(d) => (d < 0 && s.size > 1) || (d > 0 && s.size < 16),
+            DBtn::Amount(d) => (d < 0 && s.amount > 1) || (d > 0 && s.amount < drawing::MAX_DEPTH),
+            DBtn::Rough(d) => (d < 0 && s.rough > 0) || (d > 0 && s.rough < 100),
+            DBtn::BaseRough(d) => (d < 0 && s.doc.roughness > 0) || (d > 0 && s.doc.roughness < 100),
             _ => true,
         };
         let hovered = enabled && *interaction != Interaction::None;
         let rest = match *btn {
-            DBtn::CanvasMenu | DBtn::Hex | DBtn::Brush(_) | DBtn::AddLayer | DBtn::CopyLayer | DBtn::DeleteLayer | DBtn::LayerUp | DBtn::LayerDown | DBtn::Merge => CONTROL,
+            DBtn::CanvasMenu | DBtn::Hex | DBtn::Brush(_) | DBtn::Amount(_) | DBtn::Rough(_) | DBtn::BaseRough(_) | DBtn::AddLayer | DBtn::CopyLayer | DBtn::DeleteLayer | DBtn::LayerUp | DBtn::LayerDown | DBtn::Merge => CONTROL,
             _ => Color::NONE,
         };
         let want = match (on, hovered, *btn) {
@@ -1504,9 +1746,12 @@ pub(super) fn drive(
     }
     // before the picture, the ball's shaders are given time to be readied: until they are, it
     // isn't drawn
-    if *frame == 108 && *waited < 4.0 {
-        *waited += time.delta_secs();
-        return;
+    if matches!(*frame, 108 | 196) {
+        if *waited < 4.0 {
+            *waited += time.delta_secs();
+            return;
+        }
+        *waited = 0.0;
     }
     *frame += 1;
     let (ed, drawer) = (&mut *ed, &mut *drawer);
@@ -1544,6 +1789,7 @@ pub(super) fn drive(
         None => "closed".to_string(),
     };
     let left = MouseButton::Left;
+    let heights = |drawer: &Drawer, at: &[[i32; 2]]| drawer.open.as_ref().map_or(String::new(), |s| format!("{:?}", at.iter().map(|p| s.doc.pick_surface(*p).map_or(0, |x| x.0)).collect::<Vec<_>>()));
     let px = |drawer: &Drawer, x: i32, y: i32| drawer.open.as_ref().and_then(|s| s.doc.pick([x, y])).map_or("empty".to_string(), |c| drawing::to_hex([c[0], c[1], c[2]]));
     match *frame {
         5 => {
@@ -1673,12 +1919,69 @@ pub(super) fn drive(
         }
         // opened again from the file, with its layers
         126 => ed.draw_request = Some(Some(format!("{}/Drawing 1.png", texture::FOLDER))),
-        130 => {
-            println!("again: {} / {}", report(ed, drawer), px(drawer, 3, 1));
-            press_btn(DBtn::Done);
+        130 => println!("again: {} / {}", report(ed, drawer), px(drawer, 3, 1)),
+        // the depth brush: the red stroke raised in one click with fill
+        132 => press_btn(DBtn::Channel(Channel::Depth)),
+        134 => keyboard.press(KeyCode::Digit4),
+        135 => keyboard.release(KeyCode::Digit4),
+        136 => keyboard.press(KeyCode::KeyG),
+        137 => keyboard.release(KeyCode::KeyG),
+        138 => {
+            if let Some(s) = drawer.open.as_mut() {
+                s.doc.current = 0;
+            }
+            to(drawer, 3, 1);
         }
-        134 => println!("drawing {}", ed.drawing),
-        170 => {
+        140 => buttons.press(left),
+        141 => buttons.release(left),
+        142 => println!("extruded: {} / {}", heights(drawer, &[[1, 1], [9, 1], [10, 1], [3, 2]]), ed.draw_status),
+        // carved freehand, kept on the blue line by Same Color
+        144 => {
+            keyboard.press(KeyCode::KeyX);
+            keyboard.press(KeyCode::KeyB);
+            keyboard.press(KeyCode::KeyS);
+            if let Some(s) = drawer.open.as_mut() {
+                s.doc.current = 1;
+            }
+        }
+        145 => {
+            keyboard.release(KeyCode::KeyX);
+            keyboard.release(KeyCode::KeyB);
+            keyboard.release(KeyCode::KeyS);
+        }
+        146 => to(drawer, 2, 12),
+        148 => buttons.press(left),
+        149..=152 => to(drawer, 2 + (*frame as i32 - 148), 12),
+        154 => buttons.release(left),
+        156 => println!("carved: {} / {}", heights(drawer, &[[2, 12], [3, 12], [4, 12]]), ed.draw_status),
+        // roughness on every red pixel, with Shift
+        158 => {
+            keyboard.press(KeyCode::KeyR);
+            keyboard.press(KeyCode::KeyG);
+            keyboard.press(KeyCode::Digit1);
+        }
+        159 => {
+            keyboard.release(KeyCode::KeyR);
+            keyboard.release(KeyCode::KeyG);
+            keyboard.release(KeyCode::Digit1);
+            keyboard.press(KeyCode::ShiftLeft);
+            to(drawer, 3, 1);
+        }
+        160 => buttons.press(left),
+        161 => buttons.release(left),
+        162 => {
+            keyboard.release(KeyCode::ShiftLeft);
+            println!("roughened: {} / {}", drawer.open.as_ref().map_or(String::new(), |s| format!("{:?}", [[5, 1], [0, 0]].map(|p| s.doc.pick_surface(p).map(|x| x.1)))), ed.draw_status);
+        }
+        // the ball, lit with the depth and the shine
+        164 => drawer.fake_pointer = at(drawer, 8, 3),
+        200 => shot(&mut commands, "drawer_depth.png"),
+        210 => press_btn(DBtn::Done),
+        214 => {
+            let picture = texture::full_path(&ed.path, &format!("{}/Drawing 1.png", texture::FOLDER));
+            println!("maps: {:?} / drawing {}", texture::drawn_maps(&picture).map(|m| m.is_some()), ed.drawing);
+        }
+        240 => {
             closing.write(WindowCloseRequested { window });
         }
         _ => {}
