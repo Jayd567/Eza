@@ -4,8 +4,8 @@
 #
 # It draws walls, drags them, uses the gizmos, textures walls by dragging, presses every
 # toolbar button, undoes and redoes, in both views, works the hierarchy, and compares what
-# happened with tests\editor\drive.expected, tree.expected, lamp.expected, floor.expected and
-# opening.expected. Keep the mouse off the editor
+# happened with tests\editor\drive.expected, tree.expected, lamp.expected, floor.expected,
+# opening.expected and the rest beside them. Keep the mouse off the editor
 # window while it runs: a real mouse over the window takes over from the pretend one.
 #
 # When the editor changes on purpose, look over the new output it prints and copy it into
@@ -170,7 +170,26 @@ try {
         Write-Host "Knife: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 9. flipping between the views over and over doesn't stall
+    # 9. the texture drawer: a new drawing drawn with strokes, rigid lines, a mirror, fill and the
+    #    color picker, layers named and undone, kept as a texture and opened again with its layers
+    New-Item -ItemType Directory -Force (Join-Path $work "drawer") | Out-Null
+    $env:EZA_EDIT_DRIVE = "drawer"
+    $drawer = & $Eza edit (Join-Path $work "drawer\draw.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\drawer.expected")
+    $diff = Compare-Object $expected $drawer
+    if ($diff) {
+        $failed = $true
+        Write-Host "Texture drawer: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Texture drawer: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 10. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS

@@ -22,6 +22,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+mod drawer;
+
 const UNDO_LIMIT: usize = 200;
 /// How often unsaved work is written out, in seconds.
 const AUTOSAVE: f32 = 30.0;
@@ -431,6 +433,17 @@ struct Ed {
     /// the selected cut shape, and the one under the pointer
     cut: Option<u64>,
     cut_hover: Option<u64>,
+    /// the texture drawer is open, and has the keys and the mouse
+    drawing: bool,
+    /// the drawer should open: on a new drawing, or on this texture
+    draw_request: Option<Option<String>>,
+    /// where the drawer's ball is on screen, for the camera to show it there
+    ball_rect: Option<Rect>,
+    /// what the drawer has for the status line
+    draw_status: String,
+    draw_measure: String,
+    /// the last press on a thumbnail, to tell a double click: when, and which
+    thumb_click: (f32, usize),
 }
 
 /// Marking hotspots on a texture: rectangles on its picture that faces snap to.
@@ -981,6 +994,8 @@ impl Ed {
     /// Letting go of a texture: on a wall it's applied, with Shift across the whole region.
     fn drop_texture(&mut self, index: usize, in_view: bool, flood: bool) {
         let Some(file) = self.library.get(index).cloned().filter(|_| in_view) else { return };
+        // a click on the thumbnail after it's been dropped somewhere isn't a double click
+        self.thumb_click = (-1.0, usize::MAX);
         let name = texture::short_name(&file);
         if let (None, Some(floor)) = (self.hover, self.floor_hover) {
             if let Some(why) = self.broken.get(&file) {
@@ -1191,6 +1206,10 @@ enum Btn {
     Fit,
     ClearTexture,
     OpenTextures,
+    /// opens the texture drawer on a new drawing
+    NewTexture,
+    /// opens the texture drawer on the selected wall's or floor's texture
+    EditTexture,
     /// opens and closes the panel for marking the selected wall's texture's hotspots
     Hotspots,
     Roughness(i8),
@@ -1522,6 +1541,12 @@ pub fn run(file: &str) -> i32 {
         knife,
         cut: None,
         cut_hover: None,
+        drawing: false,
+        draw_request: None,
+        ball_rect: None,
+        draw_status: String::new(),
+        draw_measure: String::new(),
+        thumb_click: (-1.0, usize::MAX),
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -1532,10 +1557,18 @@ pub fn run(file: &str) -> i32 {
         .init_gizmo_group::<Overlay>()
         .init_gizmo_group::<Thin>()
         .insert_resource(ed)
+        .init_resource::<drawer::Drawer>()
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
-        .add_systems(Startup, setup)
-        .add_systems(Update, ((drive, bench, load_textures, buttons, hierarchy, mark_hotspots, keys, navigate, mouse).chain(), (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain()).chain())
+        .add_systems(Startup, (setup, drawer::setup).chain())
+        .add_systems(
+            Update,
+            (
+                (drive, drawer::drive, bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse).chain(),
+                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, drawer::show, drawer::style, drawer::ball, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
+            )
+                .chain(),
+        )
         .run();
     0
 }
@@ -1744,6 +1777,7 @@ fn setup(
                                 t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
                                     button(r, &fonts, Btn::Fit, "Fit to Wall", None);
                                     button(r, &fonts, Btn::Hotspots, "Hotspots", None);
+                                    button(r, &fonts, Btn::EditTexture, "Edit", None);
                                 });
                                 t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
                                     button(r, &fonts, Btn::ClearTexture, "Remove Texture", None);
@@ -1778,6 +1812,7 @@ fn setup(
                                 property(t, &fonts, "Tile Size", Field::FloorTile, Some((Btn::FloorTile(-1), Btn::FloorTile(1))));
                                 t.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
                                     button(r, &fonts, Btn::FloorClearTexture, "Remove Texture", None);
+                                    button(r, &fonts, Btn::EditTexture, "Edit", None);
                                 });
                             });
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
@@ -1887,6 +1922,7 @@ fn setup(
             .with_children(|h| {
                 h.spawn((Text::new("Textures"), fonts.inter(), TextColor(TEXT)));
                 h.spawn(Node { flex_grow: 1.0, ..default() });
+                icon_button(h, &fonts, Btn::NewTexture, icon::DOCUMENT.0, "New Texture");
                 icon_button(h, &fonts, Btn::OpenTextures, icon::FOLDER_OPEN.0, "Open Folder");
             });
             p.spawn((
@@ -2053,7 +2089,7 @@ fn change_selected(ed: &mut Ed, f: impl FnOnce(&mut Wall)) {
     });
 }
 
-fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Interaction>>, all: Query<(&Interaction, &Btn)>) {
+fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Interaction>>, all: Query<(&Interaction, &Btn)>, time: Res<Time>) {
     let ed = &mut *ed;
     let settings = ed.set;
     ed.previewing = all.iter().find_map(|(i, b)| match b {
@@ -2162,7 +2198,19 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
                 }
             }
             Btn::Texture(index) => {
-                if !ed.dragging() {
+                // a double click draws on it
+                let now = time.elapsed_secs();
+                if ed.thumb_click.1 == index && now - ed.thumb_click.0 < DOUBLE_CLICK {
+                    ed.thumb_click = (-1.0, usize::MAX);
+                    if matches!(ed.drag, Drag::Texture { .. }) {
+                        ed.drag = Drag::Idle;
+                    }
+                    ed.draw_request = Some(ed.library.get(index).cloned());
+                    continue;
+                }
+                ed.thumb_click = (now, index);
+                // nothing can be dropped on the level while the drawer covers it
+                if !ed.dragging() && !ed.drawing {
                     ed.drag = Drag::Texture { index };
                     ed.target = None;
                     ed.message.clear();
@@ -2181,6 +2229,14 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             }),
             Btn::ClearTexture => change_selected(ed, |w| w.surface = None),
             Btn::OpenTextures => ed.open_textures(),
+            Btn::NewTexture => ed.draw_request = Some(None),
+            Btn::EditTexture => {
+                let on_wall = ed.selected.and_then(|id| ed.doc.walls.get(&id)).and_then(|w| w.surface.as_ref());
+                let on_floor = ed.floor.and_then(|id| ed.doc.floors.get(&id)).and_then(|f| f.surface.as_ref());
+                if let Some(file) = on_wall.or(on_floor).map(|x| x.file.clone()) {
+                    ed.draw_request = Some(Some(file));
+                }
+            }
             Btn::Hotspots => ed.toggle_marking(),
         }
     }
@@ -2191,6 +2247,10 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
 
 fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
     let ed = &mut *ed;
+    // the texture drawer has the keys while it's open
+    if ed.drawing {
+        return;
+    }
     let ctrl = input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let shift = input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     // the hotspot panel has the keys while it's open: Delete takes the picked one away, Esc lets go
@@ -2301,6 +2361,9 @@ fn navigate(
     let ed = &mut *ed;
     let moved: Vec2 = motion.read().map(|m| m.delta).sum();
     let mut scroll: f32 = wheel.read().map(|w| w.y.signum()).sum();
+    if ed.drawing {
+        return;
+    }
     let Ok(window) = windows.single() else { return };
     // over the texture browser, the wheel goes through the thumbnails
     let top_of_browser = window.height() - STATUS_HEIGHT - BROWSER_HEIGHT;
@@ -2462,7 +2525,7 @@ fn mouse(
     cams: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
 ) {
     let ed = &mut *ed;
-    if ed.marking.is_some() {
+    if ed.marking.is_some() || ed.drawing {
         return;
     }
     let (Ok(window), Ok((cam, cam_at))) = (windows.single(), cams.single()) else { return };
@@ -3272,7 +3335,7 @@ fn editor_sky(
     mut commands: Commands,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
-    mut suns: Query<(Entity, &mut DirectionalLight, &mut Transform)>,
+    mut suns: Query<(Entity, &mut DirectionalLight, &mut Transform), Without<drawer::BallLight>>,
     cams: Query<Entity, With<Camera3d>>,
     mut seen: Local<Option<(bool, Option<u64>, Option<crate::sky::Weather>)>>,
 ) {
@@ -4167,8 +4230,34 @@ fn apply_view(
     mut shown: Local<Option<(View, f32)>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut commands: Commands,
+    mut on_ball: Local<bool>,
 ) {
     let Ok((cam_id, mut cam, mut tf, mut projection)) = cams.single_mut() else { return };
+    // while the texture drawer is open the camera looks at its ball, and only at that, framed
+    // in the ball's corner of the drawer
+    if let (Some(ball), true, Ok(window)) = (ed.ball_rect, ed.drawing, windows.single()) {
+        let scale = window.scale_factor();
+        let sub = SubCameraView {
+            full_size: (ball.size() * scale).as_uvec2().max(UVec2::ONE),
+            offset: -ball.min * scale,
+            size: UVec2::new(window.physical_width(), window.physical_height()).max(UVec2::ONE),
+        };
+        if cam.sub_camera_view != Some(sub) {
+            cam.sub_camera_view = Some(sub);
+        }
+        *tf = Transform::from_translation(drawer::BALL_AT + Vec3::new(0.0, 0.0, 3.4)).looking_at(drawer::BALL_AT, Vec3::Y);
+        if !*on_ball {
+            *on_ball = true;
+            *shown = None;
+            *projection = Projection::Perspective(PerspectiveProjection::default());
+            commands.entity(cam_id).try_insert(RenderLayers::layer(drawer::BALL_LAYER));
+            commands.entity(cam_id).remove::<crate::render::Plain>();
+        }
+        return;
+    }
+    if std::mem::take(&mut *on_ball) {
+        commands.entity(cam_id).remove::<RenderLayers>();
+    }
     if let Ok(window) = windows.single() {
         let scale = window.scale_factor();
         // the picture is laid out as if the gap between the panels were all there is, then drawn
@@ -4612,6 +4701,9 @@ fn status(ed: &Ed) -> String {
     if !ed.message.is_empty() {
         return ed.message.clone();
     }
+    if ed.drawing {
+        return ed.draw_status.clone();
+    }
     if ed.tool == Tool::Knife && !ed.dragging() {
         let n = ed.knife.points.len();
         return match (ed.knife.preset.and_then(|i| ed.knife.presets.get(i)), ed.knife.mode) {
@@ -4667,6 +4759,9 @@ fn status(ed: &Ed) -> String {
 
 /// The number that matters for the drag in progress.
 fn measure(ed: &Ed) -> String {
+    if ed.drawing {
+        return ed.draw_measure.clone();
+    }
     // the size of the knife's outline, on the wall it was started on
     if let Some((_, wall)) = ed.knife.points.first() {
         let on: Vec<P> = ed.knife.points.iter().chain(&ed.knife.aim.filter(|_| ed.knife.mode == KnifeMode::Line)).filter_map(|(p, _)| on_wall(ed, *wall, *p)).map(|q| [q[0], q[1]]).collect();
@@ -4792,6 +4887,7 @@ fn show_text(
             (Field::Issue(i), _) => ed.issues.get(i).map_or(String::new(), |x| x.what.clone()),
             (Field::IssueSize(i), _) => ed.issues.get(i).and_then(|x| x.size).map_or(String::new(), |d| format!("{:.2} m", d)),
             (Field::MoreIssues, _) => format!("{} more", ed.issues.len().saturating_sub(ISSUE_ROWS)),
+            (Field::Cursor, _) if ed.drawing => "Texture".to_string(),
             (Field::Cursor, _) => {
                 let name = if ed.view == View::Top { "2D" } else { "3D" };
                 match ed.cursor {
@@ -4869,7 +4965,7 @@ fn show_text(
             (true, true, _) => ACCENT_HOVER,
             (true, false, _) => ACCENT,
             (false, true, _) => HOVER,
-            (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures) => CONTROL,
+            (false, false, Btn::Height(_) | Btn::Thickness(_) | Btn::JoinRange(_) | Btn::Fix(_) | Btn::Delete | Btn::Tile(_) | Btn::Fit | Btn::ClearTexture | Btn::OpenTextures | Btn::NewTexture | Btn::EditTexture) => CONTROL,
             (false, false, Btn::LampHeight(_) | Btn::Brightness(_) | Btn::Range(_) | Btn::DeleteLamp | Btn::Roughness(_) | Btn::Metal(_)) => CONTROL,
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
@@ -5268,6 +5364,10 @@ fn drive(
             println!("{:.1}s {}", time.elapsed_secs(), now);
             *was = now;
         }
+        return;
+    }
+    // `drawer` is worked by the drawer's own drive
+    if mode == "drawer" {
         return;
     }
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and

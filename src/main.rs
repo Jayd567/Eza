@@ -8,6 +8,7 @@ mod editor;
 #[allow(deprecated)]
 mod engine;
 mod check;
+mod drawing;
 mod diagnose;
 mod error;
 mod export;
