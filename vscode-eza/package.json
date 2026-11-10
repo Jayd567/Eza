@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "eza",
   "license": "MIT",
+  "icon": "icon.png",
   "engines": {
     "vscode": "^1.75.0"
   },
@@ -24,7 +25,11 @@
         "extensions": [
           ".eza"
         ],
-        "configuration": "./language-configuration.json"
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icon.png",
+          "dark": "./icon.png"
+        }
       }
     ],
     "grammars": [

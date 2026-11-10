@@ -2345,6 +2345,7 @@ dependencies = [
  "regex",
  "tiny_http",
  "ureq",
+ "winit",
 ]
 
 [[package]]

@@ -261,7 +261,7 @@ pub fn play(path: &str) -> i32 {
             )
                 .chain(),
         )
-        .add_systems(Update, (auto_screenshot, benchmark, weather::sky_sync.before(crate::render::SkyLight), weather::falling))
+        .add_systems(Update, (window_logo, auto_screenshot, benchmark, weather::sky_sync.before(crate::render::SkyLight), weather::falling))
         .add_systems(PostUpdate, note_jumps)
 
         .add_systems(First, work_starts)
@@ -271,6 +271,30 @@ pub fn play(path: &str) -> i32 {
         AppExit::Success => 0,
         AppExit::Error(code) => code.get() as i32,
     }
+}
+
+/// Gives each window the Eza logo for its title bar and taskbar button, once it has been made.
+pub fn window_logo(_main_thread: bevy::ecs::system::NonSendMarker, mut done: Local<usize>) {
+    bevy::winit::WINIT_WINDOWS.with_borrow(|w| {
+        if w.windows.len() == *done {
+            return;
+        }
+        let logo = |png: &[u8]| {
+            let picture = image::load_from_memory(png).ok()?.into_rgba8();
+            let (width, height) = picture.dimensions();
+            winit::window::Icon::from_rgba(picture.into_raw(), width, height).ok()
+        };
+        // a small one for the title bar, and a big one for the taskbar and Alt+Tab
+        let small = logo(include_bytes!("../assets/logo/eza-64.png"));
+        #[cfg(windows)]
+        let big = logo(include_bytes!("../assets/logo/eza.png"));
+        for window in w.windows.values() {
+            window.set_window_icon(small.clone());
+            #[cfg(windows)]
+            winit::platform::windows::WindowExtWindows::set_taskbar_icon(&**window, big.clone());
+        }
+        *done = w.windows.len();
+    });
 }
 
 /// When this frame's work began, and how long each frame's work took, in milliseconds.

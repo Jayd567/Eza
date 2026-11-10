@@ -6,7 +6,7 @@ description = "The Eza programming language"
 
 [features]
 # `cargo install --path . --features engine` adds `eza play` (3D window via Bevy)
-engine = ["dep:bevy", "dep:blake3", "dep:indexmap"]
+engine = ["dep:bevy", "dep:blake3", "dep:indexmap", "dep:winit"]
 
 [dependencies]
 # pure-Rust image decoding for `load "picture.png"` (the same crate Bevy uses)
@@ -30,6 +30,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 # already in Bevy; named here only to put the reference fog after the reference tracing
 indexmap = { version = "2", optional = true }
+# already in Bevy; named here to give the windows the Eza logo
+winit = { version = "0.30", optional = true, default-features = false }
 # "pure" avoids needing a C compiler for Bevy's asset hashing on the GNU toolchain
 blake3 = { version = "1", optional = true, features = ["pure"] }
 # terminal colors, key presses and full-screen terminal apps (print color=, input choices=, gui terminal=true)
