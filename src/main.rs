@@ -8,10 +8,14 @@ mod editor;
 #[allow(deprecated)]
 mod engine;
 mod check;
+#[allow(dead_code)]
+mod clay;
 mod drawing;
 mod diagnose;
 mod error;
 mod export;
+#[allow(dead_code)]
+mod hair;
 mod history;
 mod interp;
 mod layout;

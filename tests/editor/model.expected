@@ -1,0 +1,15 @@
+open: true / Model 1 - Clay / triangles 20480 / true
+aimed: true / mirror true
+held: Building up clay
+built: out true / mirrored true / undo Some((1, 0))
+dug: lower true
+pulling: Pulling the clay
+pulled: taller true / more triangles true / undo Some((3, 0))
+masked: corners true / held still true
+mask cleared: true
+with shift: Smooth
+undone: spike gone true / steps left 2 / all kept true
+redone: spike back true
+new: Model 2 / triangles 20480
+back: Model 1 / spike true
+done: Model 1 is in the models / open false / kept true

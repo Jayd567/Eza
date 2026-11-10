@@ -227,7 +227,45 @@ try {
         Write-Host "Terrain: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 12. flipping between the views over and over doesn't stall
+    # 12. the modeler: clay built up mirrored, dug with Ctrl, a spike pulled out with new
+    #     triangles, a mask holding clay still, undo and redo, a second model, kept on Done
+    New-Item -ItemType Directory -Force (Join-Path $work "model") | Out-Null
+    $env:EZA_EDIT_DRIVE = "model"
+    $model = & $Eza edit (Join-Path $work "model\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\model.expected")
+    $diff = Compare-Object $expected $model
+    if ($diff) {
+        $failed = $true
+        Write-Host "Modeler: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Modeler: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 13. the hair tool: a head of fine hairs that hangs, swings when the head is shaken or
+    #     dragged, coily hair with its own rows, undo, wind, a second hair, kept on Done
+    New-Item -ItemType Directory -Force (Join-Path $work "hair") | Out-Null
+    $env:EZA_EDIT_DRIVE = "hair"
+    $hair = & $Eza edit (Join-Path $work "hair\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\hair.expected")
+    $diff = Compare-Object $expected $hair
+    if ($diff) {
+        $failed = $true
+        Write-Host "Hair: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Hair: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 14. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS

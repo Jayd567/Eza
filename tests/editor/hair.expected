@@ -1,0 +1,13 @@
+open: true / Hair 1 - Wavy / Wavy / hairs true / strands true / coils rows false
+hanging: at rest true / past the chin true / off the head true
+shaking: true / Shaking the head / swinging true
+shaken: still shaking false / at rest true
+dragging: Moving the head / head moved true / swinging true
+set: length 1.40 m / thickness 1.6 mm / density 75% / fewer hairs true / undo (3, 0)
+coily: Coily / hold 85% / coils rows true / tightness 60% / frizz 30%
+set: tightness 55% / frizz 35% / color Black / stands out true
+undone: Curly / steps (4, 4)
+wind: 20% / moving true
+new: Hair 2 / Wavy / length 1.10 m
+back: Hair 1 / Curly
+done: Hair 1 is kept with the level / open false / kept true

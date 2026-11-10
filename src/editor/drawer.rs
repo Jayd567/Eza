@@ -991,7 +991,8 @@ pub(super) fn input(
     let Some(s) = drawer.open.as_mut() else {
         typed.clear();
         wheel.clear();
-        if ed.drawing {
+        // the modeler has the window when it's the one that's open
+        if ed.drawing && !ed.modeling {
             ed.drawing = false;
             ed.ball_rect = None;
         }

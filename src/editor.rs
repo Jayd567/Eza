@@ -23,6 +23,8 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 mod drawer;
+mod hairdo;
+mod modeler;
 mod sculpt;
 mod tiling;
 
@@ -452,6 +454,13 @@ struct Ed {
     /// what the drawer has for the status line
     draw_status: String,
     draw_measure: String,
+    /// the modeler is open, and has the keys and the mouse; the model in it; and where its
+    /// camera is
+    modeling: bool,
+    model: Option<modeler::Session>,
+    clay_cam: Option<Transform>,
+    /// the hair open in the hair tool, which takes the window the way the modeler does
+    hair: Option<hairdo::Session>,
     /// the last press on a thumbnail, to tell a double click: when, and which
     thumb_click: (f32, usize),
     /// the Tiles tool, and the level while a tileset is open in its place
@@ -1183,6 +1192,9 @@ impl Library {
 /// The row of thumbnails.
 #[derive(Component)]
 struct BrowserList;
+/// The whole texture browser, which the modeler puts out of sight while it's open.
+#[derive(Component)]
+struct BrowserRoot;
 
 /// The picture in the browser for the texture at this place in the list.
 #[derive(Component)]
@@ -1294,6 +1306,14 @@ enum Btn {
     /// what the brush does: raise, lower, smooth, flatten
     BrushMode(u8),
     BrushStrength(i8),
+    /// opens the modeler
+    Model,
+    /// one of the modeler's own buttons
+    Clay(modeler::CBtn),
+    /// opens the hair tool
+    Hair,
+    /// one of the hair tool's own buttons
+    Strand(hairdo::HBtn),
 }
 
 /// A piece of text worked out from the editor's state.
@@ -1334,6 +1354,8 @@ enum Field {
     BrushSize,
     BrushShape,
     BrushStrength,
+    Clay(modeler::CField),
+    Hair(hairdo::HField),
     Time,
     Weather,
     FlipLabel,
@@ -1606,6 +1628,10 @@ pub fn run(file: &str) -> i32 {
         ball_rect: None,
         draw_status: String::new(),
         draw_measure: String::new(),
+        modeling: false,
+        model: None,
+        clay_cam: None,
+        hair: None,
         thumb_click: (-1.0, usize::MAX),
         tiling,
         sculpt: sculpt::Sculpt::new(),
@@ -1615,19 +1641,20 @@ pub fn run(file: &str) -> i32 {
             primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
             ..default()
         }))
-        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin))
+        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin, hairdo::plugin))
         .init_gizmo_group::<Overlay>()
         .init_gizmo_group::<Thin>()
+        .init_gizmo_group::<modeler::ClayLines>()
         .insert_resource(ed)
         .init_resource::<drawer::Drawer>()
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
-        .add_systems(Startup, (setup, drawer::setup, tiling::setup).chain())
+        .add_systems(Startup, (setup, drawer::setup, tiling::setup, modeler::setup, hairdo::setup).chain())
         .add_systems(
             Update,
             (
-                (crate::engine::window_logo, drive, (drawer::drive, tiling::drive, sculpt::drive), bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse, sculpt::work).chain(),
-                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, sculpt::show, editor_sky, drawer::show, drawer::style, drawer::ball, tiling::labels, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
+                (crate::engine::window_logo, drive, (drawer::drive, tiling::drive, sculpt::drive, modeler::drive, hairdo::drive), bench, load_textures, buttons, modeler::input, hairdo::input, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse, sculpt::work).chain(),
+                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, sculpt::show, editor_sky, drawer::show, drawer::style, drawer::ball, tiling::labels, (modeler::show, hairdo::show).chain(), apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
             )
                 .chain(),
         )
@@ -2018,6 +2045,7 @@ fn setup(
                 ..default()
             },
             BackgroundColor(PANEL),
+            BrowserRoot,
         ))
         .with_children(|p| {
             p.spawn((
@@ -2027,6 +2055,8 @@ fn setup(
             .with_children(|h| {
                 h.spawn((Text::new("Textures"), fonts.inter(), TextColor(TEXT)));
                 h.spawn(Node { flex_grow: 1.0, ..default() });
+                icon_button(h, &fonts, Btn::Model, icon::CUBE.0, "Model");
+                icon_button(h, &fonts, Btn::Hair, icon::LAYER.0, "Hair");
                 icon_button(h, &fonts, Btn::NewTexture, icon::DOCUMENT.0, "New Texture");
                 icon_button(h, &fonts, Btn::OpenTextures, icon::FOLDER_OPEN.0, "Open Folder");
             });
@@ -2283,6 +2313,10 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             Btn::NewTileset => ed.new_tileset(),
             Btn::EditTileset => ed.open_tileset(),
             Btn::TilesetDone => ed.close_tileset(),
+            Btn::Model => ed.open_model(None),
+            Btn::Clay(b) => modeler::press(ed, b),
+            Btn::Hair => ed.open_hair(None),
+            Btn::Strand(b) => hairdo::press(ed, b),
             Btn::Terrain => ed.tool = Tool::Terrain,
             Btn::Menu(m) => ed.sculpt.menu = if ed.sculpt.menu == Some(m) { None } else { Some(m) },
             Btn::BrushSize(by) => ed.brush_size(by > 0),
@@ -4508,12 +4542,16 @@ fn apply_view(
         if cam.sub_camera_view != Some(sub) {
             cam.sub_camera_view = Some(sub);
         }
-        *tf = Transform::from_translation(drawer::BALL_AT + Vec3::new(0.0, 0.0, 3.4)).looking_at(drawer::BALL_AT, Vec3::Y);
+        // or at the model, from wherever the modeler has turned it to
+        *tf = match ed.clay_cam.filter(|_| ed.modeling) {
+            Some(at) => at,
+            None => Transform::from_translation(drawer::BALL_AT + Vec3::new(0.0, 0.0, 3.4)).looking_at(drawer::BALL_AT, Vec3::Y),
+        };
         if !*on_ball {
             *on_ball = true;
             *shown = None;
-            *projection = Projection::Perspective(PerspectiveProjection::default());
-            commands.entity(cam_id).try_insert(RenderLayers::layer(drawer::BALL_LAYER));
+            *projection = Projection::Perspective(PerspectiveProjection { near: 0.01, ..default() });
+            commands.entity(cam_id).try_insert(RenderLayers::layer(if ed.modeling { modeler::CLAY_LAYER } else { drawer::BALL_LAYER }));
             commands.entity(cam_id).remove::<crate::render::Plain>();
         }
         return;
@@ -5157,6 +5195,8 @@ fn show_text(
                 let size = if ed.tiling.editing().is_some() { ed.doc.tiles.size } else { ed.tiling.sets.get(&ed.tiling.set).map_or(crate::level::tiles::DEFAULT_SIZE, |s| s.size) };
                 format!("{} m", size)
             }
+            (Field::Clay(f), _) => modeler::field(&ed, f),
+            (Field::Hair(f), _) => hairdo::field(&ed, f),
             (Field::BrushSize, _) => format!("{} m", ed.sculpt.brush.size),
             (Field::BrushShape, _) => ed.sculpt.brush.shape.name().to_string(),
             (Field::BrushStrength, _) => format!("{:.2} m/s", ed.sculpt.brush.strength),
@@ -5175,6 +5215,8 @@ fn show_text(
             (Field::Issue(i), _) => ed.issues.get(i).map_or(String::new(), |x| x.what.clone()),
             (Field::IssueSize(i), _) => ed.issues.get(i).and_then(|x| x.size).map_or(String::new(), |d| format!("{:.2} m", d)),
             (Field::MoreIssues, _) => format!("{} more", ed.issues.len().saturating_sub(ISSUE_ROWS)),
+            (Field::Cursor, _) if ed.hair.is_some() => "Hair".to_string(),
+            (Field::Cursor, _) if ed.modeling => "Model".to_string(),
             (Field::Cursor, _) if ed.drawing => "Texture".to_string(),
             (Field::Cursor, _) => {
                 let name = if ed.view == View::Top { "2D" } else { "3D" };
@@ -5231,6 +5273,8 @@ fn show_text(
             Btn::KnifeMode(line) => ed.knife.preset.is_none() && (ed.knife.mode == KnifeMode::Line) == *line,
             Btn::Preset(i) => ed.knife.preset == Some(*i),
             Btn::Tiles => ed.tool == Tool::Tiles,
+            Btn::Clay(b) => modeler::is_on(&ed, *b),
+            Btn::Strand(b) => hairdo::is_on(&ed, *b),
             Btn::Terrain => ed.tool == Tool::Terrain,
             Btn::BrushMode(n) => ed.sculpt.brush.mode as u8 == *n,
             Btn::BrushSizeTo(n) => ed.sculpt.brush.size == sculpt::SIZES[*n as usize],
@@ -5255,6 +5299,8 @@ fn show_text(
             Btn::Undo => !ed.undo.is_empty(),
             Btn::Redo => !ed.redo.is_empty(),
             Btn::Save => unsaved,
+            Btn::Clay(b) => modeler::enabled(&ed, *b),
+            Btn::Strand(b) => hairdo::enabled(&ed, *b),
             Btn::DeletePreset => ed.knife.preset.and_then(|i| ed.knife.presets.get(i)).is_some_and(|p| !p.built_in),
             _ => true,
         };
@@ -5268,6 +5314,8 @@ fn show_text(
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
             (false, false, Btn::KnifeMode(_) | Btn::SavePreset | Btn::DeletePreset | Btn::DeleteCut) => CONTROL,
+            (false, false, Btn::Clay(modeler::CBtn::Step(_) | modeler::CBtn::Size(_) | modeler::CBtn::Strength(_) | modeler::CBtn::Detail(_) | modeler::CBtn::Copies(_) | modeler::CBtn::New | modeler::CBtn::ClearMask | modeler::CBtn::InvertMask)) => CONTROL,
+            (false, false, Btn::Strand(b)) if !matches!(b, hairdo::HBtn::Shake | hairdo::HBtn::Undo | hairdo::HBtn::Redo | hairdo::HBtn::Done) => CONTROL,
             (false, false, Btn::Menu(_) | Btn::BrushSize(_) | Btn::BrushStrength(_) | Btn::BrushMode(_)) => CONTROL,
             (false, false, Btn::TilePaint(_) | Btn::Tileset(_) | Btn::NewTileset | Btn::EditTileset | Btn::TilesetDone) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
@@ -5402,6 +5450,8 @@ fn keep_unsaved_work(ed: Res<Ed>, mut closing: MessageReader<WindowCloseRequeste
     if closing.read().next().is_none() {
         return;
     }
+    modeler::keep(&ed);
+    hairdo::keep(&ed);
     // the level put aside while a tileset is open keeps its unsaved work too
     if let Some((work, path)) = ed.tiling.away.as_ref().and_then(|a| a.unsaved()) {
         match work.write(&history::rescue_path(path)) {
@@ -5674,7 +5724,7 @@ fn drive(
         return;
     }
     // `drawer` is worked by the drawer's own drive
-    if mode == "drawer" || mode == "tiles" || mode == "terrain" {
+    if mode == "drawer" || mode == "tiles" || mode == "terrain" || mode == "model" || mode == "hair" {
         return;
     }
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and
