@@ -59,6 +59,7 @@ fn folder(level: &Path) -> PathBuf {
 }
 
 fn file(level: &Path, name: &str) -> PathBuf {
+    let name = if tiles::plain_name(name) { name } else { tiles::BASIC };
     folder(level).join(format!("{}.level", name))
 }
 

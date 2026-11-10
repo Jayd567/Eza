@@ -16,6 +16,15 @@ pub const GAP: f64 = 2.0;
 pub const BASIC: &str = "Basic";
 /// Where a level's tilesets are kept, beside it.
 pub const FOLDER: &str = "tilesets";
+
+/// Whether a tileset name is a plain file name, so a level from somewhere else can't point the
+/// editor at a file outside its tilesets folder.
+pub fn plain_name(name: &str) -> bool {
+    use std::path::{Component, Path};
+    let mut parts = Path::new(name).components();
+    !name.is_empty() && !name.contains(['/', '\\', ':']) && matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+}
+
 /// How wide the starter hallways are, in meters.
 const HALL_WIDTH: f64 = 2.0;
 /// How tall the starter doorways are.
@@ -435,7 +444,8 @@ impl Tiles {
                 let Value::List(c) = c else { return Err(damaged()) };
                 let (Some(Value::Str(kind)), Some(Value::Str(set))) = (c.get(2), c.get(3)) else { return Err(damaged()) };
                 let kind = Kind::from_name(kind).ok_or_else(damaged)?;
-                tiles.cells.insert((num(c.first())?, num(c.get(1))?), Cell { kind, set: set.to_string() });
+                let set = if plain_name(set) { set.to_string() } else { BASIC.to_string() };
+                tiles.cells.insert((num(c.first())?, num(c.get(1))?), Cell { kind, set });
             }
         }
         if let Some(Value::List(made)) = o.get("made") {
@@ -462,6 +472,18 @@ mod tests {
 
     fn hall() -> Cell {
         Cell { kind: Kind::Hall, set: BASIC.to_string() }
+    }
+
+    #[test]
+    fn tileset_names_stay_in_their_folder() {
+        for bad in ["", "..", "../x", "a/b", r"a\b", "C:x", "/etc"] {
+            assert!(!plain_name(bad), "{bad}");
+        }
+        assert!(plain_name("Tileset 1"));
+        let mut t = Tiles::default();
+        t.cells.insert((0, 0), Cell { kind: Kind::Room, set: "../../evil".into() });
+        let back = Tiles::from_value(&t.to_value()).unwrap();
+        assert_eq!(back.cells[&(0, 0)].set, BASIC);
     }
 
     /// The walls as their two ends, rounded, each written smaller end first, in order.
