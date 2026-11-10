@@ -10,6 +10,17 @@ mask cleared: true
 with shift: Smooth
 undone: spike gone true / steps left 2 / all kept true
 redone: spike back true
+paint: Paint / rows true / #B33A3A
+painted: #2F6FD0 / blue true / back bare true / undo true
+raised: Model 1 - Paint / up true / no more than the depth true / still blue true
+holding: Carving into the clay
+carved: back in true / still blue true
+glossy: roughness 35% / glossier true / color kept true
+saved: Material 1 is in the materials / Material 1 / kept true
+changed: None / #B5B5BC
+picked: Material 1 / blue true / 35% / paints rough only true
+picked off the model: blue true / no stroke true
+undone: gloss gone true
 new: Model 2 / triangles 20480
-back: Model 1 / spike true
-done: Model 1 is in the models / open false / kept true
+back: Model 1 / spike true / paint true
+done: Model 1 is in the models / open false / kept true / painted true

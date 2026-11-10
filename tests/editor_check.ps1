@@ -228,7 +228,9 @@ try {
     }
 
     # 12. the modeler: clay built up mirrored, dug with Ctrl, a spike pulled out with new
-    #     triangles, a mask holding clay still, undo and redo, a second model, kept on Done
+    #     triangles, a mask holding clay still, undo and redo, color, depth and roughness painted
+    #     on, a material saved and picked again, paint picked off the model with Alt, a second
+    #     model, kept on Done
     New-Item -ItemType Directory -Force (Join-Path $work "model") | Out-Null
     $env:EZA_EDIT_DRIVE = "model"
     $model = & $Eza edit (Join-Path $work "model\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
@@ -247,7 +249,8 @@ try {
     }
 
     # 13. the hair tool: a head of fine hairs that hangs, swings when the head is shaken or
-    #     dragged, coily hair with its own rows, undo, wind, a second hair, kept on Done
+    #     dragged, coily hair with its own rows, undo, wind, a color preset, melanin and redness,
+    #     a dye picked with the picker, oiliness and wear, a second hair, kept on Done
     New-Item -ItemType Directory -Force (Join-Path $work "hair") | Out-Null
     $env:EZA_EDIT_DRIVE = "hair"
     $hair = & $Eza edit (Join-Path $work "hair\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }

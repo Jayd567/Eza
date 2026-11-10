@@ -106,7 +106,17 @@ pub struct Style {
     pub width: f32,
     /// 0 to 1: how firmly hair goes back to the way it was styled
     pub hold: f32,
-    pub color: [f32; 3],
+    /// 0 to 1: how much pigment the hair has, from none (white) to so much it's black
+    pub melanin: f32,
+    /// 0 to 1: how much of that pigment is the red kind (pheomelanin) rather than the brown-black
+    /// kind (eumelanin)
+    pub redness: f32,
+    /// a dye's color, sRGB 0 to 1: white is no dye
+    pub dye: [f32; 3],
+    /// 0 to 1: how oily the hair is, most of all near the scalp, where the oil comes from
+    pub oiliness: f32,
+    /// 0 to 1: how worn the hair's scales are, most of all toward its ends
+    pub damage: f32,
     /// coily hair only, 0 to 1: tighter coils are narrower
     pub tightness: f32,
     /// coily hair only, 0 to 1: how many hairs skip out of their coil
@@ -115,11 +125,49 @@ pub struct Style {
 
 impl Default for Style {
     fn default() -> Style {
-        Style { kind: Kind::Wavy, length: 1.1, density: 0.8, width: 0.002, hold: Kind::Wavy.hold(), color: [0.16, 0.09, 0.05], tightness: 0.6, frizz: 0.3 }
+        Style { kind: Kind::Wavy, length: 1.1, density: 0.8, width: 0.002, hold: Kind::Wavy.hold(), melanin: 0.94, redness: 0.25, dye: [1.0; 3], oiliness: 0.25, damage: 0.2, tightness: 0.6, frizz: 0.3 }
     }
 }
 
+/// Hair colors to start from: a name, then melanin, redness and dye.
+pub const PRESETS: [(&str, f32, f32, [f32; 3]); 13] = [
+    ("Black", 0.98, 0.1, [1.0; 3]),
+    ("Dark Brown", 0.94, 0.25, [1.0; 3]),
+    ("Brown", 0.82, 0.3, [1.0; 3]),
+    ("Auburn", 0.7, 0.7, [1.0; 3]),
+    ("Red", 0.55, 0.95, [1.0; 3]),
+    ("Strawberry Blonde", 0.35, 0.75, [1.0; 3]),
+    ("Blonde", 0.3, 0.35, [1.0; 3]),
+    ("Platinum", 0.1, 0.2, [1.0; 3]),
+    ("Grey", 0.15, 0.0, [0.8, 0.8, 0.82]),
+    ("White", 0.0, 0.0, [1.0; 3]),
+    ("Blue", 0.1, 0.1, [0.15, 0.35, 0.9]),
+    ("Pink", 0.1, 0.5, [0.95, 0.45, 0.7]),
+    ("Green", 0.1, 0.1, [0.2, 0.75, 0.4]),
+];
+
+/// How strongly each kind of melanin soaks up red, green and blue light.
+const EUMELANIN: [f32; 3] = [0.506, 0.841, 1.653];
+const PHEOMELANIN: [f32; 3] = [0.343, 0.733, 1.924];
+
 impl Style {
+    /// How strongly the inside of a hair soaks up red, green and blue light going through it:
+    /// EumelaninColor * Melanin + PheomelaninColor * MelaninRedness, and the dye on top.
+    pub fn absorption(&self) -> [f32; 3] {
+        let amount = -(1.0 - self.melanin.clamp(0.0, 0.995)).ln();
+        let (eu, pheo) = (amount * (1.0 - self.redness.clamp(0.0, 1.0)), amount * self.redness.clamp(0.0, 1.0));
+        // a dye soaks up what a hair of its color would: one whose density (the square root of
+        // how strongly it soaks light up) makes it that color, exp(-3 density)
+        // (the dye's color is sRGB, as it's picked; the light it lets through isn't)
+        let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        std::array::from_fn(|i| eu * EUMELANIN[i] + pheo * PHEOMELANIN[i] + (linear(self.dye[i].clamp(0.0, 1.0)).max(1e-3).ln() / 3.0).powi(2))
+    }
+
+    /// The preset these colors are, if they're one.
+    pub fn preset(&self) -> Option<usize> {
+        PRESETS.iter().position(|(_, m, r, d)| (self.melanin - m).abs() < 1e-3 && (self.redness - r).abs() < 1e-3 && (0..3).all(|i| (self.dye[i] - d[i]).abs() < 2e-3))
+    }
+
     /// How far apart strands' roots are.
     pub fn spacing(&self) -> f32 {
         0.06 + (0.02 - 0.06) * self.density.clamp(0.0, 1.0)
@@ -720,10 +768,10 @@ impl Hair {
     /// The hair as bytes for a file: its style, the head it's on, and every strand's styled
     /// shape.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = b"EZAHAIR1\n".to_vec();
+        let mut out = b"EZAHAIR2\n".to_vec();
         let st = &self.style;
         out.push(st.kind as u8);
-        for x in [st.length, st.density, st.width, st.hold, st.color[0], st.color[1], st.color[2], st.tightness, st.frizz] {
+        for x in [st.length, st.density, st.width, st.hold, st.melanin, st.redness, st.dye[0], st.dye[1], st.dye[2], st.tightness, st.frizz, st.oiliness, st.damage] {
             out.extend_from_slice(&x.to_le_bytes());
         }
         out.extend_from_slice(&(self.head.len() as u32).to_le_bytes());
@@ -742,7 +790,12 @@ impl Hair {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Hair, String> {
-        let rest = bytes.strip_prefix(b"EZAHAIR1\n").ok_or("this isn't a hair file")?;
+        // hair from before it had melanin was one plain color
+        let (rest, old) = match (bytes.strip_prefix(b"EZAHAIR2\n"), bytes.strip_prefix(b"EZAHAIR1\n")) {
+            (Some(rest), _) => (rest, false),
+            (None, Some(rest)) => (rest, true),
+            (None, None) => return Err("this isn't a hair file".to_string()),
+        };
         let mut at = 0usize;
         let mut take = |n: usize| -> Result<&[u8], String> {
             let piece = rest.get(at..at + n).ok_or("the hair file is cut short")?;
@@ -750,24 +803,35 @@ impl Hair {
             Ok(piece)
         };
         let kind = *Kind::ALL.get(take(1)?[0] as usize).ok_or("the hair file has a kind of hair this doesn't know")?;
-        let mut numbers = [0.0f32; 9];
-        for x in &mut numbers {
+        let mut numbers = [0.0f32; 13];
+        for x in numbers.iter_mut().take(if old { 9 } else { 13 }) {
             *x = f32::from_le_bytes(take(4)?.try_into().unwrap());
             if !x.is_finite() {
                 return Err("the hair file has a number that isn't one".to_string());
             }
         }
-        let [length, density, width, hold, r, g, b, tightness, frizz] = numbers;
-        let style = Style {
+        let unit = |x: f32| x.clamp(0.0, 1.0);
+        let [length, density, width, hold, a, b, c, d, e, f, g, h, i] = numbers;
+        let mut style = Style {
             kind,
             length: length.clamp(MIN_LENGTH, MAX_LENGTH),
-            density: density.clamp(0.0, 1.0),
+            density: unit(density),
             width: width.clamp(0.0002, 0.2),
-            hold: hold.clamp(0.0, 1.0),
-            color: [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)],
-            tightness: tightness.clamp(0.0, 1.0),
-            frizz: frizz.clamp(0.0, 1.0),
+            hold: unit(hold),
+            ..Style::default()
         };
+        if old {
+            // the preset nearest the color it was
+            const WAS: [[f32; 3]; 12] = [[0.05, 0.045, 0.045], [0.2, 0.12, 0.08], [0.36, 0.22, 0.13], [0.45, 0.18, 0.1], [0.62, 0.22, 0.1], [0.8, 0.62, 0.36], [0.88, 0.84, 0.74], [0.5, 0.5, 0.52], [0.92, 0.92, 0.92], [0.12, 0.3, 0.75], [0.85, 0.35, 0.6], [0.15, 0.55, 0.3]];
+            const NOW: [usize; 12] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12];
+            let far = |w: &[f32; 3]| (0..3).map(|k| (w[k] - [a, b, c][k]).powi(2)).sum::<f32>();
+            let near = (0..WAS.len()).min_by(|x, y| far(&WAS[*x]).total_cmp(&far(&WAS[*y]))).unwrap_or(1);
+            let (_, m, r, dye) = PRESETS[NOW[near]];
+            (style.melanin, style.redness, style.dye, style.tightness, style.frizz) = (m, r, dye, unit(d), unit(e));
+        } else {
+            (style.melanin, style.redness, style.dye) = (unit(a), unit(b), [unit(c), unit(d), unit(e)]);
+            (style.tightness, style.frizz, style.oiliness, style.damage) = (unit(f), unit(g), unit(h), unit(i));
+        }
         let name = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
         if name > 255 {
             return Err("the hair file's head has too long a name".to_string());
@@ -812,6 +876,22 @@ impl Hair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn melanin_darkens_and_reddens_hair_and_dye_tints_it() {
+        let of = |name: &str| {
+            let (_, melanin, redness, dye) = PRESETS.iter().copied().find(|p| p.0 == name).unwrap();
+            Style { melanin, redness, dye, ..Style::default() }.absorption()
+        };
+        let (black, blonde, red, white, blue) = (of("Black"), of("Blonde"), of("Red"), of("White"), of("Blue"));
+        assert!((0..3).all(|i| black[i] > blonde[i] * 4.0));
+        // red hair lets red through more than anything else, and more than brown-black does
+        assert!(red[0] < red[1] && red[1] < red[2]);
+        assert!(red[0] / red[2] < blonde[0] / blonde[2]);
+        assert!(white.iter().all(|x| x.abs() < 1e-4));
+        assert!(blue[2] < blue[0]);
+        assert_eq!(Style::default().preset().map(|i| PRESETS[i].0), Some("Dark Brown"));
+    }
 
     fn ball() -> (Clay, Body) {
         (Clay::ball(0.5, 3), Body { capsules: vec![Capsule { a: [0.0; 3], b: [0.0; 3], r: 0.5 }], shell: None })
@@ -1019,6 +1099,18 @@ mod tests {
         h.pose_to_rest();
         assert_eq!(h.rest[3], [9.0, 9.0, 9.0]);
         assert!(Hair::from_bytes(b"EZAMODEL1\n").is_err());
+        // hair from before melanin: its color, as the preset nearest it
+        let mut old = b"EZAHAIR1\n".to_vec();
+        old.push(Kind::Curly as u8);
+        for x in [0.8f32, 0.5, 0.002, 0.4, 0.62, 0.22, 0.1, 0.6, 0.3] {
+            old.extend_from_slice(&x.to_le_bytes());
+        }
+        old.extend_from_slice(&0u32.to_le_bytes());
+        old.extend_from_slice(&0u32.to_le_bytes());
+        old.extend_from_slice(&(POINTS as u32).to_le_bytes());
+        let was = Hair::from_bytes(&old).expect("old hair reads");
+        assert_eq!(was.style.preset().map(|i| PRESETS[i].0), Some("Red"));
+        assert_eq!((was.style.kind, was.style.length), (Kind::Curly, 0.8));
         let bytes = h.to_bytes();
         assert!(Hair::from_bytes(&bytes[..bytes.len() - 3]).is_err());
     }

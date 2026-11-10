@@ -1641,7 +1641,7 @@ pub fn run(file: &str) -> i32 {
             primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
             ..default()
         }))
-        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin, hairdo::plugin))
+        .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin, hairdo::plugin, modeler::plugin))
         .init_gizmo_group::<Overlay>()
         .init_gizmo_group::<Thin>()
         .init_gizmo_group::<modeler::ClayLines>()
@@ -5314,7 +5314,7 @@ fn show_text(
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
             (false, false, Btn::KnifeMode(_) | Btn::SavePreset | Btn::DeletePreset | Btn::DeleteCut) => CONTROL,
-            (false, false, Btn::Clay(modeler::CBtn::Step(_) | modeler::CBtn::Size(_) | modeler::CBtn::Strength(_) | modeler::CBtn::Detail(_) | modeler::CBtn::Copies(_) | modeler::CBtn::New | modeler::CBtn::ClearMask | modeler::CBtn::InvertMask)) => CONTROL,
+            (false, false, Btn::Clay(modeler::CBtn::Step(_) | modeler::CBtn::Size(_) | modeler::CBtn::Strength(_) | modeler::CBtn::Detail(_) | modeler::CBtn::Copies(_) | modeler::CBtn::New | modeler::CBtn::ClearMask | modeler::CBtn::InvertMask | modeler::CBtn::Depth(_) | modeler::CBtn::Rough(_) | modeler::CBtn::Material(_) | modeler::CBtn::SaveMaterial)) => CONTROL,
             (false, false, Btn::Strand(b)) if !matches!(b, hairdo::HBtn::Shake | hairdo::HBtn::Undo | hairdo::HBtn::Redo | hairdo::HBtn::Done) => CONTROL,
             (false, false, Btn::Menu(_) | Btn::BrushSize(_) | Btn::BrushStrength(_) | Btn::BrushMode(_)) => CONTROL,
             (false, false, Btn::TilePaint(_) | Btn::Tileset(_) | Btn::NewTileset | Btn::EditTileset | Btn::TilesetDone) => CONTROL,

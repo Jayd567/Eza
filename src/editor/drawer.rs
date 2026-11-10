@@ -40,7 +40,7 @@ pub(super) const BALL_LAYER: usize = 3;
 const CANVAS_BACK: Color = Color::srgb(0.11, 0.11, 0.12);
 
 /// The colors always on offer: grays, earth, then the rainbow.
-const PALETTE: [[u8; 3]; 24] = [
+pub(super) const PALETTE: [[u8; 3]; 24] = [
     [0, 0, 0],
     [27, 27, 31],
     [58, 58, 64],
@@ -442,7 +442,7 @@ pub(super) enum DColor {
     Recent(usize),
 }
 
-fn picture(width: u32, height: u32, data: Vec<u8>, nearest: bool) -> Image {
+pub(super) fn picture(width: u32, height: u32, data: Vec<u8>, nearest: bool) -> Image {
     picture_as(width, height, data, nearest, TextureFormat::Rgba8UnormSrgb)
 }
 

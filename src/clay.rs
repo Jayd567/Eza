@@ -4,6 +4,11 @@
 //! Every brush works the same way as the terrain brush: all of its strength in the middle,
 //! falling away smoothly to none at its edge. Mirrors and turning copies repeat each touch round
 //! the model's middle, and a mask holds still whatever it's painted over.
+//!
+//! A model is painted the same way: each corner has a color and a roughness, and the paint
+//! brush puts those down, or raises the clay a set depth, the way the texture drawer does on a
+//! texture. The paint is kept on the corners, which a sculpted model has plenty of; it's made
+//! into textures only once the model is given its final shape.
 use std::collections::HashMap;
 
 pub type V = [f32; 3];
@@ -14,7 +19,15 @@ const SAME: Turn = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// The most triangles a model can grow to.
 pub const MAX_TRIANGLES: usize = 1_500_000;
 /// What a model file starts with.
-const MAGIC: &[u8] = b"EZAMODEL1\n";
+const MAGIC: &[u8] = b"EZAMODEL2\n";
+/// models from before they were painted
+const MAGIC_UNPAINTED: &[u8] = b"EZAMODEL1\n";
+/// Bare clay: its color (sRGB, 0 to 1) and how rough it is.
+pub const BARE: [f32; 3] = [0.61, 0.58, 0.56];
+pub const BARE_ROUGH: f32 = 0.7;
+/// The deepest the paint brush raises or carves, in meters.
+pub const MAX_DEPTH: f32 = 0.5;
+pub const MIN_DEPTH: f32 = 0.002;
 
 fn add(a: V, b: V) -> V {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -38,6 +51,10 @@ fn unit(a: V) -> V {
     let l = len(a);
     if l > 1e-12 { mul(a, 1.0 / l) } else { [0.0, 1.0, 0.0] }
 }
+fn mix3(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * k)
+}
+
 pub fn turned(t: &Turn, v: V) -> V {
     [dot(t[0], v), dot(t[1], v), dot(t[2], v)]
 }
@@ -63,10 +80,12 @@ pub enum Tool {
     Flatten,
     /// paints what the other brushes leave alone
     Mask,
+    /// puts color, roughness and depth on the clay
+    Paint,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [Tool::Move, Tool::Clay, Tool::Smooth, Tool::Crease, Tool::Flatten, Tool::Mask];
+    pub const ALL: [Tool; 7] = [Tool::Move, Tool::Clay, Tool::Smooth, Tool::Crease, Tool::Flatten, Tool::Mask, Tool::Paint];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -76,6 +95,7 @@ impl Tool {
             Tool::Crease => "Crease",
             Tool::Flatten => "Flatten",
             Tool::Mask => "Mask",
+            Tool::Paint => "Paint",
         }
     }
 }
@@ -94,6 +114,33 @@ impl Default for Brush {
     fn default() -> Brush {
         Brush { tool: Tool::Clay, size: 0.3, strength: 0.5, detail: 0.04 }
     }
+}
+
+/// What the paint brush puts down, and which of those it puts down: any of its color, its
+/// roughness, and clay raised `depth` meters.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Paint {
+    pub color: [f32; 3],
+    pub rough: f32,
+    pub depth: f32,
+    pub colors: bool,
+    pub roughens: bool,
+    pub raises: bool,
+}
+
+impl Default for Paint {
+    fn default() -> Paint {
+        Paint { color: [179.0 / 255.0, 58.0 / 255.0, 58.0 / 255.0], rough: 0.4, depth: 0.02, colors: true, roughens: false, raises: false }
+    }
+}
+
+/// A paint stroke's hold on the clay: where each corner was, and which way it faced, when the
+/// stroke began, and how much of the depth each has been raised. So going over a spot again in
+/// one stroke never raises it past the depth.
+pub struct Layer {
+    rest: Vec<V>,
+    facing: Vec<V>,
+    reached: Vec<f32>,
 }
 
 /// Where each touch is repeated: mirrored left to right, top to bottom, and in copies turned
@@ -134,13 +181,16 @@ impl Symmetry {
     }
 }
 
-/// A model: its corners, its triangles (each three corners, counter-clockwise seen from outside)
-/// and how masked each corner is, from 0 to 1.
+/// A model: its corners, its triangles (each three corners, counter-clockwise seen from outside),
+/// how masked each corner is, from 0 to 1, and the paint on each.
 #[derive(Clone, Debug)]
 pub struct Clay {
     pub pos: Vec<V>,
     pub tris: Vec<[u32; 3]>,
     pub mask: Vec<f32>,
+    /// sRGB, 0 to 1
+    pub color: Vec<[f32; 3]>,
+    pub rough: Vec<f32>,
     /// which way the surface faces at each corner
     pub normals: Vec<V>,
     /// the triangles at each corner
@@ -149,7 +199,7 @@ pub struct Clay {
 
 impl PartialEq for Clay {
     fn eq(&self, other: &Clay) -> bool {
-        self.pos == other.pos && self.tris == other.tris && self.mask == other.mask
+        self.pos == other.pos && self.tris == other.tris && self.mask == other.mask && self.color == other.color && self.rough == other.rough
     }
 }
 
@@ -161,14 +211,14 @@ pub struct Grab {
 }
 
 impl Clay {
-    fn built(pos: Vec<V>, tris: Vec<[u32; 3]>, mask: Vec<f32>) -> Clay {
+    fn built(pos: Vec<V>, tris: Vec<[u32; 3]>, mask: Vec<f32>, color: Vec<[f32; 3]>, rough: Vec<f32>) -> Clay {
         let mut around = vec![vec![]; pos.len()];
         for (i, t) in tris.iter().enumerate() {
             for v in t {
                 around[*v as usize].push(i as u32);
             }
         }
-        let mut c = Clay { normals: vec![[0.0, 1.0, 0.0]; pos.len()], pos, tris, mask, around };
+        let mut c = Clay { normals: vec![[0.0, 1.0, 0.0]; pos.len()], pos, tris, mask, color, rough, around };
         c.face(0..c.pos.len() as u32);
         c
     }
@@ -201,8 +251,8 @@ impl Clay {
             tris = next;
         }
         let pos: Vec<V> = pos.into_iter().map(|p| mul(p, radius)).collect();
-        let mask = vec![0.0; pos.len()];
-        Clay::built(pos, tris, mask)
+        let n = pos.len();
+        Clay::built(pos, tris, vec![0.0; n], vec![BARE; n], vec![BARE_ROUGH; n])
     }
 
     /// Works out again which way the surface faces at these corners.
@@ -286,6 +336,8 @@ impl Clay {
             match b.tool {
                 // dragged, not held
                 Tool::Move => {}
+                // put on by its own brush
+                Tool::Paint => continue,
                 Tool::Clay => {
                     for (v, w) in &set {
                         self.pos[*v as usize] = add(self.pos[*v as usize], mul(facing, step * w * sign));
@@ -389,6 +441,9 @@ impl Clay {
             let m = self.pos.len() as u32;
             self.pos.push(mul(add(self.pos[a as usize], self.pos[b as usize]), 0.5));
             self.mask.push((self.mask[a as usize] + self.mask[b as usize]) / 2.0);
+            let (ca, cb) = (self.color[a as usize], self.color[b as usize]);
+            self.color.push([0, 1, 2].map(|i| (ca[i] + cb[i]) / 2.0));
+            self.rough.push((self.rough[a as usize] + self.rough[b as usize]) / 2.0);
             self.normals.push(unit(add(self.normals[a as usize], self.normals[b as usize])));
             self.around.push(vec![]);
             // each triangle on that side becomes two, turned the same way round
@@ -449,6 +504,103 @@ impl Clay {
         }
     }
 
+    /// Readies the clay for a paint stroke.
+    pub fn layer(&self) -> Layer {
+        Layer { rest: self.pos.clone(), facing: self.normals.clone(), reached: vec![0.0; self.pos.len()] }
+    }
+
+    /// One touch of the paint brush, held for `seconds`, wherever the symmetry says: color and
+    /// roughness blended in, and clay raised toward the depth. `other_way` rubs the paint off,
+    /// back to bare clay, and carves in rather than raising; `smooth` blends the paint that's
+    /// there with the paint round it instead. Masked clay isn't painted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(&mut self, p: &Paint, b: &Brush, sym: &Symmetry, at: V, seconds: f32, other_way: bool, smooth: bool, layer: &mut Layer) {
+        let r = b.size / 2.0;
+        let ease = |w: f32| (w * b.strength * seconds * 12.0).min(1.0);
+        let (color, rough) = if other_way { (BARE, BARE_ROUGH) } else { (p.color, p.rough) };
+        for turn in sym.copies() {
+            let c = turned(&turn, at);
+            // paint is as fine as the triangles under it: they're split down to the detail first
+            let under: Vec<u32> = self.reach(c, r, true).iter().map(|(v, _)| *v).collect();
+            for (_, a, d) in self.settle(&under, b.detail) {
+                let (a, d) = (a as usize, d as usize);
+                layer.rest.push(mul(add(layer.rest[a], layer.rest[d]), 0.5));
+                layer.facing.push(unit(add(layer.facing[a], layer.facing[d])));
+                layer.reached.push((layer.reached[a] + layer.reached[d]) / 2.0);
+            }
+            let set = self.reach(c, r, true);
+            if set.is_empty() {
+                continue;
+            }
+            if smooth {
+                let to: Vec<([f32; 3], f32)> = set.iter().map(|(v, _)| self.paint_round(*v)).collect();
+                for ((v, w), (c, ro)) in set.iter().zip(to) {
+                    let (v, k) = (*v as usize, ease(*w));
+                    if p.colors {
+                        self.color[v] = mix3(self.color[v], c, k);
+                    }
+                    if p.roughens {
+                        self.rough[v] += (ro - self.rough[v]) * k;
+                    }
+                }
+                continue;
+            }
+            for (v, w) in &set {
+                let (v, k) = (*v as usize, ease(*w));
+                if p.colors {
+                    self.color[v] = mix3(self.color[v], color, k);
+                }
+                if p.roughens {
+                    self.rough[v] += (rough - self.rough[v]) * k;
+                }
+            }
+            if !p.raises {
+                continue;
+            }
+            let depth = if other_way { -p.depth } else { p.depth };
+            let k = (b.strength * seconds * 12.0).min(1.0);
+            let mut moved = Vec::with_capacity(set.len());
+            for (v, w) in &set {
+                let v = *v as usize;
+                let Some(reached) = layer.reached.get_mut(v) else { continue };
+                if *w > *reached {
+                    *reached += (*w - *reached) * k;
+                    self.pos[v] = add(layer.rest[v], mul(layer.facing[v], depth * *reached));
+                    moved.push(v as u32);
+                }
+            }
+            // new clay between two corners is raised as far as they are between them
+            for (_, a, c) in self.settle(&moved, b.detail) {
+                let (a, c) = (a as usize, c as usize);
+                layer.rest.push(mul(add(layer.rest[a], layer.rest[c]), 0.5));
+                layer.facing.push(unit(add(layer.facing[a], layer.facing[c])));
+                layer.reached.push((layer.reached[a] + layer.reached[c]) / 2.0);
+            }
+        }
+    }
+
+    /// The color and roughness of the paint round a corner.
+    fn paint_round(&self, v: u32) -> ([f32; 3], f32) {
+        let (mut color, mut rough, mut n) = ([0.0; 3], 0.0, 0.0);
+        for t in &self.around[v as usize] {
+            for i in self.tris[*t as usize] {
+                color = add(color, self.color[i as usize]);
+                rough += self.rough[i as usize];
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { (mul(color, 1.0 / n), rough / n) } else { (self.color[v as usize], self.rough[v as usize]) }
+    }
+
+    /// The paint at a spot on the model: the color and roughness of the corner nearest it.
+    pub fn paint_at(&self, at: V) -> Option<([f32; 3], f32)> {
+        let near = (0..self.pos.len()).min_by(|a, b| {
+            let (da, db) = (sub(self.pos[*a], at), sub(self.pos[*b], at));
+            dot(da, da).total_cmp(&dot(db, db))
+        })?;
+        Some((self.color[near], self.rough[near]))
+    }
+
     pub fn clear_mask(&mut self) {
         self.mask.iter_mut().for_each(|m| *m = 0.0);
     }
@@ -464,7 +616,7 @@ impl Clay {
 
     /// The model as a file's bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(MAGIC.len() + 8 + self.pos.len() * 13 + self.tris.len() * 12);
+        let mut out = Vec::with_capacity(MAGIC.len() + 8 + self.pos.len() * 17 + self.tris.len() * 12);
         out.extend(MAGIC);
         out.extend((self.pos.len() as u32).to_le_bytes());
         out.extend((self.tris.len() as u32).to_le_bytes());
@@ -474,16 +626,25 @@ impl Clay {
         for t in &self.tris {
             t.iter().for_each(|i| out.extend(i.to_le_bytes()));
         }
-        out.extend(self.mask.iter().map(|m| (m.clamp(0.0, 1.0) * 255.0).round() as u8));
+        let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        out.extend(self.mask.iter().map(|m| byte(*m)));
+        for (c, r) in self.color.iter().zip(&self.rough) {
+            out.extend([byte(c[0]), byte(c[1]), byte(c[2]), byte(*r)]);
+        }
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Clay, String> {
         let damaged = || "the model is damaged".to_string();
-        let body = bytes.strip_prefix(MAGIC).ok_or("this isn't an Eza model")?;
+        let (body, painted) = match (bytes.strip_prefix(MAGIC), bytes.strip_prefix(MAGIC_UNPAINTED)) {
+            (Some(body), _) => (body, true),
+            (None, Some(body)) => (body, false),
+            (None, None) => return Err("this isn't an Eza model".to_string()),
+        };
         let word = |at: usize| body.get(at..at + 4).map(|b| [b[0], b[1], b[2], b[3]]).ok_or_else(damaged);
         let (corners, triangles) = (u32::from_le_bytes(word(0)?) as usize, u32::from_le_bytes(word(4)?) as usize);
-        if triangles > MAX_TRIANGLES * 2 || body.len() != 8 + corners * 13 + triangles * 12 {
+        let per_corner = if painted { 17 } else { 13 };
+        if triangles > MAX_TRIANGLES * 2 || corners > MAX_TRIANGLES * 2 || body.len() != 8 + corners * per_corner + triangles * 12 {
             return Err(damaged());
         }
         let mut at = 8;
@@ -505,8 +666,14 @@ impl Clay {
             tris.push(t);
             at += 12;
         }
-        let mask = body[at..].iter().map(|m| *m as f32 / 255.0).collect();
-        Ok(Clay::built(pos, tris, mask))
+        let unit = |b: u8| b as f32 / 255.0;
+        let mask = body[at..at + corners].iter().map(|m| unit(*m)).collect();
+        let (color, rough) = if painted {
+            body[at + corners..].chunks_exact(4).map(|p| ([unit(p[0]), unit(p[1]), unit(p[2])], unit(p[3]))).unzip()
+        } else {
+            (vec![BARE; corners], vec![BARE_ROUGH; corners])
+        };
+        Ok(Clay::built(pos, tris, mask, color, rough))
     }
 }
 
@@ -650,15 +817,99 @@ mod tests {
         assert!(sealed(&c));
     }
 
+    /// The corner nearest a spot.
+    fn nearest(c: &Clay, at: V) -> usize {
+        (0..c.pos.len()).min_by(|a, b| len(sub(c.pos[*a], at)).total_cmp(&len(sub(c.pos[*b], at)))).unwrap()
+    }
+
+    #[test]
+    fn paint_goes_on_under_the_brush_and_rubs_off_the_other_way() {
+        let mut c = Clay::ball(0.5, 4);
+        let p = Paint { color: [0.2, 0.4, 0.9], rough: 0.1, roughens: true, ..Paint::default() };
+        let b = Brush { strength: 1.0, ..Brush::default() };
+        let mut layer = c.layer();
+        c.paint(&p, &b, &Symmetry { x: true, ..Symmetry::default() }, [0.5, 0.0, 0.0], 1.0, false, false, &mut layer);
+        let (here, there, back) = (nearest(&c, [0.5, 0.0, 0.0]), nearest(&c, [-0.5, 0.0, 0.0]), nearest(&c, [0.0, 0.0, -0.5]));
+        assert!(len(sub(c.color[here], p.color)) < 0.01 && (c.rough[here] - 0.1).abs() < 0.01);
+        // mirrored, and nowhere else
+        assert!(len(sub(c.color[there], p.color)) < 0.01);
+        assert_eq!((c.color[back], c.rough[back]), (BARE, BARE_ROUGH));
+        // painting doesn't move the clay unless it's raising it
+        assert!((top(&c) - 0.5).abs() < 1e-5);
+        c.paint(&p, &b, &Symmetry::default(), [0.5, 0.0, 0.0], 1.0, true, false, &mut layer);
+        assert!(len(sub(c.color[here], BARE)) < 0.01 && (c.rough[here] - BARE_ROUGH).abs() < 0.01);
+        assert_eq!(c.paint_at([0.49, 0.0, 0.0]).map(|p| p.1), Some(c.rough[here]));
+    }
+
+    #[test]
+    fn raised_paint_stops_at_its_depth_and_masked_clay_takes_none() {
+        let mut c = Clay::ball(0.5, 4);
+        let p = Paint { raises: true, colors: false, depth: 0.05, ..Paint::default() };
+        let b = Brush { strength: 1.0, ..Brush::default() };
+        let mut layer = c.layer();
+        // held a long while, and gone over again and again: never past the depth
+        for _ in 0..60 {
+            c.paint(&p, &b, &Symmetry::default(), [0.0, 0.5, 0.0], 0.1, false, false, &mut layer);
+        }
+        assert!((top(&c) - 0.55).abs() < 0.003, "{}", top(&c));
+        assert!(sealed(&c));
+        assert_eq!(c.pos.len(), c.color.len());
+        assert_eq!(c.pos.len(), c.rough.len());
+        // a new stroke carves it back in by the same depth
+        let mut layer = c.layer();
+        for _ in 0..60 {
+            c.paint(&p, &b, &Symmetry::default(), [0.0, 0.55, 0.0], 0.1, true, false, &mut layer);
+        }
+        assert!((top(&c) - 0.5).abs() < 0.01, "{}", top(&c));
+        // masked clay keeps its color
+        let mut c = Clay::ball(0.5, 4);
+        c.dab(&Brush { tool: Tool::Mask, strength: 1.0, ..Brush::default() }, &Symmetry::default(), [0.0, 0.5, 0.0], 1.0, false);
+        let mut layer = c.layer();
+        c.paint(&Paint::default(), &b, &Symmetry::default(), [0.0, 0.5, 0.0], 1.0, false, false, &mut layer);
+        let top_corner = nearest(&c, [0.0, 0.5, 0.0]);
+        assert!(len(sub(c.color[top_corner], BARE)) < 0.01);
+    }
+
+    #[test]
+    fn smoothing_paint_blends_it_with_the_paint_round_it() {
+        let mut c = Clay::ball(0.5, 4);
+        let b = Brush { size: 0.15, strength: 1.0, ..Brush::default() };
+        let mut layer = c.layer();
+        c.paint(&Paint { color: [0.0; 3], ..Paint::default() }, &b, &Symmetry::default(), [0.0, 0.5, 0.0], 1.0, false, false, &mut layer);
+        let edge = nearest(&c, [0.0, 0.5, 0.0]);
+        let was = c.color[edge][0];
+        let wide = Brush { size: 0.5, ..b };
+        for _ in 0..30 {
+            c.paint(&Paint::default(), &wide, &Symmetry::default(), [0.0, 0.5, 0.0], 0.05, false, true, &mut layer);
+        }
+        assert!(c.color[edge][0] > was + 0.05, "{} from {}", c.color[edge][0], was);
+    }
+
+    #[test]
+    fn a_model_from_before_paint_is_read_bare() {
+        let c = Clay::ball(0.5, 2);
+        let mut old = MAGIC_UNPAINTED.to_vec();
+        let new = c.to_bytes();
+        let body = &new[MAGIC.len()..];
+        let shape = 8 + c.pos.len() * 12 + c.tris.len() * 12;
+        old.extend(&body[..shape + c.pos.len()]);
+        let back = Clay::from_bytes(&old).unwrap();
+        assert_eq!(back.pos, c.pos);
+        assert!(back.color.iter().all(|x| *x == BARE) && back.rough.iter().all(|r| *r == BARE_ROUGH));
+    }
+
     #[test]
     fn a_model_is_read_back_the_same() {
         let mut c = Clay::ball(0.5, 3);
         c.dab(&Brush::default(), &Symmetry::default(), [0.0, 0.5, 0.0], 1.0, false);
         c.dab(&Brush { tool: Tool::Mask, ..Brush::default() }, &Symmetry::default(), [0.5, 0.0, 0.0], 0.1, false);
+        let mut layer = c.layer();
+        c.paint(&Paint { roughens: true, ..Paint::default() }, &Brush::default(), &Symmetry::default(), [0.0, -0.5, 0.0], 0.3, false, false, &mut layer);
         let back = Clay::from_bytes(&c.to_bytes()).unwrap();
         assert_eq!(back.pos, c.pos);
         assert_eq!(back.tris, c.tris);
         assert!(back.mask.iter().zip(&c.mask).all(|(a, b)| (a - b).abs() < 0.003));
+        assert!(back.color.iter().zip(&c.color).all(|(a, b)| len(sub(*a, *b)) < 0.005));
         assert!(Clay::from_bytes(b"something else").is_err());
         let mut cut = c.to_bytes();
         cut.truncate(cut.len() - 5);
