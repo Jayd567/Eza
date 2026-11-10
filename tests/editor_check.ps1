@@ -208,7 +208,26 @@ try {
         Write-Host "Tiles: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 11. flipping between the views over and over doesn't stall
+    # 11. terrain: a size and shape picked from their lists, a hill raised holding the button,
+    #     lowered with Ctrl and smoothed with Shift, undone and redone, shown both ways, saved
+    New-Item -ItemType Directory -Force (Join-Path $work "terrain") | Out-Null
+    $env:EZA_EDIT_DRIVE = "terrain"
+    $terrain = & $Eza edit (Join-Path $work "terrain\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" } | ForEach-Object { $_ -replace "Saved .*map\.level", "Saved map.level" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\terrain.expected")
+    $diff = Compare-Object $expected $terrain
+    if ($diff) {
+        $failed = $true
+        Write-Host "Terrain: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Terrain: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 12. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS

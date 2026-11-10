@@ -1,0 +1,19 @@
+tool: Terrain - Raise - Circle 8 m / true
+size list open: true
+size: 16 / list open: false
+shape: Circle / Terrain - Raise - Circle 16 m
+aim: ground 0.00 m
+held: Raising the ground
+raised: middle about three meters true / patches 4 / undo 1
+with ctrl: Lower
+lowered: lower true / undo 2
+smoothed: undo 3
+undone: undo 2
+all undone: patches 0 / undo 0
+redone: middle as raised true / undo 1
+square: Square / 18
+second hill: up true / patches 6
+2D height map: patches shown 6
+3D ground: patches shown 6
+aimed on the hill: true
+saved: patches 6 same true / Saved map.level

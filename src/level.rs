@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path};
 
 pub mod shape;
+pub mod terrain;
 pub mod tiles;
 
 /// Bumped when the file format changes.
@@ -323,10 +324,11 @@ pub enum Group {
     /// doors and windows
     Openings,
     Lamps,
+    Terrain,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [Group::Walls, Group::Floors, Group::Ceilings, Group::Openings, Group::Lamps];
+    pub const ALL: [Group; 6] = [Group::Walls, Group::Floors, Group::Ceilings, Group::Openings, Group::Lamps, Group::Terrain];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -335,6 +337,7 @@ impl Group {
             Group::Ceilings => "ceilings",
             Group::Openings => "openings",
             Group::Lamps => "lamps",
+            Group::Terrain => "terrain",
         }
     }
 
@@ -366,6 +369,8 @@ pub struct Level {
     pub locked: BTreeSet<Group>,
     /// rooms and hallways painted on a grid, and what they built
     pub tiles: tiles::Tiles,
+    /// ground sculpted with the terrain brush
+    pub terrain: terrain::Terrain,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -508,7 +513,7 @@ fn solid_boxes(b: &WallBox, strips: &shape::Strips) -> Vec<WallBox> {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.cuts == other.cuts && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.tiles == other.tiles && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.cuts == other.cuts && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.tiles == other.tiles && self.terrain == other.terrain && self.next_id == other.next_id
     }
 }
 
@@ -1686,6 +1691,9 @@ impl Level {
         if !self.tiles.is_empty() {
             doc.set("tiles", self.tiles.to_value());
         }
+        if !self.terrain.is_empty() {
+            doc.set("terrain", self.terrain.to_value());
+        }
         Value::obj(doc)
     }
 
@@ -1815,6 +1823,9 @@ impl Level {
         // levels from before tiles have none painted
         if let Some(t) = doc.get("tiles") {
             level.tiles = tiles::Tiles::from_value(t)?;
+        }
+        if let Some(t) = doc.get("terrain") {
+            level.terrain = terrain::Terrain::from_value(t)?;
         }
         let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).chain(level.openings.keys()).chain(level.cuts.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);
@@ -2685,7 +2696,7 @@ mod tests {
         let text = l.to_text().unwrap();
         assert_eq!(Level::from_text(&text).unwrap(), l);
         // a group from a newer editor is left out, not a reason to refuse the level
-        let newer = text.replace("\"lamps\"", "\"lamps\", \"terrain\"");
+        let newer = text.replace("\"lamps\"", "\"lamps\", \"fog\"");
         assert_eq!(Level::from_text(&newer).unwrap().hidden, BTreeSet::from([Group::Lamps]));
     }
 

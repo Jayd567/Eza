@@ -6,5 +6,5 @@ dragging: Moving window / 5.00 m along
 dragged: window in wall 14 at 5.00, 1.25 x 1.20, sill 0.95, glass false
 undone: 3.00 3.50
 deleted: openings 1
-hierarchy: house.level |   Walls |     Part 1 |       Wall 10 |       Wall 11 |       Wall 12 |       Wall 13 |       Wall 14 |       Wall 15 |       Wall 16 |       Wall 17 |   Floors |   Ceilings |   Doors & Windows |     Door 18 |     Window 19 |   Lamps
+hierarchy: house.level |   Walls |     Part 1 |       Wall 10 |       Wall 11 |       Wall 12 |       Wall 13 |       Wall 14 |       Wall 15 |       Wall 16 |       Wall 17 |   Floors |   Ceilings |   Doors & Windows |     Door 18 |     Window 19 |   Lamps |   Terrain
 picked in 3D: window in wall 14 at 5.00, 1.25 x 1.20, sill 0.95, glass false

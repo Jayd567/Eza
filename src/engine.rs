@@ -893,6 +893,7 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             }
             "cube" => Cuboid::new(w, h, num(o, "depth", w)).into(),
             "floor" => floor_mesh(o).unwrap_or_else(|| Cuboid::new(0.0, 0.0, 0.0).into()),
+            "terrain" => terrain_mesh(o, normal_map.is_some()).unwrap_or_else(|| Cuboid::new(0.0, 0.0, 0.0).into()),
             "cylinder" => Cylinder::new(w / 2.0, h).into(),
             _ => Capsule3d::new(0.4, 1.0).into(),
         };
@@ -901,6 +902,7 @@ fn visual_parts(pictures: &mut Pictures, o: &Obj, noise: &Option<NoiseCfg>) -> (
             "player" => Color::srgb(0.25, 0.5, 0.95),
             "enemy" => Color::srgb(0.9, 0.3, 0.25),
             "floor" => Color::srgb(0.6, 0.6, 0.64),
+            "terrain" => Color::srgb(0.46, 0.5, 0.4),
             _ if is_mesh => Color::srgb(0.65, 0.65, 0.72),
             _ => Color::srgb(0.95, 0.7, 0.2),
         };
@@ -965,6 +967,20 @@ fn floor_mesh(o: &Obj) -> Option<Mesh> {
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, s.uvs);
     mesh.insert_indices(Indices::U32(s.indices));
     if o.get("normal_map").is_some() {
+        let _ = mesh.generate_tangents();
+    }
+    Some(mesh)
+}
+
+/// A patch of a level's ground, around its corner.
+fn terrain_mesh(o: &Obj, tangents: bool) -> Option<Mesh> {
+    let s = crate::level::terrain::Piece::from_obj(o)?.mesh(false);
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, s.positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, s.normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, s.uvs);
+    mesh.insert_indices(Indices::U32(s.indices));
+    if tangents {
         let _ = mesh.generate_tangents();
     }
     Some(mesh)
@@ -1112,7 +1128,7 @@ fn spawn_node(
     } else if kind == crate::interp::LEVEL_NODE {
         // its walls and floors are drawn together; its lamps light the scene one by one
         let Some(Value::List(ch)) = o.get("children") else { return };
-        let drawn = |w: &Obj| (w.type_name == "cube" || w.type_name == "floor") && !matches!(w.get("visible"), Some(Value::Bool(false)));
+        let drawn = |w: &Obj| matches!(w.type_name.as_str(), "cube" | "floor" | "terrain") && !matches!(w.get("visible"), Some(Value::Bool(false)));
         // the boxes inside a cut wall are only there to bump into
         let unseen = |w: &Obj| w.type_name == "cube" && matches!(w.get("visible"), Some(Value::Bool(false)));
         let walls: Vec<&Obj> = ch.iter().filter_map(|c| match c {

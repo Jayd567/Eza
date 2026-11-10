@@ -3231,6 +3231,29 @@ impl Interp {
             o.set("children", Value::list(vec![]));
             walls.push(Value::obj(o));
         }
+        // the ground, a patch at a time, each drawn from its corner
+        for key in doc.terrain.patches.keys() {
+            let mut piece = doc.terrain.piece(*key);
+            piece.origin = [piece.origin[0] + offset[0], piece.origin[1] + offset[2]];
+            for h in &mut piece.heights {
+                *h += offset[1] as f32;
+            }
+            let Value::Obj(p) = piece.to_value() else { continue };
+            let mut o = Obj::new("terrain");
+            o.set("kind", Value::Str("terrain".to_string()));
+            o.set("position", list([piece.origin[0], 0.0, piece.origin[1]]));
+            for k in ["origin", "heights"] {
+                if let Some(v) = p.get(k) {
+                    o.set(k, v.clone());
+                }
+            }
+            o.set("visible", Value::Bool(true));
+            if let Some(c) = root.get("color") {
+                o.set("color", c.clone());
+            }
+            o.set("children", Value::list(vec![]));
+            walls.push(Value::obj(o));
+        }
         // the level's lamps light the scene like any other light
         for lamp in doc.lamps.values() {
             let mut o = Obj::new("lamp");

@@ -9,6 +9,8 @@ use crate::value::*;
 /// Velocities are in units per second; one tick is one 60 fps frame.
 const DT: f64 = 1.0 / 60.0;
 const DEFAULT_GRAVITY: f64 = -20.0;
+/// How far under the ground something can sink, past its own height, and still be lifted out.
+const GROUND_REACH: f64 = 0.5;
 const SOLID_KINDS: &[&str] = &["plane", "cube", "cylinder", "sphere"];
 
 /// An obstacle: a box turned around the up axis. In 3D physics only that turn counts.
@@ -19,12 +21,22 @@ struct Solid {
     sin: f64,
     /// a floor's outline on the ground: it's a slab of that shape, which pushes only up or down
     outline: Option<Vec<[f64; 2]>>,
+    /// a patch of a level's ground, which holds up whatever is on it or has sunk a little in
+    ground: Option<crate::level::terrain::Piece>,
 }
 
 /// How a body should be pushed to get out of a solid: the direction (length 1) and distance.
 /// `None` if they aren't overlapping. The push is along one of the solid's own axes, so a body
 /// slides along a diagonal wall instead of catching on it.
 fn push_out(pos: [f64; 3], half: [f64; 3], s: &Solid) -> Option<([f64; 3], f64)> {
+    if let Some(g) = &s.ground {
+        let pen = g.height([pos[0], pos[2]])? - (pos[1] - half[1]);
+        // far under it, something's in a cave, not stuck in the ground
+        if pen <= 0.0 || pen > half[1] * 2.0 + GROUND_REACH {
+            return None;
+        }
+        return Some(([0.0, 1.0, 0.0], pen));
+    }
     if let Some(outline) = &s.outline {
         let pen = half[1] + s.half[1] - (pos[1] - s.center[1]).abs();
         if pen <= 0.0 || !crate::level::shape::contains(outline, [pos[0], pos[2]]) {
@@ -73,14 +85,18 @@ fn collect_solids(v: &Value, out: &mut Vec<Solid>) {
         Some(Value::Bool(b)) => *b,
         _ => SOLID_KINDS.contains(&o.type_name.as_str()),
     };
-    if o.type_name == "floor" && !matches!(o.get("solid"), Some(Value::Bool(false))) {
+    if o.type_name == "terrain" && !matches!(o.get("solid"), Some(Value::Bool(false))) {
+        if let Some(g) = crate::level::terrain::Piece::from_obj(o) {
+            out.push(Solid { center: [0.0; 3], half: [0.0; 3], cos: 1.0, sin: 0.0, outline: None, ground: Some(g) });
+        }
+    } else if o.type_name == "floor" && !matches!(o.get("solid"), Some(Value::Bool(false))) {
         if let Some(f) = floor_solid(o) {
             out.push(f);
         }
     } else if solid && !moving {
         if let Some((center, half)) = aabb_with(o, true) {
             let yaw = vec3(o.get("rotation")).map_or(0.0, |r| r[1].to_radians());
-            out.push(Solid { center, half, cos: yaw.cos(), sin: yaw.sin(), outline: None });
+            out.push(Solid { center, half, cos: yaw.cos(), sin: yaw.sin(), outline: None, ground: None });
         }
     }
     if let Some(Value::List(ch)) = o.get("children") {
@@ -102,7 +118,7 @@ pub fn blocks(it: &Interp) -> Vec<crate::nav::Block> {
     }
     solids
         .into_iter()
-        .filter(|s| s.outline.is_none())
+        .filter(|s| s.outline.is_none() && s.ground.is_none())
         .map(|s| crate::nav::Block { center: s.center, half: s.half, yaw: s.sin.atan2(s.cos) })
         .collect()
 }
@@ -122,7 +138,7 @@ fn floor_solid(o: &Obj) -> Option<Solid> {
         _ => None,
     };
     let (bottom, thickness) = (n("bottom")?, n("thickness")?);
-    Some(Solid { center: [0.0, bottom + thickness / 2.0, 0.0], half: [0.0, thickness / 2.0, 0.0], cos: 1.0, sin: 0.0, outline: Some(outline) })
+    Some(Solid { center: [0.0, bottom + thickness / 2.0, 0.0], half: [0.0, thickness / 2.0, 0.0], cos: 1.0, sin: 0.0, outline: Some(outline), ground: None })
 }
 
 fn close(a: [f64; 3], b: [f64; 3]) -> bool {
@@ -315,7 +331,7 @@ mod tests {
     /// A wall 10 long, turned by some degrees. At -45 it runs along the line x = z.
     fn wall(yaw_degrees: f64) -> Solid {
         let yaw = yaw_degrees.to_radians();
-        Solid { center: [0.0; 3], half: [5.0, 1.5, 0.1], cos: yaw.cos(), sin: yaw.sin(), outline: None }
+        Solid { center: [0.0; 3], half: [5.0, 1.5, 0.1], cos: yaw.cos(), sin: yaw.sin(), outline: None, ground: None }
     }
 
     #[test]
@@ -332,6 +348,32 @@ mod tests {
         // this spot is inside the wall when straight, and clear of it when turned
         assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(0.0)).is_some());
         assert!(push_out([4.0, 0.0, 0.0], BODY, &wall(-45.0)).is_none());
+    }
+
+    #[test]
+    fn the_ground_holds_up_what_stands_on_it() {
+        let mut t = crate::level::terrain::Terrain::default();
+        t.sculpt(&crate::level::terrain::Brush::default(), [4.0, 4.0], 1.0, 0.0);
+        let Value::Obj(o) = t.piece((0, 0)).to_value() else { panic!() };
+        let mut obj = Obj::new("terrain");
+        for k in ["origin", "heights"] {
+            obj.set(k, o.get(k).unwrap().clone());
+        }
+        let mut solids = vec![];
+        collect_solids(&Value::obj(obj), &mut solids);
+        let ground = &solids[0];
+        let body = [0.4, 0.9, 0.4];
+        // on top of the 2 m hill, sunk 0.1 m into it: lifted back out
+        let (dir, depth) = push_out([4.0, 2.8, 4.0], body, ground).unwrap();
+        assert_eq!(dir, [0.0, 1.0, 0.0]);
+        assert!((depth - 0.1).abs() < 1e-6);
+        // standing clear of it, and deep under it, nothing
+        assert!(push_out([4.0, 3.0, 4.0], body, ground).is_none());
+        assert!(push_out([4.0, -2.0, 4.0], body, ground).is_none());
+        // off the patch, nothing
+        assert!(push_out([-3.0, 0.0, 4.0], body, ground).is_none());
+        // and it isn't in the way of finding a path
+        assert!(solids.iter().all(|s| s.ground.is_some()));
     }
 
     #[test]

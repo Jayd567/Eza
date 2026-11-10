@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 mod drawer;
+mod sculpt;
 mod tiling;
 
 const UNDO_LIMIT: usize = 200;
@@ -167,6 +168,7 @@ enum Tool {
     Ceiling,
     Select,
     Tiles,
+    Terrain,
 }
 
 /// How the knife draws a shape: round it freehand, or a straight line from corner to corner.
@@ -346,6 +348,9 @@ enum Drag {
     /// painting tiles: the square the stroke or rectangle started on, the one the pointer is on,
     /// and whether it rubs out
     Tiles { from: crate::level::tiles::At, last: crate::level::tiles::At, rect: bool, erase: bool },
+    /// the terrain brush held down, working on the ground each frame; `flat` is the height
+    /// flattening brings it to, the ground's where the stroke started
+    Sculpt { flat: f64 },
 }
 
 #[derive(Resource)]
@@ -451,6 +456,8 @@ struct Ed {
     thumb_click: (f32, usize),
     /// the Tiles tool, and the level while a tileset is open in its place
     tiling: tiling::Tiling,
+    /// the Terrain tool's brush, and where it's aimed
+    sculpt: sculpt::Sculpt,
 }
 
 /// Marking hotspots on a texture: rectangles on its picture that faces snap to.
@@ -1277,6 +1284,16 @@ enum Btn {
     EditTileset,
     /// saves the open tileset and goes back to the level
     TilesetDone,
+    Terrain,
+    /// opens or closes a list that drops down
+    Menu(sculpt::Menu),
+    /// the brush a size bigger or smaller, a size from the list, a shape from the list
+    BrushSize(i8),
+    BrushSizeTo(u8),
+    BrushShape(u8),
+    /// what the brush does: raise, lower, smooth, flatten
+    BrushMode(u8),
+    BrushStrength(i8),
 }
 
 /// A piece of text worked out from the editor's state.
@@ -1314,6 +1331,9 @@ enum Field {
     PresetName(usize),
     Tileset,
     TileSize,
+    BrushSize,
+    BrushShape,
+    BrushStrength,
     Time,
     Weather,
     FlipLabel,
@@ -1344,6 +1364,9 @@ enum Show {
     TilesTool,
     /// a tileset open in the level's place
     TilesetOpen,
+    TerrainTool,
+    /// a list dropped down
+    Menu(sculpt::Menu),
     NothingSelected,
     Textured,
     Problems,
@@ -1407,6 +1430,7 @@ enum Item {
     /// a group of joined walls, known by its lowest wall
     Part(u64),
     Wall(u64),
+    Terrain,
 }
 
 /// One line of the hierarchy.
@@ -1451,6 +1475,7 @@ fn group_of(item: Item) -> Option<Group> {
         Item::Ceilings => Some(Group::Ceilings),
         Item::Openings => Some(Group::Openings),
         Item::Lamps => Some(Group::Lamps),
+        Item::Terrain => Some(Group::Terrain),
         _ => None,
     }
 }
@@ -1583,6 +1608,7 @@ pub fn run(file: &str) -> i32 {
         draw_measure: String::new(),
         thumb_click: (-1.0, usize::MAX),
         tiling,
+        sculpt: sculpt::Sculpt::new(),
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -1600,8 +1626,8 @@ pub fn run(file: &str) -> i32 {
         .add_systems(
             Update,
             (
-                (crate::engine::window_logo, drive, (drawer::drive, tiling::drive), bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse).chain(),
-                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, drawer::show, drawer::style, drawer::ball, tiling::labels, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
+                (crate::engine::window_logo, drive, (drawer::drive, tiling::drive, sculpt::drive), bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse, sculpt::work).chain(),
+                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, sculpt::show, editor_sky, drawer::show, drawer::style, drawer::ball, tiling::labels, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
             )
                 .chain(),
         )
@@ -1706,6 +1732,7 @@ fn setup(
             button(p, &fonts, Btn::Floor, "Floor", None);
             button(p, &fonts, Btn::Ceiling, "Ceiling", None);
             button(p, &fonts, Btn::Tiles, "Tiles", None);
+            button(p, &fonts, Btn::Terrain, "Terrain", None);
             button(p, &fonts, Btn::Select, "Select", None);
             divider(p);
             button(p, &fonts, Btn::Snap, "Snap", None);
@@ -1920,6 +1947,20 @@ fn setup(
                                 button(r, &fonts, Btn::NewTileset, "New Tileset", None);
                             });
                         });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::TerrainTool))
+                        .with_children(|w| {
+                            section(w, &fonts, "Terrain");
+                            let sizes: Vec<(Btn, String)> = sculpt::SIZES.iter().enumerate().map(|(i, s)| (Btn::BrushSizeTo(i as u8), format!("{} m", s))).collect();
+                            dropdown(w, &fonts, "Size", sculpt::Menu::Size, Field::BrushSize, &sizes, Some((Btn::BrushSize(-1), Btn::BrushSize(1))));
+                            let shapes: Vec<(Btn, String)> = crate::level::terrain::Shape::ALL.iter().enumerate().map(|(i, s)| (Btn::BrushShape(i as u8), s.name().to_string())).collect();
+                            dropdown(w, &fonts, "Shape", sculpt::Menu::Shape, Field::BrushShape, &shapes, None);
+                            property(w, &fonts, "Strength", Field::BrushStrength, Some((Btn::BrushStrength(-1), Btn::BrushStrength(1))));
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), padding: UiRect::left(Val::Px(PAD_X)), ..default() }).with_children(|r| {
+                                for (i, m) in crate::level::terrain::Mode::ALL.iter().enumerate() {
+                                    button(r, &fonts, Btn::BrushMode(i as u8), m.name(), None);
+                                }
+                            });
+                        });
                     c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::TilesetOpen))
                         .with_children(|w| {
                             section(w, &fonts, "Tileset");
@@ -2132,6 +2173,55 @@ fn property(p: &mut ChildSpawnerCommands, fonts: &Fonts, name: &str, field: Fiel
         });
 }
 
+/// A property picked from a list: its name, and a box with the value in it that drops the list
+/// down over what's below when pressed. Optionally - and + buttons after it.
+fn dropdown(p: &mut ChildSpawnerCommands, fonts: &Fonts, name: &str, menu: sculpt::Menu, field: Field, options: &[(Btn, String)], steps: Option<(Btn, Btn)>) {
+    p.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, padding: UiRect::left(Val::Px(PAD_X)), ..default() })
+        .with_children(|r| {
+            r.spawn(Node { width: Val::Px(LABEL_WIDTH), ..default() }).with_children(|l| {
+                l.spawn((Text::new(name), fonts.inter(), TextColor(TEXT)));
+            });
+            r.spawn(Node { flex_grow: 1.0, height: Val::Px(ROW), ..default() }).with_children(|v| {
+                v.spawn((
+                    clickable(),
+                    Node { height: Val::Px(ROW - 2.0), width: Val::Percent(100.0), padding: UiRect::horizontal(Val::Px(PAD_X)), margin: UiRect::vertical(Val::Px(1.0)), justify_content: JustifyContent::SpaceBetween, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(BUTTON_RADIUS)), ..default() },
+                    BackgroundColor(CONTROL),
+                    Btn::Menu(menu),
+                ))
+                .with_children(|b| {
+                    b.spawn((Text::new(""), fonts.mono(), TextColor(TEXT), field));
+                    b.spawn((Text::new(icon::CHEVRON_DOWN.to_string()), fonts.icon(false), TextColor(TEXT_DIM)));
+                });
+                // the list, over whatever is under it
+                v.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: Val::Px(ROW),
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::vertical(Val::Px(2.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        display: Display::None,
+                        ..default()
+                    },
+                    BackgroundColor(PANEL),
+                    BorderColor::all(EDGE),
+                    GlobalZIndex(10),
+                    Show::Menu(menu),
+                ))
+                .with_children(|list| {
+                    for (btn, label) in options {
+                        button(list, fonts, *btn, label, None);
+                    }
+                });
+            });
+            if let Some((less, more)) = steps {
+                stepper(r, fonts, less, "\u{2212}");
+                stepper(r, fonts, more, "+");
+            }
+        });
+}
+
 fn stepper(p: &mut ChildSpawnerCommands, fonts: &Fonts, btn: Btn, label: &str) {
     p.spawn((
         clickable(),
@@ -2160,9 +2250,19 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
         Btn::Fix(n) if *i != Interaction::None => Some(*n),
         _ => None,
     });
+    // a size or shape pointed at in its list shows on the ground before it's picked
+    ed.sculpt.peek = ed.sculpt.menu.and_then(|_| all.iter().find_map(|(i, b)| match b {
+        Btn::BrushSizeTo(n) if *i != Interaction::None => Some((sculpt::SIZES[*n as usize], ed.sculpt.brush.shape)),
+        Btn::BrushShape(n) if *i != Interaction::None => Some((ed.sculpt.brush.size, crate::level::terrain::Shape::ALL[*n as usize])),
+        _ => None,
+    }));
     for (i, btn) in &pressed {
         if *i != Interaction::Pressed {
             continue;
+        }
+        // pressing anything else closes a list that's dropped down
+        if !matches!(*btn, Btn::Menu(_)) {
+            ed.sculpt.menu = None;
         }
         match *btn {
             Btn::Draw => ed.tool = Tool::Draw,
@@ -2183,6 +2283,22 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             Btn::NewTileset => ed.new_tileset(),
             Btn::EditTileset => ed.open_tileset(),
             Btn::TilesetDone => ed.close_tileset(),
+            Btn::Terrain => ed.tool = Tool::Terrain,
+            Btn::Menu(m) => ed.sculpt.menu = if ed.sculpt.menu == Some(m) { None } else { Some(m) },
+            Btn::BrushSize(by) => ed.brush_size(by > 0),
+            Btn::BrushSizeTo(i) => {
+                ed.sculpt.brush.size = sculpt::SIZES[i as usize];
+                ed.relight();
+            }
+            Btn::BrushShape(i) => {
+                ed.sculpt.brush.shape = crate::level::terrain::Shape::ALL[i as usize];
+                ed.relight();
+            }
+            Btn::BrushMode(i) => {
+                ed.tool = Tool::Terrain;
+                ed.sculpt.brush.mode = crate::level::terrain::Mode::ALL[i as usize];
+            }
+            Btn::BrushStrength(by) => ed.brush_strength(by),
             Btn::KnifeMode(line) => {
                 ed.knife.mode = if line { KnifeMode::Line } else { KnifeMode::Lasso };
                 ed.knife.preset = None;
@@ -2351,6 +2467,18 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
     }
     if input.just_pressed(KeyCode::KeyT) && !ctrl && !ed.dragging() {
         ed.tool = Tool::Tiles;
+    }
+    if input.just_pressed(KeyCode::KeyG) && !ctrl && !ed.dragging() {
+        ed.tool = Tool::Terrain;
+    }
+    // the brush a size smaller or bigger
+    if ed.tool == Tool::Terrain {
+        if input.just_pressed(KeyCode::BracketLeft) {
+            ed.brush_size(false);
+        }
+        if input.just_pressed(KeyCode::BracketRight) {
+            ed.brush_size(true);
+        }
     }
     // while the knife's outline is being drawn, Enter cuts it, Backspace takes the last corner
     // back and Esc lets go of it
@@ -2747,6 +2875,8 @@ fn mouse(
         }
         Drag::Texture { .. } | Drag::FloorBox { .. } => {}
         Drag::Tiles { .. } => tiling::drag(ed, ground),
+        // worked each frame by the brush itself
+        Drag::Sculpt { .. } => {}
         Drag::Opening { id, grab, along } => {
             let wall = ed.doc.openings.get(&id).map(|o| o.wall);
             if let (Some(wall), Some(mut o)) = (wall, ed.doc.openings.get(&id).cloned()) {
@@ -2935,7 +3065,7 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window | Tool::Knife | Tool::Tiles) {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window | Tool::Knife | Tool::Tiles | Tool::Terrain) {
         SystemCursorIcon::Crosshair
     } else if ed.cut_hover.is_some() {
         SystemCursorIcon::Pointer
@@ -2952,7 +3082,21 @@ fn mouse(
         ed.relight();
     }
 
+    // where the terrain brush would land
+    if ed.tool == Tool::Terrain {
+        let held = |keys: [KeyCode; 2]| input.any_pressed(keys);
+        let looking = in_view && !buttons.pressed(MouseButton::Right);
+        sculpt::aim(ed, ray, ground, looking, held([KeyCode::ControlLeft, KeyCode::ControlRight]), held([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
+    }
+
     if !buttons.just_pressed(MouseButton::Left) || !in_view || buttons.pressed(MouseButton::Right) || ed.dragging() {
+        return;
+    }
+    // a click in the view closes a list that's dropped down
+    ed.sculpt.menu = None;
+
+    if ed.tool == Tool::Terrain {
+        sculpt::press(ed);
         return;
     }
 
@@ -3275,6 +3419,7 @@ fn group_title(g: Group) -> &'static str {
         Group::Ceilings => "Ceilings",
         Group::Openings => "Doors & Windows",
         Group::Lamps => "Lamps",
+        Group::Terrain => "Terrain",
     }
 }
 
@@ -3665,13 +3810,17 @@ fn tree_lines(ed: &Ed) -> Vec<TreeLine> {
             out.push(TreeLine { depth: 2, item: Item::Lamp(*id), label: format!("Lamp {}", id), detail: String::new(), open: None });
         }
     }
+    // the ground is one thing, however many patches it's kept in
+    let area = sculpt::area(ed);
+    let detail = if area > 0.0 { format!("{} m\u{b2}", area) } else { "0".to_string() };
+    out.push(TreeLine { depth: 1, item: Item::Terrain, label: group_title(Group::Terrain).to_string(), detail, open: None });
     out
 }
 
 /// The walls an item in the hierarchy stands for.
 fn walls_of(ed: &Ed, item: Item) -> Vec<u64> {
     match item {
-        Item::Level | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Ceilings | Item::Floor(_) | Item::Openings => vec![],
+        Item::Level | Item::Terrain | Item::Lamps | Item::Lamp(_) | Item::Floors | Item::Ceilings | Item::Floor(_) | Item::Openings => vec![],
         Item::Walls => ed.doc.walls.keys().copied().collect(),
         // a door or window lights up the wall it's in
         Item::Opening(id) => ed.doc.openings.get(&id).map_or(vec![], |o| vec![o.wall]),
@@ -3813,6 +3962,12 @@ fn hierarchy(
                     ed.frame_cut(id);
                 }
             }
+            Item::Terrain => {
+                ed.tool = Tool::Terrain;
+                ed.tree_pick = Some(Item::Terrain);
+                ed.select(None, None, None);
+                *followed = None;
+            }
             item => {
                 if !ed.tree_closed.remove(&item) {
                     ed.tree_closed.insert(item);
@@ -3909,7 +4064,7 @@ fn hierarchy(
                     Item::Part(_) | Item::Walls | Item::Lamps | Item::Floors | Item::Ceilings | Item::Openings => icon::FOLDER,
                     Item::Wall(_) | Item::Opening(_) | Item::Cut(_) => icon::CUBE,
                     Item::Lamp(_) => icon::LIGHTBULB,
-                    Item::Floor(_) => icon::LAYER,
+                    Item::Floor(_) | Item::Terrain => icon::LAYER,
                 };
                 *font = fonts.icon(on);
                 ((if on { filled } else { regular }).to_string(), ink)
@@ -4738,6 +4893,7 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
     }
 
     tiling::draw(&ed, &mut top, &mut thin);
+    sculpt::draw(&ed, &mut top);
     if let Drag::FloorBox { start, .. } = ed.drag {
         if let Some(end) = ed.cursor {
             let end = if ed.set.grid_snap { end.map(|x| x.round()) } else { end };
@@ -4816,6 +4972,9 @@ fn status(ed: &Ed) -> String {
     if let Some(s) = tiling::status(ed) {
         return s;
     }
+    if let Some(s) = sculpt::status(ed) {
+        return s;
+    }
     if ed.tool == Tool::Knife && !ed.dragging() {
         let n = ed.knife.points.len();
         return match (ed.knife.preset.and_then(|i| ed.knife.presets.get(i)), ed.knife.mode) {
@@ -4863,7 +5022,7 @@ fn status(ed: &Ed) -> String {
         Drag::FloorBox { ceiling: true, .. } => "Drawing ceiling".to_string(),
         Drag::FloorBox { .. } => "Drawing floor".to_string(),
         // said by the Tiles tool's own status
-        Drag::Tiles { .. } => String::new(),
+        Drag::Tiles { .. } | Drag::Sculpt { .. } => String::new(),
         Drag::Opening { id, .. } => match ed.doc.openings.get(&id).map(|o| o.kind) {
             Some(OpeningKind::Door) => "Moving door".to_string(),
             _ => "Moving window".to_string(),
@@ -4877,6 +5036,9 @@ fn measure(ed: &Ed) -> String {
         return ed.draw_measure.clone();
     }
     if let Some(s) = tiling::measure(ed) {
+        return s;
+    }
+    if let Some(s) = sculpt::measure(ed) {
         return s;
     }
     // the size of the knife's outline, on the wall it was started on
@@ -4900,7 +5062,7 @@ fn measure(ed: &Ed) -> String {
         Drag::Part { id, .. } => middle(id).map_or(String::new(), at),
         Drag::Turn { degrees, .. } => format!("{:.1}\u{b0}", degrees),
         Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
-        Drag::Tiles { .. } => String::new(),
+        Drag::Tiles { .. } | Drag::Sculpt { .. } => String::new(),
         Drag::Lamp { id, .. } => ed.doc.lamps.get(&id).map_or(String::new(), |l| at([l.at[0], l.at[2]])),
         Drag::FloorBox { start, .. } => ed.cursor.map_or(String::new(), |end| format!("{:.2} x {:.2} m", (end[0] - start[0]).abs(), (end[1] - start[1]).abs())),
         Drag::Opening { id, .. } => ed.doc.openings.get(&id).map_or(String::new(), |o| format!("{:.2} m along", o.along)),
@@ -4995,6 +5157,9 @@ fn show_text(
                 let size = if ed.tiling.editing().is_some() { ed.doc.tiles.size } else { ed.tiling.sets.get(&ed.tiling.set).map_or(crate::level::tiles::DEFAULT_SIZE, |s| s.size) };
                 format!("{} m", size)
             }
+            (Field::BrushSize, _) => format!("{} m", ed.sculpt.brush.size),
+            (Field::BrushShape, _) => ed.sculpt.brush.shape.name().to_string(),
+            (Field::BrushStrength, _) => format!("{:.2} m/s", ed.sculpt.brush.strength),
             (Field::Time, _) => ed.doc.time.map_or("Default".to_string(), crate::sky::clock),
             (Field::Weather, _) => ed.doc.weather.map_or("Default".to_string(), |w| {
                 let n = w.name();
@@ -5036,6 +5201,8 @@ fn show_text(
             Show::Preset(i) => i < ed.knife.presets.len(),
             Show::TilesTool => ed.tool == Tool::Tiles && ed.tiling.editing().is_none(),
             Show::TilesetOpen => ed.tiling.editing().is_some(),
+            Show::TerrainTool => ed.tool == Tool::Terrain,
+            Show::Menu(m) => ed.tool == Tool::Terrain && ed.sculpt.menu == Some(m),
             Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none() && ed.opening.is_none() && ed.cut.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
@@ -5064,6 +5231,10 @@ fn show_text(
             Btn::KnifeMode(line) => ed.knife.preset.is_none() && (ed.knife.mode == KnifeMode::Line) == *line,
             Btn::Preset(i) => ed.knife.preset == Some(*i),
             Btn::Tiles => ed.tool == Tool::Tiles,
+            Btn::Terrain => ed.tool == Tool::Terrain,
+            Btn::BrushMode(n) => ed.sculpt.brush.mode as u8 == *n,
+            Btn::BrushSizeTo(n) => ed.sculpt.brush.size == sculpt::SIZES[*n as usize],
+            Btn::BrushShape(n) => ed.sculpt.brush.shape as u8 == *n,
             Btn::TilePaint(n) => ed.tiling.paint.map_or(2, |k| k as u8) == *n,
             Btn::Glass => ed.opening.and_then(|id| ed.doc.openings.get(&id)).is_some_and(|o| o.glass),
             Btn::Floor => ed.tool == Tool::Floor,
@@ -5097,6 +5268,7 @@ fn show_text(
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
             (false, false, Btn::KnifeMode(_) | Btn::SavePreset | Btn::DeletePreset | Btn::DeleteCut) => CONTROL,
+            (false, false, Btn::Menu(_) | Btn::BrushSize(_) | Btn::BrushStrength(_) | Btn::BrushMode(_)) => CONTROL,
             (false, false, Btn::TilePaint(_) | Btn::Tileset(_) | Btn::NewTileset | Btn::EditTileset | Btn::TilesetDone) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
@@ -5502,7 +5674,7 @@ fn drive(
         return;
     }
     // `drawer` is worked by the drawer's own drive
-    if mode == "drawer" || mode == "tiles" {
+    if mode == "drawer" || mode == "tiles" || mode == "terrain" {
         return;
     }
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and
