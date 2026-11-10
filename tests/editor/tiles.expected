@@ -1,0 +1,17 @@
+﻿tool: Tiles - Room - Basic / true
+rectangle: Painting rooms / 2 x 2 tiles - 8 x 8 m / painted so far 0
+room: tiles 4 walls 8 floors 8 doors 0 open ends 0 undo 1
+painting: Painting hallways
+hallway: tiles 9 walls 39 floors 36 doors 1 open ends 0 undo 2 / 2,0 3,0 4,0 4,1 4,2
+rubbed out: tiles 8 walls 33 floors 30 doors 1 open ends 0 undo 3
+undone: tiles 9 walls 39 floors 36 doors 1 open ends 0 undo 2
+redone: tiles 8 walls 33 floors 30 doors 1 open ends 0 undo 3
+tileset open: Editing Basic: change its pieces, then press Done / Basic.level / tiles 0 walls 7 floors 6 doors 1 open ends 10 undo 0 / labels 6 / undo 0
+changed: walls 4 lamps 1
+done: Saved Basic: 8 tiles built again / walls 4 lamps 4 / tiles 8 walls 33 floors 30 doors 1 open ends 0 undo 4 / kept true
+undone: walls 3 lamps 0
+new: Editing Tileset 1: change its pieces, then press Done
+painting with: Tileset 1 / Basic, Tileset 1
+painted: tiles 9 walls 35 floors 32 doors 1 open ends 0 undo 5 / tilesets {"Basic", "Tileset 1"}
+next tileset: Basic
+saved: tiles 9 same true

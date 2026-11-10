@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path};
 
 pub mod shape;
+pub mod tiles;
 
 /// Bumped when the file format changes.
 pub const FORMAT: f64 = 5.0;
@@ -363,6 +364,8 @@ pub struct Level {
     /// the groups the editor has out of sight, and the ones it won't let be picked or changed
     pub hidden: BTreeSet<Group>,
     pub locked: BTreeSet<Group>,
+    /// rooms and hallways painted on a grid, and what they built
+    pub tiles: tiles::Tiles,
     next_id: u64,
     /// how many times the level has been saved. Not part of what the level is, so two levels
     /// with the same walls are the same level whatever this says.
@@ -505,7 +508,7 @@ fn solid_boxes(b: &WallBox, strips: &shape::Strips) -> Vec<WallBox> {
 
 impl PartialEq for Level {
     fn eq(&self, other: &Level) -> bool {
-        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.cuts == other.cuts && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.next_id == other.next_id
+        self.verts == other.verts && self.walls == other.walls && self.lamps == other.lamps && self.floors == other.floors && self.openings == other.openings && self.cuts == other.cuts && self.time == other.time && self.weather == other.weather && self.hidden == other.hidden && self.locked == other.locked && self.tiles == other.tiles && self.next_id == other.next_id
     }
 }
 
@@ -1680,6 +1683,9 @@ impl Level {
         if !self.locked.is_empty() {
             doc.set("locked", names(&self.locked));
         }
+        if !self.tiles.is_empty() {
+            doc.set("tiles", self.tiles.to_value());
+        }
         Value::obj(doc)
     }
 
@@ -1805,6 +1811,10 @@ impl Level {
                     .ok_or_else(damaged)?;
                 level.cuts.insert(num(o, "id")? as u64, Cut { wall: num(o, "wall")? as u64, points });
             }
+        }
+        // levels from before tiles have none painted
+        if let Some(t) = doc.get("tiles") {
+            level.tiles = tiles::Tiles::from_value(t)?;
         }
         let highest = level.verts.keys().chain(level.walls.keys()).chain(level.lamps.keys()).chain(level.floors.keys()).chain(level.openings.keys()).chain(level.cuts.keys()).max().copied().unwrap_or(0);
         level.next_id = level.next_id.max(highest);

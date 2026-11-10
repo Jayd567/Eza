@@ -23,6 +23,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 mod drawer;
+mod tiling;
 
 const UNDO_LIMIT: usize = 200;
 /// How often unsaved work is written out, in seconds.
@@ -165,6 +166,7 @@ enum Tool {
     Floor,
     Ceiling,
     Select,
+    Tiles,
 }
 
 /// How the knife draws a shape: round it freehand, or a straight line from corner to corner.
@@ -341,6 +343,9 @@ enum Drag {
     /// a door or window slid along its wall: where along the wall it was grabbed, and where its
     /// middle was then
     Opening { id: u64, grab: f64, along: f64 },
+    /// painting tiles: the square the stroke or rectangle started on, the one the pointer is on,
+    /// and whether it rubs out
+    Tiles { from: crate::level::tiles::At, last: crate::level::tiles::At, rect: bool, erase: bool },
 }
 
 #[derive(Resource)]
@@ -444,6 +449,8 @@ struct Ed {
     draw_measure: String,
     /// the last press on a thumbnail, to tell a double click: when, and which
     thumb_click: (f32, usize),
+    /// the Tiles tool, and the level while a tileset is open in its place
+    tiling: tiling::Tiling,
 }
 
 /// Marking hotspots on a texture: rectangles on its picture that faces snap to.
@@ -1261,6 +1268,15 @@ enum Btn {
     OpeningAlong(i8),
     Glass,
     DeleteOpening,
+    Tiles,
+    /// what tiles paint: 0 rooms, 1 hallways, 2 rubs out
+    TilePaint(u8),
+    /// the next or previous tileset
+    Tileset(i8),
+    NewTileset,
+    EditTileset,
+    /// saves the open tileset and goes back to the level
+    TilesetDone,
 }
 
 /// A piece of text worked out from the editor's state.
@@ -1296,6 +1312,8 @@ enum Field {
     CutSize,
     CutCorners,
     PresetName(usize),
+    Tileset,
+    TileSize,
     Time,
     Weather,
     FlipLabel,
@@ -1322,6 +1340,10 @@ enum Show {
     CutSelected,
     KnifeTool,
     Preset(usize),
+    /// the Tiles tool, painting the level
+    TilesTool,
+    /// a tileset open in the level's place
+    TilesetOpen,
     NothingSelected,
     Textured,
     Problems,
@@ -1492,6 +1514,7 @@ pub fn run(file: &str) -> i32 {
     };
     let set = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Settings::default, |t| Settings::from_text(&t));
     let knife = Knife { mode: KnifeMode::Lasso, points: vec![], drawing: false, preset: None, presets: built_in_presets().into_iter().chain(read_presets(&path)).collect(), aim: None };
+    let tiling = tiling::Tiling::new(&path);
     let ed = Ed {
         saved,
         disk: None,
@@ -1559,6 +1582,7 @@ pub fn run(file: &str) -> i32 {
         draw_status: String::new(),
         draw_measure: String::new(),
         thumb_click: (-1.0, usize::MAX),
+        tiling,
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -1572,12 +1596,12 @@ pub fn run(file: &str) -> i32 {
         .init_resource::<drawer::Drawer>()
         .insert_resource(ClearColor(Color::srgb(0.055, 0.058, 0.066)))
         .insert_resource(GlobalAmbientLight { color: Color::WHITE, brightness: 350.0, ..default() })
-        .add_systems(Startup, (setup, drawer::setup).chain())
+        .add_systems(Startup, (setup, drawer::setup, tiling::setup).chain())
         .add_systems(
             Update,
             (
-                (drive, drawer::drive, bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse).chain(),
-                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, drawer::show, drawer::style, drawer::ball, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
+                (crate::engine::window_logo, drive, (drawer::drive, tiling::drive), bench, load_textures, buttons, drawer::input, hierarchy, mark_hotspots, keys, navigate, mouse).chain(),
+                (check_level, sync_walls, show_walls, sync_lamps, sync_floors, editor_sky, drawer::show, drawer::style, drawer::ball, tiling::labels, apply_view, draw, show_text, browser, autosave, keep_unsaved_work, shots, note_jumps).chain(),
             )
                 .chain(),
         )
@@ -1681,6 +1705,7 @@ fn setup(
             button(p, &fonts, Btn::Lamp, "Lamp", None);
             button(p, &fonts, Btn::Floor, "Floor", None);
             button(p, &fonts, Btn::Ceiling, "Ceiling", None);
+            button(p, &fonts, Btn::Tiles, "Tiles", None);
             button(p, &fonts, Btn::Select, "Select", None);
             divider(p);
             button(p, &fonts, Btn::Snap, "Snap", None);
@@ -1875,6 +1900,33 @@ fn setup(
                             }
                             w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
                                 button(r, &fonts, Btn::DeletePreset, "Delete Preset", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::TilesTool))
+                        .with_children(|w| {
+                            section(w, &fonts, "Tiles");
+                            property(w, &fonts, "Tileset", Field::Tileset, Some((Btn::Tileset(-1), Btn::Tileset(1))));
+                            property(w, &fonts, "Square", Field::TileSize, None);
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), padding: UiRect::left(Val::Px(PAD_X)), ..default() }).with_children(|r| {
+                                r.spawn(Node { width: Val::Px(LABEL_WIDTH - PAD_X), ..default() }).with_children(|l| {
+                                    l.spawn((Text::new("Paint"), fonts.inter(), TextColor(TEXT)));
+                                });
+                                button(r, &fonts, Btn::TilePaint(0), "Room", None);
+                                button(r, &fonts, Btn::TilePaint(1), "Hallway", None);
+                                button(r, &fonts, Btn::TilePaint(2), "Erase", None);
+                            });
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, column_gap: Val::Px(2.0), ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::EditTileset, "Edit Tileset", None);
+                                button(r, &fonts, Btn::NewTileset, "New Tileset", None);
+                            });
+                        });
+                    c.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, Show::TilesetOpen))
+                        .with_children(|w| {
+                            section(w, &fonts, "Tileset");
+                            property(w, &fonts, "Name", Field::Tileset, None);
+                            property(w, &fonts, "Square", Field::TileSize, None);
+                            w.spawn(Node { height: Val::Px(ROW), align_items: AlignItems::Center, ..default() }).with_children(|r| {
+                                button(r, &fonts, Btn::TilesetDone, "Done", None);
                             });
                         });
                     section(c, &fonts, "Level");
@@ -2118,6 +2170,19 @@ fn buttons(mut ed: ResMut<Ed>, pressed: Query<(&Interaction, &Btn), Changed<Inte
             Btn::Door => ed.tool = Tool::Door,
             Btn::Window => ed.tool = Tool::Window,
             Btn::Knife => ed.tool = Tool::Knife,
+            Btn::Tiles => ed.tool = Tool::Tiles,
+            Btn::TilePaint(n) => {
+                ed.tool = Tool::Tiles;
+                ed.tiling.paint = match n {
+                    0 => Some(crate::level::tiles::Kind::Room),
+                    1 => Some(crate::level::tiles::Kind::Hall),
+                    _ => None,
+                };
+            }
+            Btn::Tileset(by) => ed.step_tileset(by),
+            Btn::NewTileset => ed.new_tileset(),
+            Btn::EditTileset => ed.open_tileset(),
+            Btn::TilesetDone => ed.close_tileset(),
             Btn::KnifeMode(line) => {
                 ed.knife.mode = if line { KnifeMode::Line } else { KnifeMode::Lasso };
                 ed.knife.preset = None;
@@ -2283,6 +2348,9 @@ fn keys(mut ed: ResMut<Ed>, input: Res<ButtonInput<KeyCode>>) {
     }
     if input.just_pressed(KeyCode::KeyK) && !ctrl && !ed.dragging() {
         ed.tool = Tool::Knife;
+    }
+    if input.just_pressed(KeyCode::KeyT) && !ctrl && !ed.dragging() {
+        ed.tool = Tool::Tiles;
     }
     // while the knife's outline is being drawn, Enter cuts it, Backspace takes the last corner
     // back and Esc lets go of it
@@ -2678,6 +2746,7 @@ fn mouse(
             }
         }
         Drag::Texture { .. } | Drag::FloorBox { .. } => {}
+        Drag::Tiles { .. } => tiling::drag(ed, ground),
         Drag::Opening { id, grab, along } => {
             let wall = ed.doc.openings.get(&id).map(|o| o.wall);
             if let (Some(wall), Some(mut o)) = (wall, ed.doc.openings.get(&id).cloned()) {
@@ -2735,6 +2804,7 @@ fn mouse(
                 };
             }
             Drag::Texture { index } => ed.drop_texture(index, in_view, input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
+            Drag::Tiles { from, last, rect, erase } => tiling::release(ed, from, last, rect, erase),
             _ => {}
         }
         ed.target = None;
@@ -2773,6 +2843,7 @@ fn mouse(
             });
             if part.is_none() && grip.is_none() {
                 wall = match ed.view {
+                    _ if ed.tool == Tool::Tiles && !painting => None,
                     View::Top if ed.tool == Tool::Draw && !painting => None,
                     View::Top => ground.and_then(|g| ed.doc.pick_ground(g, (PICK_REACH * per_pixel) as f64)),
                     View::Walk => ray.and_then(|r| {
@@ -2864,7 +2935,7 @@ fn mouse(
         SystemCursorIcon::Default
     } else if ed.part_hover.is_some() || ed.grip_hover.is_some() {
         SystemCursorIcon::Grab
-    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window | Tool::Knife) {
+    } else if (ed.view == View::Top && ed.tool == Tool::Draw) || matches!(ed.tool, Tool::Lamp | Tool::Floor | Tool::Ceiling | Tool::Door | Tool::Window | Tool::Knife | Tool::Tiles) {
         SystemCursorIcon::Crosshair
     } else if ed.cut_hover.is_some() {
         SystemCursorIcon::Pointer
@@ -2874,7 +2945,22 @@ fn mouse(
         SystemCursorIcon::Default
     };
 
+    // the square the Tiles tool would paint
+    let hover = ground.filter(|_| in_view && ed.tool == Tool::Tiles && ed.tiling.editing().is_none() && !buttons.pressed(MouseButton::Right)).map(|g| ed.grid().at(g));
+    if hover != ed.tiling.hover {
+        ed.tiling.hover = hover;
+        ed.relight();
+    }
+
     if !buttons.just_pressed(MouseButton::Left) || !in_view || buttons.pressed(MouseButton::Right) || ed.dragging() {
+        return;
+    }
+
+    if ed.tool == Tool::Tiles {
+        if let Some(g) = ground {
+            let held = |keys: [KeyCode; 2]| input.any_pressed(keys);
+            tiling::press(ed, g, held([KeyCode::ShiftLeft, KeyCode::ShiftRight]), held([KeyCode::ControlLeft, KeyCode::ControlRight]));
+        }
         return;
     }
 
@@ -4651,6 +4737,7 @@ fn draw(ed: Res<Ed>, mut grid: Gizmos, mut top: Gizmos<Overlay>, mut thin: Gizmo
         }
     }
 
+    tiling::draw(&ed, &mut top, &mut thin);
     if let Drag::FloorBox { start, .. } = ed.drag {
         if let Some(end) = ed.cursor {
             let end = if ed.set.grid_snap { end.map(|x| x.round()) } else { end };
@@ -4726,6 +4813,9 @@ fn status(ed: &Ed) -> String {
     if ed.drawing {
         return ed.draw_status.clone();
     }
+    if let Some(s) = tiling::status(ed) {
+        return s;
+    }
     if ed.tool == Tool::Knife && !ed.dragging() {
         let n = ed.knife.points.len();
         return match (ed.knife.preset.and_then(|i| ed.knife.presets.get(i)), ed.knife.mode) {
@@ -4772,6 +4862,8 @@ fn status(ed: &Ed) -> String {
         Drag::Lamp { .. } => "Moving lamp".to_string(),
         Drag::FloorBox { ceiling: true, .. } => "Drawing ceiling".to_string(),
         Drag::FloorBox { .. } => "Drawing floor".to_string(),
+        // said by the Tiles tool's own status
+        Drag::Tiles { .. } => String::new(),
         Drag::Opening { id, .. } => match ed.doc.openings.get(&id).map(|o| o.kind) {
             Some(OpeningKind::Door) => "Moving door".to_string(),
             _ => "Moving window".to_string(),
@@ -4783,6 +4875,9 @@ fn status(ed: &Ed) -> String {
 fn measure(ed: &Ed) -> String {
     if ed.drawing {
         return ed.draw_measure.clone();
+    }
+    if let Some(s) = tiling::measure(ed) {
+        return s;
     }
     // the size of the knife's outline, on the wall it was started on
     if let Some((_, wall)) = ed.knife.points.first() {
@@ -4805,6 +4900,7 @@ fn measure(ed: &Ed) -> String {
         Drag::Part { id, .. } => middle(id).map_or(String::new(), at),
         Drag::Turn { degrees, .. } => format!("{:.1}\u{b0}", degrees),
         Drag::Thickness { id } => format!("{:.2} m", ed.doc.walls.get(&id).map_or(0.0, |w| w.thickness)),
+        Drag::Tiles { .. } => String::new(),
         Drag::Lamp { id, .. } => ed.doc.lamps.get(&id).map_or(String::new(), |l| at([l.at[0], l.at[2]])),
         Drag::FloorBox { start, .. } => ed.cursor.map_or(String::new(), |end| format!("{:.2} x {:.2} m", (end[0] - start[0]).abs(), (end[1] - start[1]).abs())),
         Drag::Opening { id, .. } => ed.doc.openings.get(&id).map_or(String::new(), |o| format!("{:.2} m along", o.along)),
@@ -4894,6 +4990,11 @@ fn show_text(
                 }
             }
             (Field::PresetName(i), _) => ed.knife.presets.get(i).map_or(String::new(), |p| p.name.clone()),
+            (Field::Tileset, _) => ed.tiling.editing().unwrap_or(&ed.tiling.set).to_string(),
+            (Field::TileSize, _) => {
+                let size = if ed.tiling.editing().is_some() { ed.doc.tiles.size } else { ed.tiling.sets.get(&ed.tiling.set).map_or(crate::level::tiles::DEFAULT_SIZE, |s| s.size) };
+                format!("{} m", size)
+            }
             (Field::Time, _) => ed.doc.time.map_or("Default".to_string(), crate::sky::clock),
             (Field::Weather, _) => ed.doc.weather.map_or("Default".to_string(), |w| {
                 let n = w.name();
@@ -4933,6 +5034,8 @@ fn show_text(
             Show::CutSelected => ed.cut.is_some_and(|id| ed.doc.cuts.contains_key(&id)),
             Show::KnifeTool => ed.tool == Tool::Knife,
             Show::Preset(i) => i < ed.knife.presets.len(),
+            Show::TilesTool => ed.tool == Tool::Tiles && ed.tiling.editing().is_none(),
+            Show::TilesetOpen => ed.tiling.editing().is_some(),
             Show::NothingSelected => wall.is_none() && ed.lamp.is_none() && ed.floor.is_none() && ed.opening.is_none() && ed.cut.is_none(),
             Show::Textured => wall.is_some_and(|(_, w, _)| w.surface.is_some()),
             Show::Problems => !ed.issues.is_empty(),
@@ -4960,6 +5063,8 @@ fn show_text(
             Btn::Knife => ed.tool == Tool::Knife,
             Btn::KnifeMode(line) => ed.knife.preset.is_none() && (ed.knife.mode == KnifeMode::Line) == *line,
             Btn::Preset(i) => ed.knife.preset == Some(*i),
+            Btn::Tiles => ed.tool == Tool::Tiles,
+            Btn::TilePaint(n) => ed.tiling.paint.map_or(2, |k| k as u8) == *n,
             Btn::Glass => ed.opening.and_then(|id| ed.doc.openings.get(&id)).is_some_and(|o| o.glass),
             Btn::Floor => ed.tool == Tool::Floor,
             Btn::Ceiling => ed.tool == Tool::Ceiling,
@@ -4992,6 +5097,7 @@ fn show_text(
             (false, false, Btn::Time(_) | Btn::Weather(_)) => CONTROL,
             (false, false, Btn::OpeningWidth(_) | Btn::OpeningHeight(_) | Btn::OpeningSill(_) | Btn::OpeningAlong(_) | Btn::Glass | Btn::DeleteOpening) => CONTROL,
             (false, false, Btn::KnifeMode(_) | Btn::SavePreset | Btn::DeletePreset | Btn::DeleteCut) => CONTROL,
+            (false, false, Btn::TilePaint(_) | Btn::Tileset(_) | Btn::NewTileset | Btn::EditTileset | Btn::TilesetDone) => CONTROL,
             (false, false, Btn::FloorHeight(_) | Btn::FloorThickness(_) | Btn::FloorRoughness(_) | Btn::FloorMetal(_) | Btn::FloorTile(_) | Btn::FloorClearTexture | Btn::DeleteFloor) => CONTROL,
             (false, false, _) => Color::NONE,
         };
@@ -5123,6 +5229,13 @@ fn autosave(mut ed: ResMut<Ed>, time: Res<Time>, mut waited: Local<f32>, mut kep
 fn keep_unsaved_work(ed: Res<Ed>, mut closing: MessageReader<WindowCloseRequested>) {
     if closing.read().next().is_none() {
         return;
+    }
+    // the level put aside while a tileset is open keeps its unsaved work too
+    if let Some((work, path)) = ed.tiling.away.as_ref().and_then(|a| a.unsaved()) {
+        match work.write(&history::rescue_path(path)) {
+            Ok(()) => println!("You had unsaved changes. They're in {}", history::rescue_path(path).display()),
+            Err(e) => eprintln!("couldn't keep your unsaved changes: {}", e),
+        }
     }
     if ed.doc == ed.saved {
         // whatever was kept earlier has been saved or undone since
@@ -5389,7 +5502,7 @@ fn drive(
         return;
     }
     // `drawer` is worked by the drawer's own drive
-    if mode == "drawer" {
+    if mode == "drawer" || mode == "tiles" {
         return;
     }
     // `tree`: works the hierarchy on whatever level it opened: picks a wall in it, closes and

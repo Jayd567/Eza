@@ -189,7 +189,26 @@ try {
         Write-Host "Texture drawer: same as expected ($($expected.Count) checks)" -ForegroundColor Green
     }
 
-    # 10. flipping between the views over and over doesn't stall
+    # 10. tiles: rooms and a hallway painted and rubbed out, the starter tileset opened, changed
+    #     and its tiles built again, a new tileset made and painted with, all saved
+    New-Item -ItemType Directory -Force (Join-Path $work "tiles") | Out-Null
+    $env:EZA_EDIT_DRIVE = "tiles"
+    $tiles = & $Eza edit (Join-Path $work "tiles\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }
+    Remove-Item Env:EZA_EDIT_DRIVE
+    $expected = Get-Content -Encoding UTF8 (Join-Path $PSScriptRoot "editor\tiles.expected")
+    $diff = Compare-Object $expected $tiles
+    if ($diff) {
+        $failed = $true
+        Write-Host "Tiles: DIFFERENT" -ForegroundColor Red
+        $diff | ForEach-Object {
+            $side = if ($_.SideIndicator -eq "<=") { "expected" } else { "got     " }
+            Write-Host "  $side  $($_.InputObject)"
+        }
+    } else {
+        Write-Host "Tiles: same as expected ($($expected.Count) checks)" -ForegroundColor Green
+    }
+
+    # 11. flipping between the views over and over doesn't stall
     $env:EZA_EDIT_SHOTS = $work
     $shots = & $Eza edit (Join-Path $root "examples\maps\house.level") 2>$null | Where-Object { $_ -match "^frames in ms" }
     Remove-Item Env:EZA_EDIT_SHOTS
