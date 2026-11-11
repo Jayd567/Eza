@@ -6,7 +6,12 @@
 //! brush to put on a model.
 //!
 //! The strands that move are few. Each leads dozens of fine hairs, and those are drawn by the
-//! graphics card, as thin ribbons that face the camera, straight from the strands' points.
+//! graphics card, as thin ribbons that face the camera, straight from the strands' points. The
+//! hairs being looked at, near and toward the middle of the view, are drawn as real tubes
+//! instead, flattened as the kind of hair is; a hair between the two is drawn a pixel at a time
+//! by one or the other, picked by a pattern of noise, so neither pops in. Both are lit by the
+//! same reckoning of where round the hair a pixel is. Far off, curls and coils too small to see
+//! are drawn with fewer points and flattened, so they don't shimmer.
 //!
 //! Each hair is lit as what it is: a slightly flattened tube of keratin, its color the melanin
 //! inside it, its surface covered in overlapping scales (the cuticle) tilted a few degrees toward
@@ -14,7 +19,12 @@
 //! root by their tilt), straight through the hair (TT, colored by the melanin, the glow of
 //! backlit hair), and in, off the far side and back out (TRT, colored, shifted toward the tip,
 //! and broken into glints by the hair's flattened shape). Oil near the scalp smooths the scales;
-//! wear lifts and breaks them, toward the ends most of all.
+//! wear lifts and breaks them, toward the ends most of all. The light is worked out as Chiang
+//! et al. do (Eurographics 2016), where on the hair each pixel is.
+//!
+//! No two hairs are quite as thick, from half the thickest to the thickest. A hair finer than a
+//! dot of the screen is drawn a dot wide, so only as many of those are drawn as would cover as
+//! much as they all do.
 use super::drawer::picture;
 use super::modeler::{scaled, ClayLight, CLAY_AT, CLAY_LAYER};
 use super::*;
@@ -32,16 +42,27 @@ use bevy::shader::{Shader, ShaderRef};
 
 const FOLDER: &str = "hair";
 const UNDO_STEPS: usize = 40;
-const MIN_WIDTH: f32 = 0.0005;
-const MAX_WIDTH: f32 = 0.02;
 /// The head the hair is tried on: a ball this far across its middle, on a neck and shoulders.
 const HEAD_RADIUS: f32 = 0.5;
+/// That head is about five and a half times as big as a real one (57 cm round); a hair's
+/// thickness is shown as it would be on a real head, and set from there.
+const LIFE_SIZE: f32 = 0.0907 / HEAD_RADIUS;
+/// The thinnest and thickest a hair's thickest hairs can be set to, life size.
+const MIN_WIDTH: f32 = 0.00003;
+const MAX_WIDTH: f32 = 0.003;
 const SKIN: [f32; 3] = [0.33, 0.3, 0.27];
 /// How long a shake lasts, and how far it swings the head.
 const SHAKE_TIME: f32 = 1.6;
 const SHAKE_REACH: f32 = 0.22;
 /// Strands are drawn in lots of this many, so the shape they're drawn with is seldom remade.
 const LOT: u32 = 256;
+/// How many strands' hairs can be drawn as tubes at once, and how many sides a tube has.
+const TUBE_SLOTS: usize = 128;
+const SIDES: u32 = 6;
+/// The corners of what's drawn in a strand's slot are told apart from a ribbon's by being
+/// numbered from here: its tubes', then its own ribbons'.
+const TUBE: u32 = 100_000;
+const SLOT_RIBBON: u32 = 200_000;
 
 /// The color picker: how tall it is, and how wide its strip of hues.
 const PICKER_HEIGHT: f32 = 96.0;
@@ -63,10 +84,10 @@ fn flatness(kind: Kind) -> f32 {
 /// How many fine hairs each strand leads, and how many points along it each is drawn with.
 fn drawn(kind: Kind) -> (u32, u32) {
     match kind {
-        Kind::Straight => (48, 14),
-        Kind::Wavy => (48, 20),
-        Kind::Curly => (44, 26),
-        Kind::Coily => (30, 40),
+        Kind::Straight => (48, 18),
+        Kind::Wavy => (48, 24),
+        Kind::Curly => (44, 44),
+        Kind::Coily => (30, 48),
     }
 }
 
@@ -151,8 +172,8 @@ pub(super) struct HairLook {
     screen: Vec4,
     /// the middle of the head, and how far round its strand a hair is scattered
     middle: Vec4,
-    /// how strongly the inside of a hair soaks up red, green and blue light, and how thick a
-    /// hair is
+    /// how strongly the inside of a hair soaks up red, green and blue light (the square root
+    /// of it), and how thick the thickest hairs are
     absorb: Vec4,
     /// the kind of hair, how wide its coils are, its frizz, and how flat a hair is across
     shape: Vec4,
@@ -165,41 +186,66 @@ pub(super) struct HairLook {
 }
 
 /// What hair is drawn with: the strands' points, and the rest of what the shader's told.
+/// Two of them: one for most hair, and one for the strands in focus, fading between ribbon
+/// and tube. Only that one ever leaves pixels out, which costs the graphics card its quickest
+/// way of not lighting hair that's hidden behind other hair.
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 pub(super) struct HairMaterial {
     #[uniform(0)]
     look: HairLook,
     #[storage(1, read_only)]
     strands: Handle<ShaderBuffer>,
+    /// how much each strand's hairs are tubes rather than ribbons, and which strand is drawn in
+    /// its place (nearest first); then which strand each tube's slot is for
+    #[storage(2, read_only)]
+    focus: Handle<ShaderBuffer>,
+}
+
+/// The hair in focus: what it's drawn with is the same as other hair's.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub(super) struct FocusMaterial {
+    #[uniform(0)]
+    look: HairLook,
+    #[storage(1, read_only)]
+    strands: Handle<ShaderBuffer>,
+    #[storage(2, read_only)]
+    focus: Handle<ShaderBuffer>,
 }
 
 const HAIR_SHADER: Handle<Shader> = uuid_handle!("3c1e0f7a-58d4-4b7e-a0f3-9d2b6c41e7a5");
+const FOCUS_SHADER: Handle<Shader> = uuid_handle!("6d2a9e41-7b3c-4f58-9e1d-2c8b5a7f0e36");
 
-impl Material for HairMaterial {
-    fn vertex_shader() -> ShaderRef {
-        ShaderRef::Handle(HAIR_SHADER)
-    }
+macro_rules! hair_material {
+    ($material:ty, $shader:expr) => {
+        impl Material for $material {
+            fn vertex_shader() -> ShaderRef {
+                ShaderRef::Handle($shader)
+            }
 
-    fn fragment_shader() -> ShaderRef {
-        ShaderRef::Handle(HAIR_SHADER)
-    }
+            fn fragment_shader() -> ShaderRef {
+                ShaderRef::Handle($shader)
+            }
 
-    fn enable_prepass() -> bool {
-        false
-    }
+            fn enable_prepass() -> bool {
+                false
+            }
 
-    fn enable_shadows() -> bool {
-        false
-    }
+            fn enable_shadows() -> bool {
+                false
+            }
 
-    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor, layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>) -> Result<(), SpecializedMeshPipelineError> {
-        // each corner is three numbers saying which hair it's on and where along it; where it
-        // goes on screen is worked out from the strands
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
-        descriptor.primitive.cull_mode = None;
-        Ok(())
-    }
+            fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor, layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>) -> Result<(), SpecializedMeshPipelineError> {
+                // each corner is three numbers saying which hair it's on and where along it;
+                // where it goes on screen is worked out from the strands
+                descriptor.vertex.buffers = vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
+                descriptor.primitive.cull_mode = None;
+                Ok(())
+            }
+        }
+    };
 }
+hair_material!(HairMaterial, HAIR_SHADER);
+hair_material!(FocusMaterial, FOCUS_SHADER);
 
 /// The hair's shader. Written here rather than read from a file, so it works wherever the
 /// editor is run from.
@@ -219,6 +265,7 @@ struct Look {
 
 @group(3) @binding(0) var<uniform> look: Look;
 @group(3) @binding(1) var<storage, read> strands: array<vec4<f32>>;
+@group(3) @binding(2) var<storage, read> focus: array<vec4<f32>>;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -235,7 +282,18 @@ struct Out {
     // the hair's own scales: their tilt and roughness (radians), which way it's flattened, and
     // whether it has a medulla down its middle
     @location(7) @interpolate(flat) own: vec4<f32>,
+    // how much of the hair is a tube rather than a ribbon, and whether this is the tube
+    @location(8) @interpolate(flat) blend: vec2<f32>,
+    // a tube's way out from its middle here, and the wide way across the hair's ellipse
+    @location(9) ring: vec3<f32>,
+    @location(10) axis: vec3<f32>,
 };
+
+const SIDES: u32 = 6u;
+const TUBE: u32 = 100000u;
+const SLOT_RIBBON: u32 = 200000u;
+// whether this is what draws the strands fading between ribbon and tube
+const FADING: bool = false;
 
 const TAU: f32 = 6.2831853;
 
@@ -269,10 +327,17 @@ fn spot(g: u32, u: f32) -> vec3<f32> {
     return 0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3);
 }
 
-// where hair h of strand g is, t of the way along it
-fn hair(g: u32, h: u32, t: f32) -> vec3<f32> {
+// how close together a lock's hairs are kept where the last hair was worked out, from 0 to 1
+var<private> kept_together: f32;
+
+// where hair h of strand g is, t of the way along it; its curls and coils are as wide as
+// `flat_by` of what they'd be, and its kinks no finer than `finest` meters. Hair number
+// `hairs to a strand` is the lock's middle, what its body is drawn along.
+fn hair(g: u32, h: u32, t: f32, flat_by: f32, finest: f32) -> vec3<f32> {
     let info = strands[g * 10u + 8u];
-    let seed = u32(strands[g * 10u + 9u].x);
+    let more = strands[g * 10u + 9u];
+    let seed = u32(more.x);
+    let knot = more.z;
     let length = info.w;
     let u = t * 7.0;
     let centre = spot(g, u);
@@ -291,25 +356,36 @@ fn hair(g: u32, h: u32, t: f32) -> vec3<f32> {
     let up = cross(way, b);
 
     let k = 100u + h * 16u;
+    let body = h >= u32(look.screen.z + 0.5);
     let turn = chance(seed, k) * TAU;
-    let off = sqrt(chance(seed, k + 1u)) * look.middle.w;
-    let own = chance(seed, k + 2u) * TAU;
+    let off = select(sqrt(chance(seed, k + 1u)) * look.middle.w, 0.0, body);
+    let own = select(chance(seed, k + 2u) * TAU, 0.0, body);
     let kind = u32(look.shape.x + 0.5);
     let frizz = look.shape.z;
+    let oil = look.fiber.x;
+    let worn = look.fiber.y;
     // a hair that skips out of its coil: wider, out of step, and not drawn in
-    let stray = kind == 3u && chance(seed, k + 3u) < frizz * 0.7;
-    // strands that grow side by side wave and curl nearly in step, so the hair falls in locks
-    let phase = info.y * 2.0 + chance(seed, 20u) * 0.45;
+    let stray = kind == 3u && !body && chance(seed, k + 3u) < frizz * 0.7;
+    // strands that grow side by side wave and curl nearly in step, so the hair falls in locks;
+    // but every lock a little its own way
+    let phase = info.y * 2.0 + chance(seed, 20u) * 2.0;
     let arc = t * length;
+    // curls and coils wind clockwise on some strands and the other way on others, and no two
+    // are quite the same size: a lock's hairs nearly alike, and locks more different
+    let hand = select(-1.0, 1.0, chance(seed, 23u) < 0.5);
+    let size = (0.78 + 0.44 * chance(seed, 24u)) * (0.95 + 0.1 * chance(seed, k + 14u));
+    let stretch = (0.8 + 0.4 * chance(seed, 25u)) * (0.96 + 0.08 * chance(seed, k + 15u));
 
     var together = 1.0 - 0.35 * t;
     if (kind == 2u) {
-        together = 1.0 - 0.55 * ease(t * 1.5);
+        // a ringlet's hairs wind round together
+        together = 1.0 - 0.75 * ease(t * 2.0);
     }
     if (kind == 3u && !stray) {
         // coils lock together away from the head
         together = 1.0 - 0.8 * ease(t * 1.6);
     }
+    kept_together = together;
     var at = centre + (b * cos(turn) + up * sin(turn)) * off * together;
 
     // no two hairs lie quite alike
@@ -317,15 +393,15 @@ fn hair(g: u32, h: u32, t: f32) -> vec3<f32> {
 
     if (kind == 1u) {
         // waves: a lock's hairs swing together, each a little out of step
-        let swing = sin(phase + own * 0.05 + arc / 0.5 * TAU) * 0.08 * ease(t * 2.5);
-        let sway = sin(phase * 1.7 + own * 0.04 + arc / 0.66 * TAU) * 0.035 * ease(t * 2.5);
+        let swing = sin(phase + own * 0.05 + arc / (0.5 * stretch) * TAU) * 0.08 * size * ease(t * 2.5);
+        let sway = sin(phase * 1.7 + own * 0.04 + arc / (0.66 * stretch) * TAU) * 0.035 * size * ease(t * 2.5);
         at += b * swing + up * sway;
     } else if (kind == 2u) {
-        let r = 0.04 * ease(t * 2.5);
-        let a = phase + own * 0.2 + arc / 0.18 * TAU;
+        let r = 0.045 * size * ease(t * 2.5) * flat_by;
+        let a = hand * (phase + own * 0.06 + arc / (0.18 * stretch) * TAU);
         at += (b * cos(a) + up * sin(a)) * r;
     } else if (kind == 3u) {
-        let radius = look.shape.y;
+        let radius = look.shape.y * size;
         // where along it a coil turns back on itself, like a telephone cord's kinks
         var turn_back = 1000.0;
         if (chance(seed, 21u) < 0.6) {
@@ -336,8 +412,8 @@ fn hair(g: u32, h: u32, t: f32) -> vec3<f32> {
             wound = 2.0 * turn_back - arc;
         }
         // no tighter than there are points along the hair to draw it with
-        var pitch = max(radius * 3.0, length * 6.0 / look.screen.w);
-        var r = radius * ease(t * 4.0 + 0.25);
+        var pitch = max(radius * 3.0 * stretch, 2.0 * finest);
+        var r = radius * ease(t * 4.0 + 0.25) * flat_by;
         // near the head every hair coils in its own time; further out they fall into step
         var lock = ease(t * 2.0);
         if (stray) {
@@ -345,77 +421,242 @@ fn hair(g: u32, h: u32, t: f32) -> vec3<f32> {
             r = r * (1.5 + chance(seed, k + 5u));
             lock = 0.0;
         }
-        let a = own * (1.0 - lock) + phase + wound / pitch * TAU;
+        let a = hand * (own * (1.0 - lock) + phase + wound / pitch * TAU);
         at += (b * cos(a) + up * sin(a)) * r;
-        at += (b * sin(arc * 61.0 + own) + up * sin(arc * 47.0 + own * 2.0)) * frizz * 0.008;
     }
-    // a few hairs fly away from the rest, whatever the kind
-    if (chance(seed, k + 7u) < 0.03) {
-        at += (b * cos(own) + up * sin(own)) * 0.12 * t * t + up * sin(arc * 11.0 + own) * 0.01 * t;
+    // frizz: hairs kinked out of line, more toward their ends; worn hair frizzes more, and oil
+    // weighs it down. As fine as the hair can be drawn, and flattened away with the curls far off.
+    let frizzy = clamp(frizz * (0.6 + worn) * (1.0 - 0.7 * oil), 0.0, 1.0);
+    if (!body && chance(seed, k + 6u) < 0.04 + 0.3 * frizzy) {
+        // smooth kinks, a few points to each
+        let x = arc / max(2.0 * finest, 0.07) + own;
+        let bent = b * sin(x) + up * sin(x * 1.37 + own) + (b * sin(x * 2.21 + 1.0) + up * cos(x * 1.83)) * 0.35;
+        at += bent * (0.003 + 0.008 * frizzy) * ease(t * 1.5) * flat_by;
+        // and frizz stands off the rest of the hair
+        at += normalize(out) * frizzy * 0.02 * t * chance(seed, k + 12u);
+    }
+    // tangled strands' hairs cross over each other, in and out of the lock
+    if (knot > 0.0) {
+        at += (b * sin(arc * 13.0 + own * 3.0) + up * cos(arc * 11.0 + own * 2.0)) * 0.014 * knot * ease(t * 2.0);
+    }
+    // flyaways: now and then a hair leaves its lock part way down and drifts off on its own,
+    // in a long loose arc out from the head, more on worn, frizzy hair and fewer on oily
+    let flyaways = (0.002 + 0.006 * frizzy + 0.004 * worn) * (1.0 - 0.6 * oil);
+    if (!body && chance(seed, k + 7u) < flyaways) {
+        let leaves = 0.1 + 0.5 * chance(seed, k + 3u);
+        let gone = max(t - leaves, 0.0);
+        // bending round as it goes, not straight out
+        let bend = own + gone * 4.0;
+        let drift = normalize(normalize(out) + (b * cos(bend) + up * sin(bend)) * 0.8);
+        at += drift * 0.18 * gone * gone * length * (0.5 + chance(seed, k + 5u));
     }
     return at;
+}
+
+// a corner drawn nowhere
+fn hidden() -> Out {
+    var out: Out;
+    out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+    out.along = vec3<f32>(0.0, 1.0, 0.0);
+    return out;
 }
 
 @vertex
 fn vertex(@location(0) which: vec3<f32>) -> Out {
     var out: Out;
-    let g = u32(which.x + 0.5);
+    let count = u32(look.screen.y);
     let h = u32(which.y + 0.5);
-    let corner = u32(which.z + 0.5);
-    let j = corner / 2u;
-    let side = f32(corner % 2u) * 2.0 - 1.0;
-    if (f32(g) >= look.screen.y) {
+    var corner = u32(which.z + 0.5);
+    let in_slot = corner >= TUBE;
+    let tube = in_slot && corner < SLOT_RIBBON;
+    var g = u32(which.x + 0.5);
+    if (in_slot) {
+        // a slot says which strand it's drawn for, if any
+        let slot = focus[count + g];
+        if (slot.y < 0.5) {
+            return hidden();
+        }
+        g = u32(slot.x + 0.5);
+        corner = corner - select(SLOT_RIBBON, TUBE, tube);
+    } else if (g >= count) {
         // more room than strands: nothing to draw here
-        out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
-        out.at = vec3<f32>(0.0);
-        out.along = vec3<f32>(0.0, 1.0, 0.0);
-        out.tone = vec3<f32>(0.0);
-        return out;
+        return hidden();
+    } else {
+        // strands are drawn nearest first, so hair hidden behind them is never lit
+        g = u32(focus[g].y + 0.5);
+    }
+    let fade = focus[g].x;
+    // a strand in focus is drawn in its slot: wholly tubes along with other hair, or, while it's
+    // fading between ribbon and tube, by what draws that, ribbons and all
+    let whole = fade >= 0.999;
+    // a lock's body: drawn along the middle of the lock, as wide as the hairs too fine to be
+    // drawn would cover all together
+    let body = h >= u32(look.screen.z + 0.5);
+    var drawn = !in_slot && (fade <= 0.0 || body);
+    if (FADING) {
+        drawn = in_slot && !whole;
+    } else if (in_slot) {
+        drawn = tube && whole;
+    }
+    if (!drawn) {
+        return hidden();
     }
     let seed = u32(strands[g * 10u + 9u].x);
     let k = 100u + h * 16u;
-    // hairs aren't all one length: the ends of a lock are ragged
-    let reach = 0.72 + 0.28 * chance(seed, k + 8u);
-    let t = f32(j) / (look.screen.w - 1.0) * reach;
-    let at = hair(g, h, t);
-    let ahead = hair(g, h, min(t + 0.02, 1.0));
-    let behind = hair(g, h, max(t - 0.02, 0.0));
-    let way = normalize(ahead - behind);
+    // no two follicles are alike: a hair is anything from half as thick as the thickest to as
+    // thick, rarely the extremes
+    let thickest = look.absorb.w;
+    let own_width = thickest * (0.5 + 0.25 * (chance(seed, k + 16u) + chance(seed, k + 17u)));
+    // a hair finer than a dot of the screen can't be drawn finer than one: so as not to look
+    // thicker than it is, only as many such hairs are drawn as would cover as much as they all do
+    let away = max(length(strands[g * 10u + 4u].xyz - look.eye.xyz), 0.01);
+    let covers = own_width / (away * look.screen.x * 1.1);
+    if (!tube && !body && chance(seed, k + 18u) >= covers) {
+        return hidden();
+    }
+    // the hairs not drawn: what share of the lock's breadth, all together, they'd cover
+    let left_out = look.screen.z * max(1.0 - thickest * 0.75 / (away * look.screen.x * 1.1), 0.0) * thickest * 0.75 / (1.6 * look.middle.w);
+    let fill = 1.0 - exp(-left_out);
+    if (body && fill < 0.03) {
+        return hidden();
+    }
+    // hairs aren't all one length: the ends of a lock are ragged, and its body stops short
+    var reach = 0.72 + 0.28 * chance(seed, k + 8u);
+    if (body) {
+        reach = 0.8;
+    }
+    // far off, a curl or coil narrower than a dot of the screen can't be drawn: it's drawn with
+    // fewer points, and flattened toward the line down its middle, so it doesn't shimmer
+    let points = look.screen.w;
+    let per_meter = 1.0 / (away * look.screen.x);
+    let kind = u32(look.shape.x + 0.5);
+    var used = points;
+    var flat_by = 1.0;
+    if (kind >= 2u) {
+        let coil = select(0.04, look.shape.y, kind == 3u) * per_meter;
+        flat_by = smoothstep(0.35, 1.5, coil);
+        used = clamp(round(mix(8.0, points, smoothstep(0.35, 2.0, coil))), 2.0, points);
+    }
+    let ring_size = select(2u, SIDES, tube);
+    let j = min(corner / ring_size, u32(used) - 1u);
+    let t = f32(j) / (used - 1.0) * reach;
+    // a kink or coil needs a few points along the hair to be drawn with
+    let finest = 3.0 * strands[g * 10u + 8u].w / points;
+    let at = hair(g, h, t, flat_by, finest);
+    // the way along the hair, from a step further on (or back, at its tip)
+    let step = select(0.02, -0.02, t > 0.98);
+    let way = normalize(hair(g, h, t + step, flat_by, finest) - at) * sign(step);
     let middle = look.clip * vec4<f32>(at, 1.0);
+    let across = normalize(cross(way, look.eye.xyz - at));
+    let arc = t * strands[g * 10u + 8u].w;
+    // scales tilted 2 to 5 degrees toward the root, and as rough along the hair as healthy
+    // human hair is (0.2 to 0.3 of Chiang's scale); a third of hairs have a medulla
+    let own = vec4<f32>(radians(2.0 + 3.0 * chance(seed, k + 10u)), 0.2 + 0.1 * chance(seed, k + 11u), chance(seed, k + 12u) * TAU, select(0.0, 1.0, chance(seed, k + 13u) < 0.35));
+
+    // the hair's ellipse: turned its own way, twisting along it, the same whichever way it's
+    // looked at, so a tube and a ribbon of it are lit alike
+    var b = cross(way, at - look.middle.xyz);
+    if (dot(b, b) < 1e-10) {
+        b = cross(way, vec3<f32>(1.0, 0.0, 0.0));
+    }
+    b = normalize(b);
+    let up = cross(way, b);
+    let twist = own.z + arc * 9.0;
+    let e1 = b * cos(twist) + up * sin(twist);
+    let e2 = cross(way, e1);
+    let squash = look.shape.w;
     // as thick as a hair, tapering to its tip; but never thinner than a dot of the screen,
     // or it would flicker in and out
     let dot_size = middle.w * look.screen.x;
-    let half = max(look.absorb.w * 0.5 * (1.0 - 0.6 * t * t), dot_size * 0.55);
-    let across = normalize(cross(way, look.eye.xyz - at));
-    let corner_at = at + across * side * half;
+    var thick = own_width * 0.5 * (1.0 - 0.6 * t * t);
+    if (body) {
+        thick = 0.8 * look.middle.w * kept_together * fill * (1.0 - 0.5 * t * t);
+    }
+    var corner_at: vec3<f32>;
+    if (tube) {
+        let a = f32(corner % SIDES) / f32(SIDES) * TAU;
+        out.ring = e1 * cos(a) + e2 * sin(a);
+        corner_at = at + (e1 * cos(a) + e2 * sin(a) * squash) * max(thick, dot_size * 0.55);
+    } else {
+        // as wide as the ellipse looks from here
+        let wide = length(vec2<f32>(dot(e1, across), squash * dot(e2, across)));
+        let side = f32(corner % 2u) * 2.0 - 1.0;
+        out.side = side;
+        corner_at = at + across * side * max(thick * select(wide, 1.0, body), dot_size * 0.55);
+    }
     out.clip = look.clip * vec4<f32>(corner_at, 1.0);
     out.at = corner_at;
     out.along = way;
     out.across = across;
-    out.side = side;
-    out.arc = t * strands[g * 10u + 8u].w;
+    out.arc = arc;
+    out.axis = e1;
+    out.blend = vec2<f32>(fade, select(select(0.0, -1.0, body), 1.0, tube));
     // no two hairs have quite the same pigment, and one in a dozen has been lightened by the sun
     let pigment = (1.25 - 0.5 * chance(seed, k + 4u)) * select(1.0, 0.45, chance(seed, k + 9u) < 0.08);
     out.tone = vec3<f32>(t, pigment, strands[g * 10u + 9u].y);
     out.seed = seed ^ ((h + 1u) * 0x9E3779B9u);
-    // scales tilted 2 to 5 degrees toward the root; a third of hairs have a medulla
-    out.own = vec4<f32>(radians(2.0 + 3.0 * chance(seed, k + 10u)), radians(5.0 + 3.0 * chance(seed, k + 11u)), chance(seed, k + 12u) * TAU, select(0.0, 1.0, chance(seed, k + 13u) < 0.35));
+    out.own = own;
     return out;
 }
 
+// The hair's light is Chiang et al.'s (Eurographics 2016): a hair is a rough, absorbing glass
+// tube, and light leaves it by p = 0 (R, off the scales), 1 (TT, through), 2 (TRT, in, off
+// the far side and out), and every longer path folded into one fourth lobe. How much each
+// path is tilted along the hair is d'Eon's energy-conserving longitudinal spread; how it
+// spreads round the hair is a logistic, worked out where on the hair the pixel is (its h, -1
+// to 1 across it), not averaged over the hair's width.
 const ETA: f32 = 1.55;
-// how dark a hair's pigment makes it: it's the color exp(-DENSE * density)
-const DENSE: f32 = 3.0;
+const PI: f32 = 3.14159265;
 
-// how much light a hair's surface reflects, coming in this steeply
-fn fresnel(c: f32) -> f32 {
-    let f0 = 0.0465;
-    return f0 + (1.0 - f0) * pow(1.0 - clamp(c, 0.0, 1.0), 5.0);
+
+// log(2 v sinh(1 / v)), what d'Eon's spread is divided by, kept from overflowing when v is small
+fn mp_norm(v: f32) -> f32 {
+    if (v < 0.1) {
+        return 1.0 / v - 0.6931472 + log(2.0 * v);
+    }
+    return log(2.0 * v * sinh(1.0 / v));
 }
 
-// a bell curve round nought, b wide, that adds up to one
-fn bell(x: f32, b: f32) -> f32 {
-    return exp(-0.5 * x * x / (b * b)) / (2.5066283 * b);
+// d'Eon's longitudinal spread, v its variance. It has the modified Bessel function I0 in it:
+// Abramowitz and Stegun's 9.8.1 when that's small, and the start of its asymptotic series past
+// that (within a third of a percent), its exponential folded in with the rest's
+fn mp(cos_i: f32, cos_o: f32, sin_i: f32, sin_o: f32, v: f32, norm: f32) -> f32 {
+    let a = cos_i * cos_o / v;
+    let b = sin_i * sin_o / v;
+    if (a < 3.75) {
+        let t = a * a / 14.0625;
+        return (1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))) * exp(-b - norm);
+    }
+    let u = 1.0 / a;
+    return exp(a - b - norm) * 0.39894228 * sqrt(u) * (1.0 + u * (0.125 + 0.0703125 * u));
+}
+
+// the logistic, trimmed to once round the hair (`whole` is how much of it that is, times s)
+fn np(phi: f32, p: f32, s: f32, whole: f32, gamma_o: f32, gamma_t: f32) -> f32 {
+    var d = phi - (2.0 * p * gamma_t - 2.0 * gamma_o + p * PI);
+    d = d - TAU * round(d / TAU);
+    let e = exp(-abs(d) / s);
+    return e / ((1.0 + e) * (1.0 + e) * whole);
+}
+
+// how much light a hair's surface reflects, coming in at this angle to it
+fn fresnel(cos_i: f32) -> f32 {
+    let c = clamp(cos_i, 0.0, 1.0);
+    let sin_t2 = (1.0 - c * c) / (ETA * ETA);
+    if (sin_t2 >= 1.0) {
+        return 1.0;
+    }
+    let cos_t = sqrt(1.0 - sin_t2);
+    let par = (ETA * c - cos_t) / (ETA * c + cos_t);
+    let perp = (c - ETA * cos_t) / (c + ETA * cos_t);
+    return 0.5 * (par * par + perp * perp);
+}
+
+// noise that's the same at a pixel from frame to frame, different from pixel to pixel and from
+// hair to hair: what picks whether a pixel of a hair half way to a tube is tube or ribbon
+fn dither(pixel: vec2<f32>, seed: u32) -> f32 {
+    let gradient = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
+    return fract(gradient + chance(seed, 7u));
 }
 
 // smooth noise along a hair
@@ -426,66 +667,150 @@ fn wobble(seed: u32, x: f32) -> f32 {
     return mix(chance(seed, n), chance(seed, n + 1u), f * f * (3.0 - 2.0 * f));
 }
 
-// what a hair is like at one spot on it
-struct Fiber {
-    // the way its surface faces here, round its flattened cross-section, and how far across it
-    n: vec3<f32>,
-    h: f32,
-    // how dense its pigment is: the square root of how strongly its inside soaks up light
-    sigma: vec3<f32>,
-    // its scales: their tilt (negative is toward the root) and how widely they spread light
-    tilt: f32,
-    rough: f32,
-    // how clean the light off the scales is, how much of the light that bounces inside comes
-    // out in glints, the light its medulla scatters, and the light passed on between hairs
-    shine: f32,
-    glint: f32,
-    medulla: f32,
+// a hair as the eye sees it at one pixel: what's the same for every light
+struct Seen {
+    // the hair's way, and its two ways round: across it, and toward the eye
+    t: vec3<f32>,
+    x: vec3<f32>,
+    z: vec3<f32>,
+    sin_o: f32,
+    cos_o: f32,
+    gamma_o: f32,
+    gamma_t: f32,
+    // the eye's angle along the hair, tilted by the scales, for R, TT and TRT
+    sin_p: vec3<f32>,
+    cos_p: vec3<f32>,
+    // each lobe's longitudinal variance, and the logistic's scale round the hair
+    v: vec4<f32>,
+    norm: vec4<f32>,
+    s: f32,
+    whole: f32,
+    // how much of the light each lobe carries
+    a0: vec3<f32>,
+    a1: vec3<f32>,
+    a2: vec3<f32>,
+    a3: vec3<f32>,
+    // the light a mass of this hair passes on from hair to hair, and how much of it
+    albedo: vec3<f32>,
     soft: f32,
 };
 
-// one light on a hair, the three ways light comes off it
-fn hair_light(t: vec3<f32>, v: vec3<f32>, light: vec4<f32>, tint: vec3<f32>, f: Fiber) -> vec3<f32> {
+// sigma: how strongly the hair's inside soaks up light, per its width. beta_m, beta_n: how
+// rough its surface is along and round the hair, 0 to 1. alpha: how far its scales are tilted
+// toward the root. h: how far across the hair the pixel is.
+struct Rough {
+    lobe: vec4<f32>,
+    round: vec4<f32>,
+};
+
+// beta_m, beta_n: how rough a hair's surface is along and round it, 0 to 1, as Chiang et al.
+// set them out (their eqs. 7 and 8); and from there, what the light is worked out with
+fn roughness(beta_m: f32, beta_n: f32) -> Rough {
+    let m2 = beta_m * beta_m;
+    let m4 = m2 * m2;
+    let m = 0.726 * beta_m + 0.812 * m2 + 3.7 * m4 * m4 * m4 * m4 * m4;
+    let v0 = m * m;
+    let n2 = beta_n * beta_n;
+    let n4 = n2 * n2;
+    let s = 0.62665707 * (0.265 * beta_n + 1.194 * n2 + 5.372 * n4 * n4 * n4 * n4 * n4 * n2);
+    let whole = s * tanh(0.5 * PI / s);
+    // the color of a mass of hair lit all round, from the paper's fit (its eq. 9, turned round)
+    let fit = 5.969 + beta_n * (-0.215 + beta_n * (2.532 + beta_n * (-10.73 + beta_n * (5.574 + beta_n * 0.245))));
+    var r: Rough;
+    r.lobe = vec4<f32>(v0, mp_norm(v0), mp_norm(0.25 * v0), mp_norm(4.0 * v0));
+    r.round = vec4<f32>(s, whole, fit, beta_n);
+    return r;
+}
+
+// (dense: the square root of sigma)
+fn seen(t: vec3<f32>, x: vec3<f32>, v: vec3<f32>, h: f32, dense: vec3<f32>, lobe: vec4<f32>, round: vec4<f32>, alpha: f32) -> Seen {
+    var e: Seen;
+    e.t = t;
+    e.x = x;
+    e.sin_o = clamp(dot(v, t), -0.9999, 0.9999);
+    e.cos_o = sqrt(1.0 - e.sin_o * e.sin_o);
+    e.z = normalize(v - t * e.sin_o + cross(t, x) * 1e-4);
+    e.gamma_o = asin(clamp(h, -0.9999, 0.9999));
+
+    e.v = vec4<f32>(lobe.x, 0.25 * lobe.x, 4.0 * lobe.x, 4.0 * lobe.x);
+    e.norm = vec4<f32>(lobe.yzw, 0.0);
+    e.s = round.x;
+    e.whole = round.y;
+
+    // the scales tilt R toward the root by twice their angle, TT away by one, TRT by four
+    let s0 = sin(alpha);
+    let c0 = cos(alpha);
+    let s1 = 2.0 * c0 * s0;
+    let c1 = c0 * c0 - s0 * s0;
+    let s2 = 2.0 * c1 * s1;
+    let c2 = c1 * c1 - s1 * s1;
+    e.sin_p = vec3<f32>(e.sin_o * c1 - e.cos_o * s1, e.sin_o * c0 + e.cos_o * s0, e.sin_o * c2 + e.cos_o * s2);
+    e.cos_p = abs(vec3<f32>(e.cos_o * c1 + e.sin_o * s1, e.cos_o * c0 - e.sin_o * s0, e.cos_o * c2 - e.sin_o * s2));
+
+    // into the hair: bent by its index of refraction, along and round it
+    let sin_t = e.sin_o / ETA;
+    let cos_t = sqrt(max(1.0 - sin_t * sin_t, 1e-4));
+    let etap = sqrt(max(ETA * ETA - e.sin_o * e.sin_o, 1e-4)) / e.cos_o;
+    let sin_gt = clamp(h / etap, -0.9999, 0.9999);
+    let cos_gt = sqrt(1.0 - sin_gt * sin_gt);
+    e.gamma_t = asin(sin_gt);
+    let through = exp(-dense * dense * (2.0 * cos_gt / cos_t));
+    let f = fresnel(e.cos_o * sqrt(max(1.0 - h * h, 0.0)));
+    e.a0 = vec3<f32>(f);
+    e.a1 = (1.0 - f) * (1.0 - f) * through;
+    e.a2 = e.a1 * through * f;
+    e.a3 = e.a2 * through * f / (1.0 - through * f);
+
+    e.albedo = exp(-dense * round.z);
+    e.soft = 0.3 + 0.6 * round.w;
+    return e;
+}
+
+// one light on the hair: R, TT, TRT and the rest, as Chiang's; the glints and the shine are
+// what the hair's flattened shape and its scales add to TRT and R
+fn chiang(e: Seen, light: vec4<f32>, shine: f32, glint: f32) -> vec3<f32> {
     let l = normalize(light.xyz);
-    let si = clamp(dot(l, t), -1.0, 1.0);
-    let sr = clamp(dot(v, t), -1.0, 1.0);
-    let ti = asin(si);
-    let tr = asin(sr);
-    // half way between the light's and the eye's angles along the hair, and half the difference
-    let th = 0.5 * (ti + tr);
-    let td = 0.5 * (tr - ti);
-    let ctd = max(cos(td), 0.05);
-    let lp = normalize(l - t * si + f.n * 1e-4);
-    let vp = normalize(v - t * sr + f.n * 1e-4);
-    let cphi = clamp(dot(lp, vp), -1.0, 1.0);
-    let chalf = sqrt(0.5 + 0.5 * cphi);
+    let sin_i = clamp(dot(l, e.t), -0.9999, 0.9999);
+    let cos_i = sqrt(1.0 - sin_i * sin_i);
+    let phi = atan2(dot(l, e.z), dot(l, e.x)) - 0.5 * PI;
+    // a lobe's spread along the hair is only worked out where its spread round the hair
+    // leaves anything of it (more than a two-hundred-and-fiftieth of its peak)
+    let tiny = 0.001 / e.whole;
+    var sum = vec3<f32>(0.0);
+    let n_r = np(phi, 0.0, e.s, e.whole, e.gamma_o, e.gamma_t);
+    if (n_r > tiny) {
+        sum += mp(cos_i, e.cos_p.x, sin_i, e.sin_p.x, e.v.x, e.norm.x) * n_r * e.a0 * shine;
+    }
+    let n_tt = np(phi, 1.0, e.s, e.whole, e.gamma_o, e.gamma_t);
+    if (n_tt > tiny) {
+        sum += mp(cos_i, e.cos_p.y, sin_i, e.sin_p.y, e.v.y, e.norm.y) * n_tt * e.a1;
+    }
+    // the fourth lobe spreads along the hair as TRT does (the same variance; only the scales'
+    // tilt is left out of it, a few degrees in a spread of twenty-five), and evenly round it
+    let m_trt = mp(cos_i, e.cos_p.z, sin_i, e.sin_p.z, e.v.z, e.norm.z);
+    sum += m_trt * (np(phi, 2.0, e.s, e.whole, e.gamma_o, e.gamma_t) * e.a2 * glint + e.a3 / TAU);
+    return sum * light.w;
+}
 
-    // R: off the scales, white, tilted toward the root by them; brightest where the surface
-    // round the hair faces half way between the light and the eye
-    let hp = normalize(lp + vp + f.n * 1e-3);
-    let facing = 0.4 + 0.9 * pow(max(dot(f.n, hp), 0.0), 4.0);
-    let r = bell(th - f.tilt, f.rough) * 0.25 * chalf * fresnel(ctd * chalf) * facing * f.shine;
+// a broad light, the fill and the rim: lit the same way, but its highlights along the hair are
+// as wide as such a light makes them, about the width of TRT's, so all four lobes share that
+fn chiang_broad(e: Seen, light: vec4<f32>, shine: f32, glint: f32) -> vec3<f32> {
+    let l = normalize(light.xyz);
+    let sin_i = clamp(dot(l, e.t), -0.9999, 0.9999);
+    let cos_i = sqrt(1.0 - sin_i * sin_i);
+    let phi = atan2(dot(l, e.z), dot(l, e.x)) - 0.5 * PI;
+    let round = np(phi, 0.0, e.s, e.whole, e.gamma_o, e.gamma_t) * e.a0 * shine + np(phi, 1.0, e.s, e.whole, e.gamma_o, e.gamma_t) * e.a1 + np(phi, 2.0, e.s, e.whole, e.gamma_o, e.gamma_t) * e.a2 * glint + e.a3 / TAU;
+    return mp(cos_i, e.cos_o, sin_i, e.sin_o, e.v.z, e.norm.z) * round * light.w;
+}
 
-    // TT: straight through, colored by the melanin on the way, less of it through the thick
-    // middle of the hair than its edges
-    let etap = sqrt(max(ETA * ETA - sin(td) * sin(td), 1.0)) / ctd;
-    let a = 1.0 / etap;
-    let far_h = clamp((1.0 + a * (0.6 - 0.8 * cphi)) * chalf, 0.0, 1.0);
-    let h_tt = mix(far_h, abs(f.h), 0.35);
-    let through = exp(-DENSE * f.sigma * sqrt(max(1.0 - h_tt * h_tt * a * a, 0.0)) / ctd);
-    let f_tt = fresnel(ctd * sqrt(max(1.0 - h_tt * h_tt, 0.0)));
-    let tt = bell(th + 0.5 * f.tilt, 0.5 * f.rough) * exp(-3.65 * cphi - 3.98) * (1.0 - f_tt) * (1.0 - f_tt) * through * (1.0 - 0.5 * f.medulla);
-
-    // TRT: in, off the far side, and out again: colored twice over, tilted toward the tip,
-    // and broken into glints by the hair's flattened shape
-    let once = exp(-DENSE * f.sigma * sqrt(max(1.0 - 0.75 * a * a, 0.0)) / ctd);
-    let f_trt = fresnel(ctd * 0.5);
-    let trt = bell(th + 1.5 * f.tilt, 2.0 * f.rough) * exp(17.0 * cphi - 16.78) * (1.0 - f_trt) * (1.0 - f_trt) * f_trt * once * once * f.glint;
-
-    // what the medulla and the hairs round this one scatter: a soft glow the hair's color
-    let spread = sqrt(max(1.0 - si * si, 0.0));
-    let glow = exp(-DENSE * f.sigma) * (f.soft + 0.35 * f.medulla) * spread * (0.6 + 0.4 * dot(f.n, l));
-    return tint * light.w * (vec3<f32>(r * 1.2) + tt * 2.0 + trt * 3.0 + glow);
+// what a path tracer would have found bouncing between hairs, which this can't follow: light
+// passed on through the mass of hair, the color the paper's fit says it comes out. Softer,
+// and reaching further round, the rougher the hair is round its width.
+fn passed_on(e: Seen, light: vec4<f32>, face: vec3<f32>) -> vec3<f32> {
+    let l = normalize(light.xyz);
+    let wrap = clamp((dot(face, l) + e.soft) / (1.0 + e.soft), 0.0, 1.0);
+    let spread = sqrt(max(1.0 - dot(l, e.t) * dot(l, e.t), 0.0));
+    return e.albedo * wrap * (0.5 + 0.5 * spread) * 0.6 * light.w;
 }
 
 // the side of the head away from a light is in the head's own shade
@@ -500,18 +825,35 @@ fn fragment(in: Out) -> @location(0) vec4<f32> {
     let face = normalize(in.at - look.middle.xyz);
     let t = in.tone.x;
 
-    // the hair's cross-section: an ellipse, as flat as this kind of hair is, turning as the
-    // hair twists along its length. Where across the ribbon this is says where round it.
+    let tube = in.blend.y > 0.5;
+    //FADE
+
+    // where across the hair this pixel is: a tube says, and a ribbon works it out from how far
+    // across it the pixel is
     let x = normalize(in.across - along * dot(in.across, along));
     var y = cross(x, along);
     y = y * select(-1.0, 1.0, dot(y, see) >= 0.0);
-    let h = clamp(in.side, -1.0, 1.0);
-    let p = x * h + y * sqrt(max(1.0 - h * h, 0.0));
+    var p: vec3<f32>;
+    if (tube) {
+        p = normalize(in.ring - along * dot(in.ring, along) + y * 1e-5);
+    } else {
+        let s = clamp(in.side, -1.0, 1.0);
+        p = x * s + y * sqrt(max(1.0 - s * s, 0.0));
+    }
+    var h = clamp(dot(p, x), -1.0, 1.0);
+    var pigment = in.tone.y;
+    var rough = 1.0;
+    let body = in.blend.y < -0.5;
+    if (body) {
+        // the hairs side by side across a lock's body, each with its own pigment, a little
+        // out of line with the next; and, as Chiang et al. do for an undercoat, rougher
+        let u = (in.side * 0.5 + 0.5) * 14.0 + 0.6 * wobble(in.seed ^ 0x33u, in.arc * 6.0);
+        h = fract(u) * 2.0 - 1.0;
+        pigment = pigment * (0.85 + 0.3 * chance(in.seed, u32(floor(u)) + 40u));
+        rough = 1.15;
+    }
     let squash = look.shape.w;
     let twist = in.own.z + in.arc * 9.0;
-    let e1 = x * cos(twist) + y * sin(twist);
-    let e2 = y * cos(twist) - x * sin(twist);
-    let n = normalize(e1 * dot(p, e1) * squash + e2 * dot(p, e2));
 
     // oil comes from the scalp and thins out down the hair
     let oil = look.fiber.x * mix(1.0, 0.15, smoothstep(0.0, 0.6, t));
@@ -521,42 +863,56 @@ fn fragment(in: Out) -> @location(0) vec4<f32> {
     // and no scale is laid quite like the next
     let uneven = wobble(in.seed ^ 0x51u, in.arc * 140.0) - 0.5;
     // where the flattened hair turns side-on, the light inside it gathers into a glint
-    let caustic = pow(abs(cos(2.0 * twist)), 16.0) * (1.0 - squash) * 10.0;
-    let sparkle = pow(wobble(in.seed ^ 0x77u, in.arc * 30.0), 8.0) * 4.0;
+    let side_on = cos(2.0 * twist) * cos(2.0 * twist);
+    let side_on4 = side_on * side_on;
+    let caustic = side_on4 * side_on4 * (1.0 - squash) * 4.0;
+    let glitter = wobble(in.seed ^ 0x77u, in.arc * 30.0);
+    let glitter2 = glitter * glitter;
+    let sparkle = glitter2 * glitter2 * glitter2 * glitter2 * 2.0;
 
-    var f: Fiber;
-    f.n = n;
-    f.h = h;
-    f.sigma = look.absorb.rgb * in.tone.y;
-    f.tilt = -(in.own.x + radians(0.8) * uneven) * (1.0 - worn);
-    f.rough = in.own.y * (1.0 + 1.6 * worn) * (1.0 - 0.45 * oil);
-    f.shine = (1.0 + 1.5 * oil) * (1.0 - 0.45 * worn) * (1.0 + 0.5 * uneven);
-    f.glint = (1.0 + caustic + sparkle) * (1.0 - 0.8 * worn) * (1.0 - 0.5 * oil);
-    f.medulla = in.own.w;
-    f.soft = 0.65 * (1.0 + 0.5 * worn) * (1.0 - 0.35 * oil);
+    // the hair's own roughness, along it (shine) and round it (softness): oil smooths it,
+    // wear roughens it, and a medulla scatters light round the hair
+    let beta_m = clamp(in.own.y * rough * (1.0 + 0.8 * worn) * (1.0 - 0.35 * oil), 0.08, 0.95);
+    let beta_n = clamp(0.3 * rough * (1.0 + 0.6 * worn + 0.4 * in.own.w) * (1.0 - 0.2 * oil), 0.1, 0.95);
+    let alpha = (in.own.x + radians(0.8) * uneven) * (1.0 - worn);
+    // the shader is told the square root of how strongly the hair soaks light up (sigma)
+    let dense = look.absorb.rgb * pigment;
+    let rough_is = roughness(beta_m, beta_n);
+    let e = seen(along, x, see, h, dense, rough_is.lobe, rough_is.round, alpha);
+    let shine = (1.0 + 1.0 * oil) * (1.0 - 0.4 * worn) * (1.0 + 0.4 * uneven);
+    let glint = (1.0 + caustic + sparkle) * (1.0 - 0.7 * worn) * (1.0 - 0.4 * oil);
 
     // darker at the roots, and darker the deeper in the hair a strand lies
-    let depth = (0.45 + 0.55 * smoothstep(0.0, 0.3, t)) * (0.7 + 0.3 * in.tone.z);
-    var color = exp(-DENSE * f.sigma) * 0.05;
-    color += hair_light(along, see, look.key, vec3<f32>(1.0, 0.95, 0.86), f) * shaded(face, look.key);
-    color += hair_light(along, see, look.fill, vec3<f32>(1.0, 1.0, 1.0), f) * shaded(face, look.fill);
-    color += hair_light(along, see, look.rim, vec3<f32>(0.8, 0.9, 1.0), f) * shaded(face, look.rim);
+    // (a lock's body lies inside it, in its hairs' shade)
+    let depth = (0.45 + 0.55 * smoothstep(0.0, 0.3, t)) * (0.7 + 0.3 * in.tone.z) * select(1.0, 0.75, body);
+    var color = e.albedo * 0.04;
+    color += (chiang(e, look.key, shine, glint) + passed_on(e, look.key, face)) * vec3<f32>(1.0, 0.95, 0.86) * shaded(face, look.key);
+    color += (chiang_broad(e, look.fill, shine, glint) + passed_on(e, look.fill, face)) * shaded(face, look.fill);
+    color += (chiang_broad(e, look.rim, shine, glint) + passed_on(e, look.rim, face)) * vec3<f32>(0.8, 0.9, 1.0) * shaded(face, look.rim);
     return vec4<f32>(color * depth, 1.0);
 }
 "#;
 
 /// Readies what hair is drawn with. For the editor's own start-up to call.
 pub(super) fn plugin(app: &mut App) {
-    app.world_mut().resource_mut::<Assets<Shader>>().insert(HAIR_SHADER.id(), Shader::from_wgsl(HAIR_WGSL, "eza://editor/hair.wgsl")).ok();
-    app.add_plugins(MaterialPlugin::<HairMaterial>::default());
+    // hair in focus: a hair half way between ribbon and tube has each pixel drawn by one or
+    // the other
+    let fading = HAIR_WGSL.replace("const FADING: bool = false;", "const FADING: bool = true;").replace("//FADE", "if (tube == (dither(in.clip.xy, in.seed) >= in.blend.x)) {\n        discard;\n    }");
+    let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+    shaders.insert(HAIR_SHADER.id(), Shader::from_wgsl(HAIR_WGSL, "eza://editor/hair.wgsl")).ok();
+    shaders.insert(FOCUS_SHADER.id(), Shader::from_wgsl(fading, "eza://editor/hair_focus.wgsl")).ok();
+    app.add_plugins((MaterialPlugin::<HairMaterial>::default(), MaterialPlugin::<FocusMaterial>::default()));
 }
 
 /// What the hair's drawn with, kept to be changed as the hair does.
 #[derive(Resource)]
 pub(super) struct HairGpu {
     material: Handle<HairMaterial>,
+    in_focus: Handle<FocusMaterial>,
     strands: Handle<ShaderBuffer>,
+    focus: Handle<ShaderBuffer>,
     mesh: Handle<Mesh>,
+    tubes: Handle<Mesh>,
     /// the color picker's square
     sv: Handle<Image>,
 }
@@ -581,6 +937,45 @@ fn ribbons(strands: u32, hairs: u32, points: u32) -> Mesh {
         }
     }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD).with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, which).with_inserted_indices(Indices::U32(index))
+}
+
+/// The shape the hairs in focus are drawn with: for every slot, every hair of a strand as a tube
+/// of six sides, and as a ribbon too, to fade between. A corner says which slot, which hair, and
+/// which corner of which ring (or of the ribbon) it is.
+fn tubes(slots: u32, hairs: u32, points: u32) -> Mesh {
+    let mut which: Vec<[f32; 3]> = Vec::with_capacity((slots * hairs * points * (SIDES + 2)) as usize);
+    let mut index: Vec<u32> = Vec::with_capacity((slots * hairs * (points - 1) * (SIDES + 1) * 6) as usize);
+    for k in 0..slots {
+        for h in 0..hairs {
+            let first = which.len() as u32;
+            for j in 0..points {
+                for s in 0..SIDES {
+                    which.push([k as f32, h as f32, (TUBE + j * SIDES + s) as f32]);
+                }
+                if j > 0 {
+                    for s in 0..SIDES {
+                        let (a, b) = (first + (j - 1) * SIDES + s, first + (j - 1) * SIDES + (s + 1) % SIDES);
+                        index.extend_from_slice(&[a, b, a + SIDES, a + SIDES, b, b + SIDES]);
+                    }
+                }
+            }
+            let first = which.len() as u32;
+            for j in 0..points {
+                which.push([k as f32, h as f32, (SLOT_RIBBON + j * 2) as f32]);
+                which.push([k as f32, h as f32, (SLOT_RIBBON + j * 2 + 1) as f32]);
+                if j > 0 {
+                    let v = first + j * 2;
+                    index.extend_from_slice(&[v - 2, v - 1, v, v, v - 1, v + 1]);
+                }
+            }
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD).with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, which).with_inserted_indices(Indices::U32(index))
+}
+
+fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// A kind of hair open in the hair tool, on the head it's tried on.
@@ -613,6 +1008,8 @@ pub(super) struct Session {
     picking: Option<(bool, Style)>,
     sv_rect: Rect,
     hue_rect: Rect,
+    /// how many strands' hairs are being drawn as tubes
+    pub tubes: usize,
 }
 
 /// A color as the picker shows it.
@@ -679,7 +1076,7 @@ impl Session {
     fn new(style: Style, name: String) -> Session {
         let body = bust();
         let hair = grown(style, &body);
-        Session { hair, name, body, wind: 0.0, shake: 0.0, clock: 0.0, owed: 0.0, pull: Vec3::ZERO, held: false, yaw: 2.5, pitch: -0.15, dist: 3.8, target: Vec3::new(0.0, -0.45, 0.0), undo: vec![], redo: vec![], last: None, rev: 1, unsaved: false, view: Rect::default(), hsv: hsv_of(style.dye), picking: None, sv_rect: Rect::default(), hue_rect: Rect::default() }
+        Session { hair, name, body, wind: 0.0, shake: 0.0, clock: 0.0, owed: 0.0, pull: Vec3::ZERO, held: false, yaw: 2.5, pitch: -0.15, dist: 3.8, target: Vec3::new(0.0, -0.45, 0.0), undo: vec![], redo: vec![], last: None, rev: 1, unsaved: false, view: Rect::default(), hsv: hsv_of(style.dye), picking: None, sv_rect: Rect::default(), hue_rect: Rect::default(), tubes: 0 }
     }
 
     fn camera(&self) -> Transform {
@@ -897,7 +1294,7 @@ pub(super) fn press(ed: &mut Ed, btn: HBtn) {
         }
         HBtn::Length(by) => style.length = scaled(style.length, by > 0, crate::hair::MIN_LENGTH, crate::hair::MAX_LENGTH),
         HBtn::Density(by) => style.density = share(style.density, by),
-        HBtn::Width(by) => style.width = scaled(style.width, by > 0, MIN_WIDTH, MAX_WIDTH),
+        HBtn::Width(by) => style.width = scaled(style.width * LIFE_SIZE, by > 0, MIN_WIDTH, MAX_WIDTH) / LIFE_SIZE,
         HBtn::Hold(by) => style.hold = share(style.hold, by),
         HBtn::Preset(by) => {
             let next = match style.preset() {
@@ -952,7 +1349,10 @@ pub(super) fn field(ed: &Ed, f: HField) -> String {
         HField::Kind => st.kind.name().to_string(),
         HField::Length => format!("{:.2} m", st.length),
         HField::Density => percent(st.density),
-        HField::Width => format!("{:.1} mm", st.width * 1000.0),
+        HField::Width => {
+            let mm = st.width * LIFE_SIZE * 1000.0;
+            format!("{:.2}–{:.2} mm", mm * 0.5, mm)
+        }
         HField::Hold => percent(st.hold),
         HField::Preset => st.preset().map_or("Custom", |i| PRESETS[i].0).to_string(),
         HField::Melanin => percent(st.melanin),
@@ -967,7 +1367,7 @@ pub(super) fn field(ed: &Ed, f: HField) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, mut hairs: ResMut<Assets<HairMaterial>>, mut buffers: ResMut<Assets<ShaderBuffer>>, mut images: ResMut<Assets<Image>>) {
+pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut meshes: ResMut<Assets<Mesh>>, mut mats: ResMut<Assets<StandardMaterial>>, mut hairs: ResMut<Assets<HairMaterial>>, mut focused: ResMut<Assets<FocusMaterial>>, mut buffers: ResMut<Assets<ShaderBuffer>>, mut images: ResMut<Assets<Image>>) {
     let fonts = fonts.clone();
     // the dye's picker: its square is drawn for the hue picked, its strip of hues just once
     let sv = images.add(picture(1, 1, vec![255; 4], false));
@@ -980,10 +1380,15 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut meshes: ResMu
     let hidden = Visibility::Hidden;
     // the hair: one strand's worth of nothing, until some is opened
     let strands = buffers.add(ShaderBuffer::from(vec![[0.0f32; 4]; 10]));
-    let material = hairs.add(HairMaterial { look: HairLook::default(), strands: strands.clone() });
+    let focus = buffers.add(ShaderBuffer::from(vec![[0.0f32; 4]; 1 + TUBE_SLOTS]));
+    let material = hairs.add(HairMaterial { look: HairLook::default(), strands: strands.clone(), focus: focus.clone() });
     let mesh = meshes.add(ribbons(1, 1, 2));
     commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), Transform::default(), hidden, layer.clone(), NoFrustumCulling, NotShadowCaster, HMark::Hair));
-    commands.insert_resource(HairGpu { material, strands, mesh, sv: sv.clone() });
+    let in_focus = focused.add(FocusMaterial { look: HairLook::default(), strands: strands.clone(), focus: focus.clone() });
+    let tube_mesh = meshes.add(tubes(1, 1, 2));
+    commands.spawn((Mesh3d(tube_mesh.clone()), MeshMaterial3d(in_focus.clone()), Transform::default(), hidden, layer.clone(), NoFrustumCulling, NotShadowCaster, HMark::Hair));
+    commands.spawn((Mesh3d(tube_mesh.clone()), MeshMaterial3d(material.clone()), Transform::default(), hidden, layer.clone(), NoFrustumCulling, NotShadowCaster, HMark::Hair));
+    commands.insert_resource(HairGpu { material, in_focus, strands, focus, mesh, tubes: tube_mesh, sv: sv.clone() });
     // the bust the hair is tried on: a head, a neck, shoulders, and a nose to tell the front by
     commands.spawn((Mesh3d(meshes.add(Sphere::new(HEAD_RADIUS).mesh().ico(6).expect("a ball this fine can be made"))), MeshMaterial3d(skin.clone()), Transform::from_translation(CLAY_AT), hidden, layer.clone(), HMark::Bust(Vec3::ZERO)));
     let neck = Vec3::new(0.0, -0.625, -0.03);
@@ -1054,11 +1459,11 @@ pub(super) fn setup(mut commands: Commands, fonts: Res<Fonts>, mut meshes: ResMu
                     section(p, &fonts, "Fiber");
                     property(p, &fonts, "Oiliness", Field::Hair(HField::Oil), steps(HBtn::Oil(-1), HBtn::Oil(1)));
                     property(p, &fonts, "Cuticle Damage", Field::Hair(HField::Damage), steps(HBtn::Damage(-1), HBtn::Damage(1)));
+                    property(p, &fonts, "Frizz", Field::Hair(HField::Frizz), steps(HBtn::Frizz(-1), HBtn::Frizz(1)));
                     // only there for coily hair
                     p.spawn((Node { flex_direction: FlexDirection::Column, display: Display::None, ..default() }, HPart::Coils)).with_children(|c| {
                         section(c, &fonts, "Coils");
                         property(c, &fonts, "Tightness", Field::Hair(HField::Tightness), steps(HBtn::Tightness(-1), HBtn::Tightness(1)));
-                        property(c, &fonts, "Frizz", Field::Hair(HField::Frizz), steps(HBtn::Frizz(-1), HBtn::Frizz(1)));
                     });
                     section(p, &fonts, "Air");
                     property(p, &fonts, "Wind", Field::Hair(HField::Wind), steps(HBtn::Wind(-1), HBtn::Wind(1)));
@@ -1210,6 +1615,7 @@ pub(super) fn show(
     mut marks: Query<(&HMark, &mut Visibility, &mut Transform), Without<ClayLight>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut hairs: ResMut<Assets<HairMaterial>>,
+    mut focused: ResMut<Assets<FocusMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     gpu: Res<HairGpu>,
     cams: Query<&Camera, With<Camera3d>>,
@@ -1304,9 +1710,12 @@ pub(super) fn show(
     let style = s.hair.style;
     let (per, points) = drawn(style.kind);
     let strands = s.hair.strands() as u32;
-    let room = (strands.div_ceil(LOT).max(1) * LOT, per, points);
+    let room = (strands.div_ceil(LOT).max(1) * LOT, per + 1, points);
     if drawn_as.2 != room {
         let _ = meshes.insert(&gpu.mesh, ribbons(room.0, room.1, room.2));
+        if (drawn_as.2 .1, drawn_as.2 .2) != (per + 1, points) {
+            let _ = meshes.insert(&gpu.tubes, tubes(TUBE_SLOTS as u32, per, points));
+        }
         drawn_as.2 = room;
     }
     if (drawn_as.0, &drawn_as.1) != (s.rev, &s.name) {
@@ -1342,6 +1751,54 @@ pub(super) fn show(
         fill: way(Vec3::new(0.3, 0.0, 1.0), 0.6),
         rim: way(Vec3::new(0.9, 0.3, -1.0), 0.9),
     };
+    if let Some(mut m) = focused.get_mut(&gpu.in_focus) {
+        m.look = material.look;
+    }
+
+    // the strands in focus: near enough that a hair's wider than a dot of the screen, and
+    // toward the middle of the view. Their hairs are tubes, faded in from ribbons, and only as
+    // many strands as there are slots for: the rest fade out to make room.
+    let dot = 2.0 / (project.y_axis.y.abs().max(1e-6) * tall);
+    let clip = project * from_stage;
+    let points_each = crate::hair::POINTS;
+    // (by whichever of its points is most so: hairs this fine are only wider than a dot very
+    // near, so it's seldom a whole strand)
+    let want: Vec<f32> = (0..strands as usize)
+        .map(|g| {
+            (0..points_each)
+                .map(|i| {
+                    let at = v3(s.hair.pos[g * points_each + i]);
+                    let c = clip * at.extend(1.0);
+                    if c.w <= 1e-4 {
+                        return 0.0;
+                    }
+                    let middling = 1.0 - smooth(0.35, 0.85, (Vec2::new(c.x, c.y) / c.w).length());
+                    let wide = style.width / ((at - eye).length().max(1e-3) * dot);
+                    smooth(1.0, 2.5, wide) * middling
+                })
+                .fold(0.0, f32::max)
+        })
+        .collect();
+    let mut keen: Vec<f32> = want.iter().copied().filter(|f| *f > 0.0).collect();
+    let floor = if keen.len() > TUBE_SLOTS {
+        keen.sort_by(|a, b| b.total_cmp(a));
+        keen[TUBE_SLOTS]
+    } else {
+        0.0
+    };
+    let fade: Vec<f32> = want.iter().map(|f| if *f <= floor { 0.0 } else { smooth(floor, floor + 0.15, *f) }).collect();
+    // nearest first: what's drawn first hides what's behind it before that's lit, and lighting
+    // hair as Chiang does costs too much to light hair no one sees
+    let away: Vec<f32> = (0..strands as usize).map(|g| v3(s.hair.pos[g * points_each + points_each / 2]).distance_squared(eye)).collect();
+    let mut order: Vec<usize> = (0..strands as usize).collect();
+    order.sort_unstable_by(|a, b| away[*a].total_cmp(&away[*b]));
+    let chosen: Vec<usize> = (0..fade.len()).filter(|g| fade[*g] > 0.0).take(TUBE_SLOTS).collect();
+    s.tubes = chosen.len();
+    if let Some(mut buffer) = buffers.get_mut(&gpu.focus) {
+        buffer.clear();
+        buffer.extend(fade.iter().zip(&order).map(|(f, g)| [*f, *g as f32, 0.0, 0.0]));
+        buffer.extend((0..TUBE_SLOTS).map(|k| chosen.get(k).map_or([0.0; 4], |g| [*g as f32, 1.0, 0.0, 0.0])));
+    }
 }
 
 /// `EZA_EDIT_DRIVE=hair`: opens the hair tool on new hair, shakes it, drags the head, makes
@@ -1362,7 +1819,7 @@ pub(super) fn drive(
     mut frame: Local<u32>,
     mut waiting: Local<f32>,
     mut was: Local<(usize, f32)>,
-    mut timing: Local<(u32, f32)>,
+    mut timing: Local<[(u32, f32); 2]>,
 ) {
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     if std::env::var("EZA_EDIT_DRIVE").as_deref() != Ok("hair") {
@@ -1378,18 +1835,26 @@ pub(super) fn drive(
         24 | 34 => 0.4,
         26 => 4.5,
         60 | 74 | 88 | 92 => 1.0,
+        93 | 96 => 0.6,
         _ => 0.0,
     };
     if *waiting < wait {
         *waiting += time.delta_secs();
-        // how long a frame of new hair takes to draw, once it's hanging still
-        if *frame == 16 && *waiting > 1.0 {
-            *timing = (timing.0 + 1, timing.1 + time.delta_secs());
+        // how long a frame takes to draw: new hair hanging still, and close up, with tubes
+        let at = match *frame {
+            16 if *waiting > 1.0 => Some(0),
+            93 if *waiting > 0.2 => Some(1),
+            _ => None,
+        };
+        if let Some(i) = at {
+            timing[i] = (timing[i].0 + 1, timing[i].1 + time.delta_secs());
         }
         return;
     }
-    if *frame == 17 && timing.0 > 0 {
-        eprintln!("hair frames: {:.2} ms", timing.1 / timing.0 as f32 * 1000.0);
+    for (i, when, what) in [(0, 17, "hair"), (1, 94, "close up")] {
+        if *frame == when && timing[i].0 > 0 {
+            eprintln!("{} frames: {:.2} ms", what, timing[i].1 / timing[i].0 as f32 * 1000.0);
+        }
     }
     *waiting = 0.0;
     *frame += 1;
@@ -1511,8 +1976,28 @@ pub(super) fn drive(
         89 => press_btn(Btn::Strand(HBtn::Oil(1))),
         90 => press_btn(Btn::Strand(HBtn::Damage(1))),
         92 => println!("fiber: oiliness {} / damage {}", field(ed, HField::Oil), field(ed, HField::Damage)),
+        // close up, the hairs in the middle of the view are tubes (hairs this fine are wider
+        // than a dot of the screen only very near); far off, none are, and the curls are
+        // flattened
+        93 => {
+            let s = ed.hair.as_mut().expect("the hair tool is open");
+            (s.target, s.dist, s.wind) = (Vec3::new(0.0, 0.25, 0.75), 0.45, 0.0);
+        }
+        95 => {
+            println!("close: tubes {}", open(ed).tubes > 0);
+            shot(&mut commands, "hair_close.png");
+        }
+        96 => ed.hair.as_mut().expect("the hair tool is open").dist = 30.0,
+        97 => {
+            println!("far: tubes {}", open(ed).tubes);
+            shot(&mut commands, "hair_far.png");
+        }
         // a second hair, then back to the first
-        98 => press_btn(Btn::Strand(HBtn::New)),
+        98 => {
+            let s = ed.hair.as_mut().expect("the hair tool is open");
+            (s.target, s.dist, s.wind) = (Vec3::new(0.0, -0.45, 0.0), 3.8, 0.2);
+            press_btn(Btn::Strand(HBtn::New));
+        }
         102 => {
             println!("new: {} / {} / length {}", open(ed).name, field(ed, HField::Kind), field(ed, HField::Length));
             press_btn(Btn::Strand(HBtn::Step(-1)));

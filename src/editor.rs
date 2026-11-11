@@ -1638,7 +1638,12 @@ pub fn run(file: &str) -> i32 {
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Eza Level Editor".to_string(), ..default() }),
+            // `EZA_BENCH`, as for the engine: frames as fast as they can be drawn, to time them
+            primary_window: Some(Window {
+                title: "Eza Level Editor".to_string(),
+                present_mode: if std::env::var_os("EZA_BENCH").is_some() { bevy::window::PresentMode::AutoNoVsync } else { default() },
+                ..default()
+            }),
             ..default()
         }))
         .add_plugins((crate::render::QualityPlugin, crate::views::ViewsPlugin, hairdo::plugin, modeler::plugin))

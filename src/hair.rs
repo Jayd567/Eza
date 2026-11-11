@@ -1,10 +1,14 @@
 //! EZ Hair: hair as strands. Every strand is a short run of points, its root fixed to the head
 //! and the rest free; the points of every strand are kept end to end in flat lists. A strand
 //! has two shapes: the way it was styled (`rest`, in the head's own space), and where it is
-//! right now (`pos`), which is moved each step by gravity and wind, kept the same length, drawn
-//! back toward its style, and pushed out of the head. The strands here are the ones that are
-//! moved; every one of them leads dozens of fine hairs, which the graphics card draws round it
-//! (`packed` is what it's given to draw them from).
+//! right now (`pos`), which is moved each step by gravity and wind. It's moved the XPBD way:
+//! a step is split into a few smaller ones, and in each the points move freely and are then put
+//! right by constraints, each with its own compliance (how far it gives): the strand's pieces
+//! don't stretch, its bends and its style pull it back as firmly as the hair holds, it stays out
+//! of the head, and strands that have tangled are tied together. Hair's scales all point
+//! toward its tip, so it slides over things more easily toward its root than its tip. The
+//! strands here are the ones that are moved; every one of them leads dozens of fine hairs,
+//! which the graphics card draws round it (`packed` is what it's given to draw them from).
 use crate::clay::{falloff, Clay, V};
 
 /// How many points a strand has, its root among them.
@@ -19,6 +23,35 @@ pub const STEP: f32 = 1.0 / 60.0;
 /// strands lie over one another, which is what gives a head of hair its body.
 const SKIN: f32 = 0.012;
 const BODY: f32 = 0.16;
+/// How many smaller steps a step is worked out in.
+const SUBSTEPS: usize = 4;
+/// How much of a slide over the head friction takes, for each bit the hair's pressed into it:
+/// moving toward its root, its scales lie flat and it glides; toward its tip their edges catch.
+const GLIDE: f32 = 0.2;
+const CATCH: f32 = 0.9;
+const SIDEWAYS: f32 = 0.5;
+/// How far hair lying on the head is held as if pressed in, besides how far it is: what keeps
+/// a strand pulled gently along the shoulders from creeping over them.
+const STICK: f32 = 0.0004;
+/// And how much of its speed a point lying on the head keeps, each substep, sliding each way.
+const KEEP_GLIDE: f32 = 0.8;
+const KEEP_CATCH: f32 = 0.45;
+const KEEP_SIDEWAYS: f32 = 0.6;
+/// The same between hairs: how much of how fast two hairs side by side slip past each other
+/// friction takes in a step.
+const HAIR_GLIDE: f32 = 0.03;
+const HAIR_CATCH: f32 = 0.2;
+const HAIR_SIDEWAYS: f32 = 0.08;
+/// How slowly hair has to be going for the hairs round it to stop it, and how much of its
+/// speed it keeps each substep while they do.
+const CREEP: f32 = 0.12;
+const SETTLE: f32 = 0.85;
+/// How many steps go by between looks at which strands lie against which.
+const NEAR_EVERY: u32 = 3;
+/// How likely two strands rubbing together are to tangle, and how much of how fast they're
+/// moving apart a tangle takes each step.
+const TANGLE_RATE: f32 = 0.08;
+const TANGLE_HOLD: f32 = 0.7;
 
 fn add(a: V, b: V) -> V {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -92,6 +125,41 @@ impl Kind {
             Kind::Coily => 0.85,
         }
     }
+
+    /// How readily this kind of hair tangles: the more it curls, the more it catches.
+    pub fn tangles(self) -> f32 {
+        match self {
+            Kind::Straight => 0.06,
+            Kind::Wavy => 0.2,
+            Kind::Curly => 0.8,
+            Kind::Coily => 1.0,
+        }
+    }
+}
+
+/// Two points of different strands tangled together, and how far apart the tangle holds them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tangle {
+    pub a: u32,
+    pub b: u32,
+    pub rest: f32,
+}
+
+/// How hard two hairs going these speeds rub together, 0 to 1: hair barely moving doesn't.
+fn rubbing(a: V, b: V) -> f32 {
+    ((len(sub(a, b)) - 0.03) / 0.3).clamp(0.0, 1.0)
+}
+
+/// What's left of a slide over something once the hair's scales have caught on it: `slide` is
+/// how far it slid, `along` the way the hair runs from root to tip, `press` how far it was
+/// pressed in.
+fn rub(slide: V, along: V, press: f32) -> V {
+    let a = dot(slide, along);
+    let side = sub(slide, mul(along, a));
+    let a_left = a.signum() * (a.abs() - press * if a > 0.0 { CATCH } else { GLIDE }).max(0.0);
+    let s = len(side);
+    let s_left = if s > 1e-12 { (s - press * SIDEWAYS).max(0.0) / s } else { 0.0 };
+    add(mul(along, a_left), mul(side, s_left))
 }
 
 /// What a head of hair is like: everything the hair tool's panel sets.
@@ -102,7 +170,7 @@ pub struct Style {
     pub length: f32,
     /// 0 to 1: how close together strands grow
     pub density: f32,
-    /// how thick each hair is, in meters
+    /// how thick the thickest hairs are, in meters; each hair is between half that and that
     pub width: f32,
     /// 0 to 1: how firmly hair goes back to the way it was styled
     pub hold: f32,
@@ -125,7 +193,7 @@ pub struct Style {
 
 impl Default for Style {
     fn default() -> Style {
-        Style { kind: Kind::Wavy, length: 1.1, density: 0.8, width: 0.002, hold: Kind::Wavy.hold(), melanin: 0.94, redness: 0.25, dye: [1.0; 3], oiliness: 0.25, damage: 0.2, tightness: 0.6, frizz: 0.3 }
+        Style { kind: Kind::Wavy, length: 1.1, density: 0.8, width: 0.00055, hold: Kind::Wavy.hold(), melanin: 0.94, redness: 0.25, dye: [1.0; 3], oiliness: 0.25, damage: 0.2, tightness: 0.6, frizz: 0.3 }
     }
 }
 
@@ -356,9 +424,15 @@ pub struct Hair {
     prev: Vec<V>,
     /// how many steps nothing has moved for
     still: u32,
-    /// how far the point that moved most went in the last step
+    /// how far the point that moved furthest went in the last step
     pub stir: f32,
     planted: u32,
+    /// strands caught on each other
+    pub tangles: Vec<Tangle>,
+    /// points of different strands lying against each other, last time it was looked
+    near: Vec<(u32, u32)>,
+    /// how many steps have gone by
+    ticks: u32,
 }
 
 impl PartialEq for Hair {
@@ -380,9 +454,108 @@ pub fn facing(head: &Clay, at: V) -> V {
     unit(best.1)
 }
 
+/// How far off the head a point of a strand is kept: `layer` is which layer of the hair the
+/// strand lies in, from against the head to outermost, and `i` which point it is.
+fn layered(layer: f32, i: usize) -> f32 {
+    SKIN + BODY * layer * (i as f32 / 3.0).min(1.0)
+}
+
+/// Puts two points `rest` apart, the XPBD way, giving by `give` (compliance over the time
+/// squared). A strand's root doesn't move.
+fn pull_apart(pos: &mut [V], a: usize, b: usize, rest: f32, give: f32) {
+    let (wa, wb) = (if a % POINTS == 0 { 0.0 } else { 1.0 }, if b % POINTS == 0 { 0.0 } else { 1.0 });
+    let apart = sub(pos[b], pos[a]);
+    let far = len(apart);
+    if far < 1e-9 || wa + wb == 0.0 {
+        return;
+    }
+    let fix = mul(apart, (far - rest) / (far * (wa + wb + give)));
+    pos[a] = add(pos[a], mul(fix, wa));
+    pos[b] = sub(pos[b], mul(fix, wb));
+}
+
+/// What a step of the hair moving is like, the same for every strand.
+struct Moving {
+    shape: f32,
+    bend: f32,
+    /// where the head was at the start of the step, and how far it moves each substep
+    was_at: V,
+    moved: V,
+    wind: f32,
+    time: f32,
+}
+
+/// One strand through a step: its points `pos`, how fast they're going `vel`, its styled shape
+/// `rest`.
+fn move_strand(pos: &mut [V], vel: &mut [V], rest: &[V], seed: u32, body: &Body, how: &Moving) {
+    let h = STEP / SUBSTEPS as f32;
+    let drag = 0.95f32.powf(1.0 / SUBSTEPS as f32);
+    let pieces: [f32; POINTS - 1] = std::array::from_fn(|i| len(sub(rest[i + 1], rest[i])));
+    let spans: [f32; POINTS - 2] = std::array::from_fn(|i| len(sub(rest[i + 2], rest[i])));
+    let layer = chance(seed, 30);
+    let gust = how.wind * 40.0 * (0.65 + 0.35 * (how.time * 2.3 + chance(seed, 9) * 6.0).sin());
+    let pull = [gust * h * h, -GRAVITY * h * h, 0.0];
+    for k in 0..SUBSTEPS {
+        let here = add(how.was_at, mul(how.moved, (k + 1) as f32));
+        pos[0] = add(rest[0], here);
+        let begin: [V; POINTS] = std::array::from_fn(|i| pos[i]);
+        for i in 1..POINTS {
+            vel[i] = mul(vel[i], drag);
+            pos[i] = add(add(pos[i], mul(vel[i], h)), pull);
+        }
+        // back toward its style
+        if how.shape.is_finite() {
+            for i in 1..POINTS {
+                pos[i] = mix(pos[i], add(rest[i], here), 1.0 / (1.0 + how.shape));
+            }
+        }
+        // its bends as they were styled, and its pieces their own length
+        for i in 2..POINTS {
+            pull_apart(pos, i - 2, i, spans[i - 2], how.bend);
+        }
+        for i in (1..POINTS).chain((1..POINTS).rev()) {
+            pull_apart(pos, i - 1, i, pieces[i - 1], 0.0);
+        }
+        // out of the head, and dragged on by it as it slides over it
+        let mut touch = [[0.0f32; 3]; POINTS];
+        for i in 1..POINTS {
+            let p = pos[i];
+            let Some(out) = body.push(sub(p, here), layered(layer, i)) else { continue };
+            let out = add(out, here);
+            let push = sub(out, p);
+            let (press, outward) = (len(push), unit(push));
+            touch[i] = outward;
+            let went = sub(sub(out, begin[i]), how.moved);
+            let slide = sub(went, mul(outward, dot(went, outward)));
+            let along = unit(sub(out, pos[i - 1]));
+            pos[i] = sub(out, sub(slide, rub(slide, along, press + STICK)));
+        }
+        // how fast each point's going is how far it went; but what was pushed out of the head
+        // doesn't bounce off it, and it drags as it slides, toward its tip most of all
+        for i in 1..POINTS {
+            vel[i] = mul(sub(pos[i], begin[i]), 1.0 / h);
+            // hair among hair barely drifting comes to a stop: the hairs round it hold it
+            if dot(vel[i], vel[i]) < CREEP * CREEP {
+                vel[i] = mul(vel[i], SETTLE);
+            }
+            if touch[i] == [0.0; 3] {
+                continue;
+            }
+            let out = dot(vel[i], touch[i]);
+            if out > 0.0 {
+                vel[i] = sub(vel[i], mul(touch[i], out));
+            }
+            let along = unit(sub(pos[i], pos[i - 1]));
+            let on = dot(vel[i], along);
+            let side = sub(vel[i], mul(along, on));
+            vel[i] = add(mul(along, on * if on > 0.0 { KEEP_CATCH } else { KEEP_GLIDE }), mul(side, KEEP_SIDEWAYS));
+        }
+    }
+}
+
 impl Hair {
     pub fn new(style: Style, head: String) -> Hair {
-        Hair { style, head, rest: vec![], normal: vec![], seed: vec![], pos: vec![], prev: vec![], still: 0, stir: 0.0, planted: 0 }
+        Hair { style, head, rest: vec![], normal: vec![], seed: vec![], pos: vec![], prev: vec![], still: 0, stir: 0.0, planted: 0, tangles: vec![], near: vec![], ticks: 0 }
     }
 
     pub fn strands(&self) -> usize {
@@ -489,6 +662,8 @@ impl Hair {
         keep_points(&mut self.rest);
         keep_points(&mut self.pos);
         keep_points(&mut self.prev);
+        self.tangles.clear();
+        self.near.clear();
         let mut i = 0;
         self.normal.retain(|_| {
             i += 1;
@@ -554,6 +729,9 @@ impl Hair {
             }
         }
         if touched > 0 {
+            // and combs out the tangles it goes through
+            let pos = &self.pos;
+            self.tangles.retain(|t| sight.weight(pos[t.a as usize]) <= 0.0 && sight.weight(pos[t.b as usize]) <= 0.0);
             self.still = 0;
         }
         touched
@@ -653,83 +831,172 @@ impl Hair {
     /// One sixtieth of a second of the hair moving, with the head at `offset`, wind blowing
     /// along x at `wind` (0 to 1), `time` seconds in.
     pub fn step(&mut self, body: &Body, offset: V, wind: f32, time: f32) {
-        let hold = 0.05 * self.style.hold.clamp(0.0, 1.0).powi(3);
-        let mut most = 0.0f32;
-        for s in 0..self.strands() {
-            let at = s * POINTS;
-            let lengths = self.lengths(s);
-            let root = add(self.rest[at], offset);
-            self.pos[at] = root;
-            self.prev[at] = root;
-            let gust = wind * 40.0 * (0.65 + 0.35 * (time * 2.3 + chance(self.seed[s], 9) * 6.0).sin());
-            let pull = [gust * STEP * STEP, -GRAVITY * STEP * STEP, 0.0];
-            // which layer of the hair this strand lies in, from against the head to outermost
-            let layer = chance(self.seed[s], 30);
-            let off = |i: usize| SKIN + BODY * layer * (i as f32 / 3.0).min(1.0);
-            let was: [V; POINTS] = std::array::from_fn(|i| self.pos[at + i]);
-            let mut touching = [false; POINTS];
-            for i in 1..POINTS {
-                let p = self.pos[at + i];
-                let speed = mul(sub(p, self.prev[at + i]), 0.95);
-                self.prev[at + i] = p;
-                self.pos[at + i] = add(add(p, speed), pull);
+        let n = self.strands();
+        if n == 0 {
+            return;
+        }
+        let hold = self.style.hold.clamp(0.0, 1.0);
+        // where the head was a step ago, from where its roots were
+        let was_at = sub(self.pos[0], self.rest[0]);
+        let how = Moving {
+            // each constraint's compliance, over the substep's time squared: the pieces of a
+            // strand give not at all, its bends and its style as little as the hair holds firm
+            shape: if hold > 0.0 { 1.0 / (0.05 * hold.powi(3)) - 1.0 } else { f32::INFINITY },
+            bend: 1.0 / (0.002 + 0.03 * hold) - 1.0,
+            was_at,
+            moved: mul(sub(offset, was_at), 1.0 / SUBSTEPS as f32),
+            wind,
+            time,
+        };
+        let start = self.pos.clone();
+        let mut vel: Vec<V> = self.pos.iter().zip(&self.prev).map(|(p, q)| mul(sub(*p, *q), 1.0 / STEP)).collect();
+        // strands move on their own through the step, so they're shared out between threads
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 8);
+        let per = n.div_ceil(threads).max(128);
+        let (rest, seeds) = (&self.rest, &self.seed);
+        let work = self.pos.chunks_mut(per * POINTS).zip(vel.chunks_mut(per * POINTS)).zip(rest.chunks(per * POINTS).zip(seeds.chunks(per)));
+        let run = |((pos, vel), (rest, seeds)): ((&mut [V], &mut [V]), (&[V], &[u32]))| {
+            for (s, seed) in seeds.iter().enumerate() {
+                let at = s * POINTS..(s + 1) * POINTS;
+                move_strand(&mut pos[at.clone()], &mut vel[at.clone()], &rest[at], *seed, body, &how);
             }
-            for _ in 0..4 {
-                if hold > 0.0 {
-                    for i in 1..POINTS {
-                        let home = add(self.rest[at + i], offset);
-                        self.pos[at + i] = mix(self.pos[at + i], home, hold);
-                    }
+        };
+        if n <= per {
+            work.for_each(run);
+        } else {
+            std::thread::scope(|scope| {
+                for chunk in work {
+                    scope.spawn(move || run(chunk));
                 }
-                for i in 1..POINTS {
-                    let (a, b) = (self.pos[at + i - 1], self.pos[at + i]);
-                    let apart = sub(b, a);
-                    let far = len(apart);
-                    if far < 1e-9 {
-                        continue;
-                    }
-                    let fix = mul(apart, (far - lengths[i - 1]) / far);
-                    if i == 1 {
-                        self.pos[at + i] = sub(b, fix);
-                    } else {
-                        self.pos[at + i - 1] = add(a, mul(fix, 0.5));
-                        self.pos[at + i] = sub(b, mul(fix, 0.5));
-                    }
-                }
-                for i in 1..POINTS {
-                    if let Some(out) = body.push(sub(self.pos[at + i], offset), off(i)) {
-                        let out = add(out, offset);
-                        touching[i] = true;
-                        self.pos[at + i] = out;
-                    }
-                }
-            }
-            // hair doesn't stretch: every piece its own length exactly, out from the root, and
-            // then whatever that put in the head back out of it
-            for i in 1..POINTS {
-                let from = self.pos[at + i - 1];
-                let way = sub(self.pos[at + i], from);
-                if len(way) > 1e-9 {
-                    self.pos[at + i] = add(from, mul(unit(way), lengths[i - 1]));
-                }
-                if let Some(out) = body.push(sub(self.pos[at + i], offset), off(i)) {
-                    let out = add(out, offset);
-                    touching[i] = true;
-                    self.pos[at + i] = out;
-                }
-            }
-            // what's lying on the body drags on it: it only creeps, so it comes to rest there
-            for i in 1..POINTS {
-                if touching[i] {
-                    self.prev[at + i] = mix(was[i], self.pos[at + i], 0.85);
-                }
-            }
-            for i in 1..POINTS {
-                most = most.max(len(sub(self.pos[at + i], was[i])));
-            }
+            });
+        }
+        // hairs lying against each other drag on each other as they slip past: more when one
+        // slips toward its tip, where its scales catch on the other's
+        for &(a, b) in &self.near {
+            let (a, b) = (a as usize, b as usize);
+            let along = unit(sub(self.pos[a], self.pos[a - 1]));
+            let slip = sub(vel[a], vel[b]);
+            let on = dot(slip, along);
+            let side = sub(slip, mul(along, on));
+            let take = add(mul(along, on * if on > 0.0 { HAIR_CATCH } else { HAIR_GLIDE }), mul(side, HAIR_SIDEWAYS));
+            vel[a] = sub(vel[a], mul(take, 0.5));
+            vel[b] = add(vel[b], mul(take, 0.5));
+        }
+        // tangled strands are held together: they move as one, until they're pulled too far
+        // apart and the tangle comes undone
+        for t in &self.tangles {
+            let (a, b) = (t.a as usize, t.b as usize);
+            let together = mul(sub(vel[a], vel[b]), 0.5 * TANGLE_HOLD);
+            (vel[a], vel[b]) = (sub(vel[a], together), add(vel[b], together));
+        }
+        // it's still once all but a stray point or two in a thousand are
+        let (mut most, mut moving) = (0.0f32, 0);
+        for p in 0..self.pos.len() {
+            self.prev[p] = sub(self.pos[p], mul(vel[p], STEP));
+            let went = len(sub(self.pos[p], start[p]));
+            most = most.max(went);
+            moving += (went >= 1e-3) as usize;
+        }
+        self.ticks = self.ticks.wrapping_add(1);
+        self.untangle(&vel);
+        if self.ticks % NEAR_EVERY == 0 {
+            self.near = self.near_pairs(1.5 * self.style.spacing());
+            self.tangle(&vel);
         }
         self.stir = most;
-        self.still = if most < 1e-3 && wind <= 0.0 { self.still.saturating_add(1) } else { 0 };
+        self.still = if moving * 1000 <= self.pos.len() && wind <= 0.0 { self.still.saturating_add(1) } else { 0 };
+    }
+
+    /// Points of different strands within `reach` of each other, past the first piece of each
+    /// strand: at most a few for each point.
+    fn near_pairs(&self, reach: f32) -> Vec<(u32, u32)> {
+        let count = self.pos.len();
+        let size = (count * 2).next_power_of_two().max(16);
+        let cell = |p: V| p.map(|x| (x / reach).floor() as i32);
+        let bucket = |c: [i32; 3]| ((c[0] as u32).wrapping_mul(73_856_093) ^ (c[1] as u32).wrapping_mul(19_349_663) ^ (c[2] as u32).wrapping_mul(83_492_791)) as usize & (size - 1);
+        let free = |p: usize| p % POINTS >= 2;
+        let mut first = vec![0u32; size + 1];
+        for p in (0..count).filter(|p| free(*p)) {
+            first[bucket(cell(self.pos[p])) + 1] += 1;
+        }
+        for i in 0..size {
+            first[i + 1] += first[i];
+        }
+        let mut filled = first.clone();
+        let mut items = vec![0u32; first[size] as usize];
+        for p in (0..count).filter(|p| free(*p)) {
+            let b = bucket(cell(self.pos[p]));
+            items[filled[b] as usize] = p as u32;
+            filled[b] += 1;
+        }
+        let mut out = vec![];
+        for p in (0..count).filter(|p| free(*p)) {
+            let c = cell(self.pos[p]);
+            let mut found: [u32; 3] = [u32::MAX; 3];
+            let mut got = 0;
+            'look: for d in 0..27 {
+                let b = bucket([c[0] + d % 3 - 1, c[1] + d / 3 % 3 - 1, c[2] + d / 9 - 1]);
+                for &q in &items[first[b] as usize..first[b + 1] as usize] {
+                    let qs = q as usize;
+                    if qs <= p || qs / POINTS == p / POINTS || found.contains(&q) {
+                        continue;
+                    }
+                    let d = sub(self.pos[qs], self.pos[p]);
+                    if dot(d, d) < reach * reach {
+                        found[got] = q;
+                        got += 1;
+                        out.push((p as u32, q));
+                        if got == found.len() {
+                            break 'look;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// How readily this hair tangles: curlier, more worn and frizzier hair catches more, and
+    /// oily hair slips.
+    fn tangly(&self) -> f32 {
+        let st = &self.style;
+        st.kind.tangles() * (0.5 + st.damage) * (1.0 - 0.6 * st.oiliness) * (0.6 + 0.8 * st.frizz)
+    }
+
+    /// New tangles, where strands lie against each other: most where they rub together.
+    fn tangle(&mut self, vel: &[V]) {
+        let rate = TANGLE_RATE * self.tangly();
+        let most = self.pos.len() / 3;
+        let mut caught = vec![false; self.pos.len()];
+        for t in &self.tangles {
+            (caught[t.a as usize], caught[t.b as usize]) = (true, true);
+        }
+        for &(a, b) in &self.near {
+            if self.tangles.len() >= most {
+                break;
+            }
+            let (ai, bi) = (a as usize, b as usize);
+            if caught[ai] || caught[bi] {
+                continue;
+            }
+            let rubbing = rubbing(vel[ai], vel[bi]);
+            if chance(a.wrapping_mul(0x2C1B_3C6D) ^ b, self.ticks) < rate * (0.25 + 0.75 * rubbing) {
+                (caught[ai], caught[bi]) = (true, true);
+                self.tangles.push(Tangle { a, b, rest: len(sub(self.pos[bi], self.pos[ai])) });
+            }
+        }
+    }
+
+    /// Tangles pulled too far apart come undone, and while hair moves, now and then one slips
+    /// loose: more often the oilier it is.
+    fn untangle(&mut self, vel: &[V]) {
+        let (reach, slips, ticks) = (self.style.spacing(), 0.01 * (0.3 + self.style.oiliness), self.ticks);
+        let pos = &self.pos;
+        self.tangles.retain(|t| {
+            let (a, b) = (t.a as usize, t.b as usize);
+            let rubbing = rubbing(vel[a], vel[b]);
+            len(sub(pos[b], pos[a])) < t.rest + reach && chance(t.a ^ t.b.rotate_left(16), ticks ^ 0x5A5A) >= slips * rubbing
+        });
     }
 
     /// Makes the way the hair is lying now the way it's styled.
@@ -740,16 +1007,23 @@ impl Hair {
 
     /// What the graphics card draws the hair from: ten sets of four numbers a strand. Its
     /// eight points; then the way the head faces at its root, and its length; then its own
-    /// number, and which layer it lies in.
+    /// number, which layer it lies in, and how tangled it is.
     pub fn packed(&self) -> Vec<[f32; 4]> {
         let mut out = Vec::with_capacity(self.strands() * (POINTS + 2));
+        let mut knots = vec![0u8; self.strands()];
+        for t in &self.tangles {
+            for p in [t.a, t.b] {
+                let k = &mut knots[p as usize / POINTS];
+                *k = k.saturating_add(1);
+            }
+        }
         for s in 0..self.strands() {
             for p in &self.pos[s * POINTS..(s + 1) * POINTS] {
                 out.push([p[0], p[1], p[2], 0.0]);
             }
             let n = self.normal[s];
             out.push([n[0], n[1], n[2], self.length_of(s)]);
-            out.push([(self.seed[s] & 0xFF_FFFF) as f32, chance(self.seed[s], 30), 0.0, 0.0]);
+            out.push([(self.seed[s] & 0xFF_FFFF) as f32, chance(self.seed[s], 30), (knots[s] as f32 / 3.0).min(1.0), 0.0]);
         }
         out
     }
@@ -816,7 +1090,7 @@ impl Hair {
             kind,
             length: length.clamp(MIN_LENGTH, MAX_LENGTH),
             density: unit(density),
-            width: width.clamp(0.0002, 0.2),
+            width: width.clamp(0.0001, 0.2),
             hold: unit(hold),
             ..Style::default()
         };
@@ -1079,6 +1353,54 @@ mod tests {
         let rod = Capsule { a: [-1.0, 0.0, 0.0], b: [1.0, 0.0, 0.0], r: 0.2 };
         assert_eq!(rod.push([0.5, 0.1, 0.0], 0.0), Some([0.5, 0.2, 0.0]));
         assert_eq!(rod.push([1.5, 0.0, 0.0], 0.0), None);
+    }
+
+    #[test]
+    fn hair_glides_toward_its_root_and_catches_toward_its_tip() {
+        let along = [0.0, 0.0, 1.0];
+        let tipward = rub([0.0, 0.0, 0.01], along, 0.008);
+        let rootward = rub([0.0, 0.0, -0.01], along, 0.008);
+        assert!(len(rootward) > len(tipward) * 2.0, "{:?} {:?}", rootward, tipward);
+        // pressed in hard enough, it doesn't slide toward its tip at all
+        assert_eq!(rub([0.0, 0.0, 0.004], along, 0.005), [0.0; 3]);
+        // and what's left of a slide is never more than the slide
+        let side = rub([0.01, 0.0, 0.0], along, 0.005);
+        assert!(len(side) < 0.01 && side[0] > 0.0);
+    }
+
+    #[test]
+    fn rubbing_tangles_curls_and_the_comb_takes_the_tangles_out() {
+        let (head, body) = ball();
+        let shaken = |kind: Kind| {
+            let mut h = Hair::new(Style { kind, density: 1.0, length: 0.9, ..plain() }, String::new());
+            h.cover(&head, upper);
+            h.settle(&body, 200);
+            for i in 0..120 {
+                h.step(&body, [0.15 * (i as f32 * 0.4).sin(), 0.0, 0.0], 0.5, i as f32 / 60.0);
+            }
+            h
+        };
+        let (mut coily, straight) = (shaken(Kind::Coily), shaken(Kind::Straight));
+        assert!(coily.tangles.len() > straight.tangles.len(), "{} {}", coily.tangles.len(), straight.tangles.len());
+        assert!(!coily.tangles.is_empty());
+        // once the head's still, tangled strands are their own length and out of the head
+        let mut calm = coily.clone();
+        for _ in 0..30 {
+            calm.step(&body, [0.0; 3], 0.0, 0.0);
+        }
+        assert!(stretch(&calm) < 0.05, "{}", stretch(&calm));
+        assert!(calm.pos.iter().all(|p| len(*p) > 0.499));
+        assert!(coily.packed().chunks(POINTS + 2).any(|s| s[POINTS + 1][2] > 0.0));
+        // a tangle pulled too far apart comes undone
+        let first = coily.tangles[0];
+        let was = coily.tangles.len();
+        coily.pos[first.b as usize][1] += 1.0;
+        coily.untangle(&vec![[0.0; 3]; coily.pos.len()]);
+        assert!(coily.tangles.len() < was && !coily.tangles.contains(&first));
+        // and the comb takes them out wherever it goes
+        let everywhere = Sight { from: [0.0, 0.0, 5.0], dir: [0.0, 0.0, -1.0], radius: 3.0, reach: 10.0 };
+        coily.comb(&everywhere, [0.0, 0.0, 0.0001], &body, [0.0; 3]);
+        assert!(coily.tangles.is_empty());
     }
 
     #[test]

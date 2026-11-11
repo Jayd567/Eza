@@ -250,7 +250,8 @@ try {
 
     # 13. the hair tool: a head of fine hairs that hangs, swings when the head is shaken or
     #     dragged, coily hair with its own rows, undo, wind, a color preset, melanin and redness,
-    #     a dye picked with the picker, oiliness and wear, a second hair, kept on Done
+    #     a dye picked with the picker, oiliness and wear, tubes for the hair in focus close up
+    #     and none far off, a second hair, kept on Done
     New-Item -ItemType Directory -Force (Join-Path $work "hair") | Out-Null
     $env:EZA_EDIT_DRIVE = "hair"
     $hair = & $Eza edit (Join-Path $work "hair\map.level") 2>$null | Where-Object { $_ -and $_ -notmatch "^You had unsaved" }

@@ -3,7 +3,7 @@ hanging: at rest true / past the chin true / off the head true
 shaking: true / Shaking the head / swinging true
 shaken: still shaking false / at rest true
 dragging: Moving the head / head moved true / swinging true
-set: length 1.40 m / thickness 1.6 mm / density 75% / fewer hairs true / undo (3, 0)
+set: length 1.40 m / thickness 0.04–0.08 mm / density 75% / fewer hairs true / undo (3, 0)
 coily: Coily / hold 85% / coils rows true / tightness 60% / frizz 30%
 set: tightness 55% / frizz 35% / color Black / stands out true
 undone: Curly / steps (4, 4)
@@ -12,6 +12,8 @@ preset: Brown / melanin 82% / redness 30%
 custom: Custom / melanin 75% / redness 35%
 dyed: Custom / blue true / bleached 5% / steps 2
 fiber: oiliness 30% / damage 25%
+close: tubes true
+far: tubes 0
 new: Hair 2 / Wavy / length 1.10 m
 back: Hair 1 / Curly / dye #2E77E5
 done: Hair 1 is kept with the level / open false / kept true
